@@ -187,10 +187,14 @@ def main(argv=None) -> None:
     fpga = parser.add_argument_group("accelerator backend")
     fpga.add_argument("--dev", default="xdma0", help="XDMA device of the board")
     fpga.add_argument("--engines", type=int, default=8)
-    fpga.add_argument("--lm-quant", choices=["int8", "fp4"], default="int8",
-                      help="int8 is the quality profile (see README); fp4 is faster and degenerate")
+    fpga.add_argument("--lm-quant", choices=["int8", "fp4", "fit4"], default="int8",
+                      help="int8 is the quality profile (see README); fp4 is faster and degenerate; "
+                           "fit4 = 4-bit weights fitted to the original model off-device (experimental)")
     fpga.add_argument("--max-context", type=int, default=512)
-    fpga.add_argument("--reference-seconds", type=float, default=10.0,
+    fpga.add_argument("--short-card", action=argparse.BooleanOptionalAction, default=True,
+                      help="open the page with a minimal character card (few prompt positions: "
+                           "faster start, more room to talk) instead of the upstream example card")
+    fpga.add_argument("--reference-seconds", type=float, default=6.0,
                       help="voice reference kept (each second is 7.5 prompt positions)")
     fpga.add_argument("--min-live-seconds", type=float, default=30.0,
                       help="talk time the prompt must leave free; the reference is trimmed to fit")
@@ -209,7 +213,18 @@ def main(argv=None) -> None:
         seed=args.seed, network_profile=args.network_profile,
         buffers={flag: getattr(args, flag) for flag in up.BUFFER_FLAGS if getattr(args, flag) is not None},
         webrtc=args.webrtc, ice_servers_file=args.ice_servers)
-    app = up.DemoServer(backend, options).build_app()
+    demo = up.DemoServer(backend, options)
+    if args.short_card:
+        # the page's default card: every token is a prompt position replayed at start-up and
+        # taken out of the 512-position conversation
+        for code in list(demo.assets.presets):
+            demo.assets.presets[code] = [{"id": "chat", "card": {
+                "persona": "Haru is a senior in college. Haru stops talking and doesn't ramble. "
+                           "Haru only answers when asked a question promptly.",
+                "name": "Haru", "backchannel": "mid",
+                "relationship": "Haru and the other person have never met before.",
+                "situation": "The two are meeting for the first time and just chatting. Turn taking is important"}}]
+    app = demo.build_app()
     logger.info("serving on http://%s:%d (the device is loading, ~1-2 min)", args.host, args.port)
     web.run_app(app, host=args.host, port=args.port, print=None, access_log=None)
 

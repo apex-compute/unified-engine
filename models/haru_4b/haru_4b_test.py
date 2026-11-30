@@ -116,6 +116,11 @@ def quantize_lm_64(w: torch.Tensor):
     """(scales bf16 [N*K/64], data uint8) for one LM projection in the LM_QUANT codec."""
     if LM_QUANT == "fp4":
         return quantize_fp4_64(w)
+    if LM_QUANT == "fit4":
+        # 4-bit weights FITTED to the original model off-device (same IF4 container: per block
+        # INT4 or FP4 levels, scale sign picks).  They are loaded from params_fit4.bin /
+        # stages_fit4.bin, never produced here.
+        raise RuntimeError("fit4 weight caches are missing: they are exported, not quantized on the fly")
     import quant_lib
     data, scale = quant_lib.quantize_int8(w.float())
     scales = torch.from_numpy(np.frombuffer(scale, dtype=np.int16).copy()).view(torch.bfloat16)
@@ -6070,7 +6075,7 @@ def main():
     ap.add_argument("--text-rerank", type=int, default=96,
                     help="live mode: recompute the logits of the device text head's top N tokens in "
                          "float32 on the host before sampling (0 = sample the FP4 logits as they are).")
-    ap.add_argument("--lm-quant", choices=["fp4", "int8"], default="fp4",
+    ap.add_argument("--lm-quant", choices=["fp4", "int8", "fit4"], default="fp4",
                     help="Weight codec. int8 is the quality setting: LM, flow head and codec decoder in "
                          "8-bit (29 / 30 / 36 dB from the unquantized model; fp4 is 4 / 6 / 14 dB), "
                          "codec encoder and text head stay FP4. Needs --engines 8 and a golden dumped "
