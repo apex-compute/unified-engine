@@ -1,0 +1,10 @@
+# Haru-4B host-side deps. Weights are NOT here: haru_4b_cpu_reference.py reads
+# higurashi-ai/Haru-4B from haru_4b_bin/ or the Hugging Face cache (10.5 GB).
+torch
+safetensors
+tokenizers
+huggingface_hub
+soundfile
+scipy             # resampling to 24 kHz
+# Only for --validate (the upstream reference implementation; needs transformers with Qwen3_5TextModel):
+#   git clone https://github.com/higurashi-ai/Haru && pip install -e Haru/haru

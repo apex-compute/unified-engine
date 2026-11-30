@@ -1,0 +1,169 @@
+{
+  "$comment": "Haru-4B full-duplex speech-to-speech (higurashi-ai/Haru-4B, Apache-2.0). One LM position per 133 ms frame: text token + model audio latent + user audio latent are summed into one Qwen3.5-4B position; the hidden state predicts the next text token (tied LM head) and the next 64-dim audio latent (MeanFlow MLP head, 1 step). Audio <-> latent is the causal VibeVoice codec. Shapes here are the unpadded upstream shapes the CPU reference runs; accelerator obligations are in hw_notes.",
+  "fixed_isa_regs": {
+    "V_CACHE_SIZE_REG": 1,
+    "TMP_REG": 2,
+    "ROPE_SIZE_REG": 3
+  },
+  "model": {
+    "name": "haru-4b",
+    "task": "full_duplex_speech_to_speech",
+    "params_m": 5270.0,
+    "sample_rate": 24000,
+    "frame_samples": 3200,
+    "frame_rate_hz": 7.5,
+    "frame_ms": 133.333,
+    "latent_dim": 64,
+    "pad_token_id": 248076,
+    "eop_token_id": 248071,
+    "eos_token_id": 248044,
+    "streams": ["model_text", "model_audio", "user_audio"]
+  },
+  "lm": {
+    "backbone": "Qwen3.5-4B text (hybrid Gated DeltaNet + full attention)",
+    "params_m": 4205.8,
+    "num_layers": 32,
+    "max_context_size": 512,
+    "hidden_size": 2560,
+    "intermediate_size": 9216,
+    "vocab_size": 248320,
+    "tie_word_embeddings": true,
+    "rms_norm_eps": 1e-06,
+    "full_attention_interval": 4,
+    "linear_attn_layer_indices": [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20, 21, 22, 24, 25, 26, 28, 29, 30],
+    "full_attn_layer_indices": [3, 7, 11, 15, 19, 23, 27, 31],
+    "full_attn": {
+      "num_heads": 16,
+      "num_kv_heads": 4,
+      "head_dim": 256,
+      "q_size": 4096,
+      "q_proj_out": 8192,
+      "kv_size": 1024,
+      "output_gate": true,
+      "rotary_dim": 64,
+      "rope_theta": 10000000.0,
+      "rope_style": "half_split",
+      "comment": "q_proj emits [q(256), gate(256)] per head; attn_out *= sigmoid(gate) before o_proj. q_norm/k_norm are RMSNorm(head_dim) with (1 + w) gain."
+    },
+    "linear_attn": {
+      "num_k_heads": 16,
+      "num_v_heads": 32,
+      "head_k_dim": 128,
+      "head_v_dim": 128,
+      "key_dim": 2048,
+      "value_dim": 4096,
+      "conv_dim": 8192,
+      "conv_kernel_size": 4,
+      "num_ab_heads": 32,
+      "state_elems_per_layer": 524288,
+      "comment": "conv_dim = 2*key_dim + value_dim. num_v_heads = 2 * num_k_heads: q and k are repeat_interleave(2) over heads before the recurrence (Qwen3.5-2B has num_v_heads == num_k_heads, so this is NEW vs models/qwen3.5_2b)."
+    }
+  },
+  "audio_proj": {
+    "comment": "model_audio_proj and user_audio_proj, identical shape: fc1(64->2560, bias) -> nn.RMSNorm(2560, eps 1e-6, raw gain) -> fc2(2560->2560, bias). Input is (raw_latent + latent_bias) * latent_scale.",
+    "latent_dim": 64,
+    "hidden_size": 2560,
+    "norm_eps": 1e-06,
+    "params_m": 6.725
+  },
+  "head": {
+    "type": "meanflow_mlp",
+    "params_m": 363.4,
+    "hidden_size": 2560,
+    "ffn_size": 7680,
+    "latent_dim": 64,
+    "num_layers": 4,
+    "norm_eps": 1e-05,
+    "frequency_dim": 256,
+    "interval_embed": 7.0,
+    "num_steps": 1,
+    "guidance_scale": 1.5,
+    "guidance_range": [1.0, 2.0],
+    "comment": "All linears bias-free. With num_steps=1 and a fixed guidance scale, the four scalar embeddings (t=0, dt=7, h=1, omega=1-1/w) are constants: c = silu(cond_proj(hidden) + const)."
+  },
+  "codec": {
+    "type": "vibevoice_acoustic_causal",
+    "params_m": 687.4,
+    "latent_dim": 64,
+    "base_channels": 32,
+    "ratios": [8, 5, 5, 4, 2, 2],
+    "encoder_strides": [2, 2, 4, 5, 5, 8],
+    "encoder_channels": [32, 64, 128, 256, 512, 1024, 2048],
+    "encoder_depths": [3, 3, 3, 3, 3, 3, 8],
+    "encoder_rows_per_frame": [3200, 1600, 800, 200, 40, 8, 1],
+    "decoder_depths": [8, 3, 3, 3, 3, 3, 3],
+    "block": "RMSNorm -> depthwise causal conv k7 -> *gamma -> residual; RMSNorm -> fc1(C->4C) -> gelu(erf) -> fc2(4C->C) -> *ffn_gamma -> residual",
+    "down": "CausalConv1d(C -> 2C, kernel 2*stride, stride)",
+    "up": "CausalConvTranspose1d(C -> C/2, kernel 2*stride, stride), state = overlap tail",
+    "norm_eps": 1e-05,
+    "latent_std": 0.5,
+    "sample_noise_div": 0.8,
+    "fp4_min_elements": 4000000,
+    "gelu": "tanh_form",
+    "$comment_fp4": "Lowered matrices with >= fp4_min_elements are FP4_64 on the accelerator (stage 5/6 fc1+fc2, down.5 and up.0 halves); the rest are bf16."
+  },
+  "sampling": {
+    "temperature": 0.7,
+    "top_k": 25,
+    "top_p": 1.0,
+    "eop_bias": 0.0,
+    "dry": {
+      "multiplier": 0.8,
+      "base": 1.75,
+      "allowed_length": 1,
+      "lookback": 1024,
+      "max_match_length": 32,
+      "max_penalty": 32.0
+    },
+    "comment": "PAD/EOP logits are recomputed in float32 upstream: the stay-silent vs start-speaking decision is closer than bf16 resolution."
+  },
+  "ops": {
+    "norm": "rms",
+    "rope": "hf_core",
+    "attn": "flash",
+    "mlp": "gated_silu",
+    "lm_quant": "fp4_64",
+    "head_quant": "fp4_64",
+    "codec_quant": "fp4_64 at >= codec.fp4_min_elements, else bf16",
+    "weight_dtype": "bf16"
+  },
+  "hw_notes": [
+    "CHECK 1 (innermost /64): hidden 2560 = 40*64, intermediate 9216 = 144*64, vocab 248320 = 3880*64, key_dim 2048, value_dim 4096, conv_dim 8192, head ffn 7680 = 120*64, latent 64 all aligned. NOT aligned: in_proj_a / in_proj_b N=32 (pad to 64, same treatment as the 16-wide a/b in qwen3.5_2b); codec stage-0 channels 32 (pad to 64; its fc1 is 32->128).",
+    "CHECK 2 (sub-64 splits): full-attn partial RoPE rotates the first 64 lanes of each 256-lane head as two 32-lane halves -> same split-64 handling qwen3.5_2b already has (_emit_rope_split_64). q_proj output is [q, gate] interleaved PER HEAD (2*256 lanes), both halves 64-aligned.",
+    "CHECK 3 (DRAM): FP4_64 sizes -> LM layers 1.77 GiB + LM head (tied embedding) 0.31 GiB + flow head 0.18 GiB = 2.26 GiB. Codec is 687M params: 1.28 GiB in bf16, 0.34 GiB in FP4. All-FP4 fits 4 GiB with state + programs; LM + bf16 codec does NOT fit 4 GiB together with eye(9216) (170 MB) and scratch -> codec starts on the host, then needs FP4/IF8 or the U50 8-engine map above 4 GiB.",
+    "CHECK 4 (URAM roles): activations in A, weights in B everywhere. Exception class to watch: the gated-delta recurrence multiplies state S (activation) by k/q (activation) - qwen3.5_2b's recurrent_gated_delta_rule_core already owns that.",
+    "CHECK 5 (runtime shapes): live frames are always T=1. Prompt length (system card tokens + ceil(reference_samples/3200) + speak_first grid) is data-dependent -> prefill by replaying the T=1 decode program per position (qwen3.5_2b prefill_via_decode) under a compile-time max_context cap. Full-attn KV cache grows 33 KB/position (8 layers x 2 x 1024 lanes x bf16): 1024 positions = 34 MB = 136 s of prompt + conversation; upstream max is 27000 frames (60 min).",
+    "Linear attention has num_v_heads (32) = 2 * num_k_heads (16): q and k rows are shared by value-head pairs. qwen3.5_2b asserts num_v_heads == num_k_heads at the Q/K/V split; the 4B needs the q/k rows duplicated (or the recurrence addressed with hk = hv // 2).",
+    "Gated-delta state S is [32 heads, 128, 128] per linear layer (1.0 MB bf16, 24 layers = 25 MB) and it COMPOUNDS over the whole conversation (decay g = exp(-exp(A_log) * softplus(a + dt_bias)) is computed in float32 upstream). bf16 state drift over thousands of frames is an open quality risk, not present in a 128-token LLM run.",
+    "Embedding input is a SUM of three streams, not a table lookup: host keeps the BF16 embedding table (qwen3.5_2b convention) and adds the two projector outputs; projectors are 2 small matmuls + RMSNorm each and can move on-device later.",
+    "LM head: greedy HW argmax is not the reference behaviour (temperature 0.7, top-k 25, DRY penalty, float32 PAD/EOP). First bring-up: read the final hidden state [2560] back and sample on the host; PAD/EOP float32 logits are two 2560-wide dot products on the host either way.",
+    "Flow head: with fixed guidance the conditioning constant folds into a bias on cond_proj's output; noise (64 lanes) is drawn on the host each frame and written as data.",
+    "Codec activations: exact (erf) GELU in every block - quick-GELU measured as a quality problem elsewhere in this repo; RMSNorm is over channels per time row (M = rows_per_frame, N = C). Depthwise k7 conv is 7 shifted eltwise-mult-adds (qwen3.5_2b run_causal_conv1d_4tap pattern). Each conv keeps (kernel - stride) columns of left context across frames; transposed convs keep a stride-long overlap tail.",
+    "Real-time budget is 133.3 ms per frame for encoder + LM step + head + decoder. Per-frame work: LM 7.14 GFLOP, LM head 1.27, flow head 0.67, codec encoder 3.63, codec decoder ~3.6 -> ~16 GFLOP/frame = 122 GFLOPS sustained. Measured qwen3.5_2b decode is 690-777 ms/token on U50, so the hybrid path is ~10x off real time today; first target is correct offline (wav in -> wav out), then latency."
+  ],
+  "dram_layout": {
+    "selected": "fp4",
+    "params_dram_base": "0x00000000",
+    "tensor_dram_base": "0xC8000000",
+    "program_dram_base": "0xE8000000",
+    "$comment": "Offsets from DRAM_START_ADDR, single engine. params 0x0-0xC8000000 = 3.125 GiB: LM layers 1.78 + text head 0.31 + flow head 0.18 + projectors 0.03 + codec 0.43 GiB (est. 2.73). tensor 512 MiB, program 384 MiB. The allocators raise MemoryError if a region overflows."
+  },
+  "paths": {
+    "hf_model_repo": "higurashi-ai/Haru-4B",
+    "upstream_code": "https://github.com/higurashi-ai/Haru",
+    "upstream_commit": "7fe6b7665f8bf035998f401f8cb779fbe53f2751",
+    "weights_dir": "haru_4b_bin",
+    "weights_file": "haru_4b_bin/model.safetensors",
+    "tokenizer_file": "haru_4b_bin/tokenizer.json",
+    "golden_file": "haru_4b_bin/cpu_golden.npz"
+  },
+  "defaults": {
+    "dev": "xdma0",
+    "max_context": 512,
+    "max_seconds": 30,
+    "reference_seconds": 180.0,
+    "seed": 0,
+    "default_audio": "../test_samples/apex.wav",
+    "default_output": "haru_4b_bin/haru_4b_reply.wav"
+  }
+}
