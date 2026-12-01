@@ -52,10 +52,15 @@ from user_dma_core import (
     tensor_le_bytes,
     ue_35bit_addr_shifter,
 )
+try:
+    from user_dma_core import UE_ROW_BYTES, URAM_B_BASE
+except ImportError:
+    # A pre-#1527 user_dma_core.py (64 lanes only) has neither name. Its values,
+    # until every user_dma_core.py this file runs next to exports them.
+    UE_ROW_BYTES, URAM_B_BASE = 128, 0x80000
 
 # Standard URAM section bases used across all _core_dram helpers.
 URAM_A_BASE = 0x00000
-URAM_B_BASE = 0x80000
 
 # =============================================================================
 # PART A — Variable seq_len ops (PBI candidates; eventual user_dma_core promotion)
@@ -71,7 +76,7 @@ def eltwise_add_core_dram(ue, size: int, A_DRAM_ADDR: int, B_DRAM_ADDR: int,
     """OUTPUT = A + B over ``size`` bf16 elements, streamed through URAM A/B."""
     bytes_per_element = 2
     uram_a_addr = 0x00000
-    uram_b_addr = 0x80000
+    uram_b_addr = URAM_B_BASE
     chunk_size = min(URAM_NEAR_FULL_ELEMENTS, size)
 
     for start, take in ue.chunk_ranges(size, chunk_size):
@@ -97,7 +102,7 @@ def eltwise_mul_core_dram(ue, size: int, A_DRAM_ADDR: int, B_DRAM_ADDR: int,
     """OUTPUT = A * B over ``size`` bf16 elements, streamed through URAM A/B."""
     bytes_per_element = 2
     uram_a_addr = 0x00000
-    uram_b_addr = 0x80000
+    uram_b_addr = URAM_B_BASE
     chunk_size = min(URAM_NEAR_FULL_ELEMENTS, size)
 
     for start, take in ue.chunk_ranges(size, chunk_size):
@@ -292,7 +297,7 @@ def smart_bf16_permute_core(ue, dims, permute_indices, input_dram_addr, output_d
                     ue.start_queue_for_bf16_matvec_operation(
                         0, 0,
                         (input_uram_addr + vec_idx) * UE_VECTOR_SIZE * 2,
-                        0x80000 + col_block * UE_VECTOR_SIZE * 2,
+                        URAM_B_BASE + col_block * UE_VECTOR_SIZE * 2,
                         output_uram * UE_VECTOR_SIZE * 2,
                         N_transpose, cur_N)
                     ue.wait_queue()
@@ -332,7 +337,7 @@ def rms_norm_core_dram_post_add(ue, M: int, N: int,
                                 ADDOUTPUT_DRAM_ADDR: int, NORMOUTPUT_DRAM_ADDR: int,
                                 GAMMA_DRAM_ADDR: int | None = None) -> int:
     """rms_norm(A + B). Writes both the pre-norm sum (residual) and the normed output."""
-    gamma_sram_addr = 0x80000
+    gamma_sram_addr = URAM_B_BASE
     params_sram_addr = gamma_sram_addr
 
     if GAMMA_DRAM_ADDR is not None:
@@ -344,7 +349,7 @@ def rms_norm_core_dram_post_add(ue, M: int, N: int,
 
     vector_A_sram_addr = 0x00000
     vector_B_sram_addr = params_sram_addr
-    uram_b_remaining_elements = URAM_NEAR_FULL_ELEMENTS - (params_sram_addr - 0x80000) // 2
+    uram_b_remaining_elements = URAM_NEAR_FULL_ELEMENTS - (params_sram_addr - URAM_B_BASE) // 2
     chunk_size = min(URAM_NEAR_FULL_ELEMENTS // N, uram_b_remaining_elements // N, M)
     assert chunk_size >= 1 and chunk_size <= M
 
@@ -379,7 +384,7 @@ def layer_norm_core_dram_post_add(ue, M: int, N: int,
                                   GAMMA_DRAM_ADDR: int | None = None,
                                   BETA_DRAM_ADDR: int | None = None) -> int:
     """layer_norm(A + B). Writes both the pre-norm sum and the normed output."""
-    zeros_sram_addr = 0x80000
+    zeros_sram_addr = URAM_B_BASE
 
     zeros_dram_addr = ue.get_params_dram_addr()
     ue.allocate_params_dram(N * 2)
@@ -406,7 +411,7 @@ def layer_norm_core_dram_post_add(ue, M: int, N: int,
 
     vector_A_sram_addr = 0x00000
     vector_B_sram_addr = params_sram_addr
-    uram_b_remaining_elements = URAM_NEAR_FULL_ELEMENTS - (params_sram_addr - 0x80000) // 2
+    uram_b_remaining_elements = URAM_NEAR_FULL_ELEMENTS - (params_sram_addr - URAM_B_BASE) // 2
     chunk_size = min(URAM_NEAR_FULL_ELEMENTS // N, uram_b_remaining_elements // N, M)
     assert chunk_size >= 1 and chunk_size <= M
 
@@ -629,7 +634,7 @@ def rope_hf_core_dram(ue, M: int, D: int,
     half_D = D // 2
     half_bytes = half_D * bytes_per_element
 
-    SRAM_SLOT = 128
+    SRAM_SLOT = UE_ROW_BYTES
     uram_x_lo      = 0x00000
     uram_x_hi      = uram_x_lo      + SRAM_SLOT
     uram_a_lo      = uram_x_hi      + SRAM_SLOT
@@ -645,13 +650,13 @@ def rope_hf_core_dram(ue, M: int, D: int,
     uram_sin_hi_bulk = uram_sin_lo_bulk  + M * SRAM_SLOT
 
     ue.accelerator_memory_to_sram(accelerator_dram_address=COS_LO_PAD_ADDR,
-                                  sram_address=uram_cos_lo_bulk, element_size=M * D)
+                                  sram_address=uram_cos_lo_bulk, element_size=M * UE_VECTOR_SIZE)
     ue.accelerator_memory_to_sram(accelerator_dram_address=COS_HI_PAD_ADDR,
-                                  sram_address=uram_cos_hi_bulk, element_size=M * D)
+                                  sram_address=uram_cos_hi_bulk, element_size=M * UE_VECTOR_SIZE)
     ue.accelerator_memory_to_sram(accelerator_dram_address=SIN_LO_PAD_ADDR,
-                                  sram_address=uram_sin_lo_bulk, element_size=M * D)
+                                  sram_address=uram_sin_lo_bulk, element_size=M * UE_VECTOR_SIZE)
     ue.accelerator_memory_to_sram(accelerator_dram_address=SIN_HI_PAD_ADDR,
-                                  sram_address=uram_sin_hi_bulk, element_size=M * D)
+                                  sram_address=uram_sin_hi_bulk, element_size=M * UE_VECTOR_SIZE)
 
     for row in range(M):
         row_offset = row * row_bytes
@@ -717,17 +722,17 @@ def rope_hf_core_dram_pbi(ue, M: int, D: int,
     pad_row_bytes = PAD * bpe             # 128
     rope_stride = 4 * pad_row_bytes       # 512 — packed cos_lo|cos_hi|sin_lo|sin_hi
 
-    # eltwise requires its two operands in DIFFERENT URAM banks (A: 0x00000+, B: 0x80000+).
+    # eltwise requires its two operands in DIFFERENT URAM banks (A: 0x00000+, B: URAM_B_BASE+).
     # URAM_A holds x + cos-products + results; URAM_B holds the packed cos/sin + sin-products.
-    SRAM_SLOT = 128
+    SRAM_SLOT = UE_ROW_BYTES
     uram_x_lo      = 0x00000              # URAM_A
-    uram_x_hi      = 0x00080
-    uram_a_lo      = 0x00100
-    uram_a_hi      = 0x00180
-    uram_result_lo = 0x00200
-    uram_result_hi = 0x00280
+    uram_x_hi      = 1 * SRAM_SLOT
+    uram_a_lo      = 2 * SRAM_SLOT
+    uram_a_hi      = 3 * SRAM_SLOT
+    uram_result_lo = 4 * SRAM_SLOT
+    uram_result_hi = 5 * SRAM_SLOT
 
-    uram_cos_lo    = 0x80000              # URAM_B — packed read lands the 4 rows here ...
+    uram_cos_lo    = URAM_B_BASE              # URAM_B — packed read lands the 4 rows here ...
     uram_cos_hi    = uram_cos_lo + SRAM_SLOT
     uram_sin_lo    = uram_cos_hi + SRAM_SLOT
     uram_sin_hi    = uram_sin_lo + SRAM_SLOT
@@ -801,7 +806,6 @@ def decode_flash_attention_core(ue, head_dim: int, kv_len: int,
     N = kv_len
 
     identity_matrix_sram_start_addr = 0x00000
-    identity_tensor = torch.eye(head_dim, dtype=torch.bfloat16)
 
     ue.accelerator_memory_to_sram(accelerator_dram_address=IDENTITY_DRAM_ADDR,
                                   sram_address=identity_matrix_sram_start_addr,
@@ -824,7 +828,7 @@ def decode_flash_attention_core(ue, head_dim: int, kv_len: int,
     assert M_chunk >= 1 and M_chunk <= M
 
     output_sram_wb_addr = usable_uram_a_start_addr
-    uram_b_start_addr = 0x80000
+    uram_b_start_addr = URAM_B_BASE
     for i, m_take in ue.chunk_ranges(M, M_chunk):
         for j, n_take in ue.chunk_ranges(N, N_chunk):
             ue.accelerator_memory_to_sram(accelerator_dram_address=V_DRAM_ADDR + j * K * bytes_per_element,
@@ -835,8 +839,9 @@ def decode_flash_attention_core(ue, head_dim: int, kv_len: int,
                     out_sram_offset = output_row * n_take * bytes_per_element
                 else:
                     out_sram_offset = output_row * N_chunk_aligned * bytes_per_element
-                ones_idx = identity_tensor[output_row+i, :].reshape(-1, UE_VECTOR_SIZE).sum(axis=1).argmax(axis=0)
-                vector_idx = identity_tensor[output_row+i, :].reshape(-1, UE_VECTOR_SIZE)[ones_idx, :].argmax(axis=0)
+                # Identity row (output_row + i) has its single 1 at that column: block
+                # and in-block index as plain ints (a 0-d tensor is not a valid SRAM address).
+                ones_idx, vector_idx = divmod(output_row + i, UE_VECTOR_SIZE)
                 ue.start_queue_for_bf16_matvec_operation(max_clear_en=0,
                                                         fmax_context_addr=0,
                                                         vector_sram_start_addr=0x00000 + vector_idx * UE_VECTOR_SIZE * bytes_per_element,
@@ -881,7 +886,7 @@ def decode_flash_attention_core(ue, head_dim: int, kv_len: int,
     assert M_chunk >= 1 and M_chunk <= M
 
     uram_a_start_addr = 0x00000
-    uram_b_start_addr = 0x80000
+    uram_b_start_addr = URAM_B_BASE
     for i, m_take in ue.chunk_ranges(M, M_chunk):
         ue.accelerator_memory_to_sram(accelerator_dram_address=Q_DRAM_ADDR + i * K * bytes_per_element,
                                       sram_address=uram_a_start_addr,
@@ -893,7 +898,7 @@ def decode_flash_attention_core(ue, head_dim: int, kv_len: int,
                          element_size=m_take * K)
 
         output_sram_wb_addr = uram_a_start_addr + m_take * K * bytes_per_element
-        assert output_sram_wb_addr < 0x80000
+        assert output_sram_wb_addr < URAM_B_BASE
 
         clear_en = 1
         for j, n_take in ue.chunk_ranges(N, N_chunk):
@@ -970,7 +975,7 @@ def decode_flash_attention_core(ue, head_dim: int, kv_len: int,
                 else:
                     assert False, "v_tr_row_chunk_size too large for URAM"
 
-            v_t_sram_start_addr = 0x80000
+            v_t_sram_start_addr = URAM_B_BASE
             output_sram_wb_addr = uram_a_start_addr + m_take_chunk_size * kv_len * bytes_per_element
 
             for v_tr_column_idx, v_tr_column_take in ue.chunk_ranges(head_dim, v_tr_row_chunk_size):
@@ -1030,7 +1035,6 @@ def prefill_flash_attention_core(ue, head_dim: int, seq_len: int,
     SCRATCH_VT = SCRATCH_DRAM_ADDR
     SCRATCH_SM = SCRATCH_DRAM_ADDR + head_dim * seq_len * bpe
 
-    identity_tensor = torch.eye(head_dim, dtype=torch.bfloat16)
 
     identity_sram = 0x00000
     ue.accelerator_memory_to_sram(IDENTITY_DRAM_ADDR, identity_sram, UE_VECTOR_SIZE * UE_VECTOR_SIZE)
@@ -1056,14 +1060,15 @@ def prefill_flash_attention_core(ue, head_dim: int, seq_len: int,
     assert M_chunk >= 1
 
     out_sram = usable_a_start
-    b_sram = 0x80000
+    b_sram = URAM_B_BASE
     for i, m_take in ue.chunk_ranges(M, M_chunk):
         for j, n_take in ue.chunk_ranges(N, N_chunk):
             ue.accelerator_memory_to_sram(V_DRAM_ADDR + j * K * bpe, b_sram, n_take * K)
             for r in range(m_take):
                 sram_off = r * (N_chunk_aligned or n_take) * bpe
-                ones_idx = identity_tensor[r + i, :].reshape(-1, UE_VECTOR_SIZE).sum(axis=1).argmax(axis=0)
-                vec_idx = identity_tensor[r + i, :].reshape(-1, UE_VECTOR_SIZE)[ones_idx, :].argmax(axis=0)
+                # Identity row (r + i) has its single 1 at that column: block and
+                # in-block index as plain ints (a 0-d tensor is not a valid SRAM address).
+                ones_idx, vec_idx = divmod(r + i, UE_VECTOR_SIZE)
                 ue.start_queue_for_bf16_matvec_operation(
                     max_clear_en=0, fmax_context_addr=0,
                     vector_sram_start_addr=identity_sram + vec_idx * UE_VECTOR_SIZE * bpe,
@@ -1097,7 +1102,7 @@ def prefill_flash_attention_core(ue, head_dim: int, seq_len: int,
     assert M_chunk >= 1
 
     a_sram = 0x00000
-    b_sram = 0x80000
+    b_sram = URAM_B_BASE
 
     for g in range(num_q_heads):
         q_base = Q_DRAM_ADDR + g * head_bytes
@@ -1109,7 +1114,7 @@ def prefill_flash_attention_core(ue, head_dim: int, seq_len: int,
                              sram_start_addr=a_sram, sram_wb_addr=a_sram,
                              element_size=m_take * K_q)
             qkt_sram = a_sram + m_take * K_q * bpe
-            assert qkt_sram < 0x80000
+            assert qkt_sram < URAM_B_BASE
 
             clear_en = 1
             for j, n_take in ue.chunk_ranges(N_q, N_chunk):
@@ -1156,7 +1161,7 @@ def prefill_flash_attention_core(ue, head_dim: int, seq_len: int,
                         vt_chunk = 16
                     else:
                         assert False, "vt_chunk too small"
-                vt_sram = 0x80000
+                vt_sram = URAM_B_BASE
                 sm_out_sram = a_sram + s_take * seq_len * bpe
 
                 for vi, v_take in ue.chunk_ranges(head_dim, vt_chunk):
