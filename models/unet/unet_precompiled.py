@@ -12,6 +12,7 @@ from pathlib import Path
 
 import torch
 from unet_common import ROOT, udc
+from models.engine_geometry import validate_64_lane_artifact
 
 sys.path.insert(0, str(ROOT/'models/yolov5s'))
 import yolov5_precompiled as shared
@@ -401,6 +402,7 @@ def _compile(layers,height,width):
 
 
 def validate(layers, hardware):
+    validate_64_lane_artifact(hardware, model='U-Net')
     width,height = hardware['resolution']
     shapes,ops = graph(layers,height,width)
     layouts,scratch = memory_plan(shapes,ops)
@@ -441,6 +443,7 @@ def validate(layers, hardware):
 
 class WholeGraphBackend:
     def __init__(self,engine,hardware,timeout=300,trace_directory=None):
+        validate_64_lane_artifact(hardware, model='U-Net')
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError('timeout must be finite and positive')
         self.ue,self.hw,self.timeout = engine,hardware,timeout

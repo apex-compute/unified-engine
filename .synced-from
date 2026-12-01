@@ -1,10 +1,13 @@
 # Written by andromeda pcie_utils/sync_unified_engine.sh --push. Do not edit.
 # The files below are owned by andromeda; edits made here are carried back
 # by --backsync, using the commit that last changed this file as the base.
-andromeda_commit=b9d61f12b7d9c3c6f65c14b5fb8142b6ee8a42c0
-hw_hash=b9d61f12
+andromeda_commit=531c4d37d427e0669c8c4fe075bb2f8ed15816dc
+hw_hash=90065df7
 files:
   andromeda_hw_info.py
+  engine_config.py
+  models/engine_geometry.py
+  quant_lib.py
   user_dma_core.py
   pcie_lock.py
   tests/test_pcie_lock.py
@@ -16,12 +19,25 @@ files:
   systolic_engine.py
   user_hw_test.py
   conv_weight_reuse_benchmark.py
+  user_hw_128_suite.py
   read_trace.py
   requirements.txt
   multi_engine_shard.py
+  nn_lib.py
   multi_engine_decode.py
   models/profile_report.py
   tests/multi_engine_memory_test.py
+  models/bonsai/README.md
+  models/bonsai/backend.py
+  models/bonsai/bonsai_test.py
+  models/bonsai/bundle.py
+  models/bonsai/ci.py
+  models/bonsai/model.py
+  models/bonsai/reference.py
+  models/bonsai/session.py
+  models/bonsai/weights.py
+  models/bonsai8b/README.md
+  models/bonsai8b/bonsai8b_test.py
   models/gemma3/gemma3_test.py
   models/gemma3/gemma3_test_IF8.py
   models/gemma3/gemma3_config.json

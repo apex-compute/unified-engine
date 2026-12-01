@@ -97,7 +97,8 @@ class TorchStorageSuite(FP16Suite):
                     inst_bytes=engine.get_capture_instruction_size_bytes())
         print(f"TORCH FORMATS {name}: {score:.6f} dB")
 
-    def vector(self, formats, mode, dynamic, shape=(3, 128)):
+    def vector(self, formats, mode, dynamic, shape=None):
+        shape = (3, 2 * udc.UE_VECTOR_SIZE) if shape is None else shape
         self.formats = formats
         engine = udc.UnifiedEngine()
         a = self.sample(shape, formats.a)
@@ -120,7 +121,7 @@ class TorchStorageSuite(FP16Suite):
     def dot(self, formats, dynamic, k, *, bias_mode="full_matrix", clamp=False):
         self.formats = formats
         engine = udc.UnifiedEngine()
-        m, n = 3, 64
+        m, n = 3, udc.UE_VECTOR_SIZE
         a = self.sample((m, k), formats.a, 1 / math.sqrt(k))
         b = self.sample((n, k), formats.b)
         bias = None if bias_mode is None else self.sample(
@@ -146,7 +147,8 @@ class TorchStorageSuite(FP16Suite):
         engine = udc.UnifiedEngine()
         # TQ4 reloads its codebook from URAM-B[0] at each DOT. A single row
         # keeps the high-level core's output from replacing a later codebook.
-        m, k, n = (1 if kind == udc.TYPE.TQ4 else 3), 128, 64
+        lanes = udc.UE_VECTOR_SIZE
+        m, k, n = (1 if kind == udc.TYPE.TQ4 else 3), 2 * lanes, lanes
         a = self.sample((m, k), formats.a, 1 / math.sqrt(k))
         bias = self.sample((n,) if bias_mode == "broadcast_N" else (m, n), formats.bias, 0.125)
         codebook_addr = None
@@ -174,8 +176,8 @@ class TorchStorageSuite(FP16Suite):
                 table = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6])
             values = table[codes.long()].float()
             packed = codes[::2] | (codes[1::2] << 4)
-        scales = torch.tensor([0.101, 0.313, 0.761], dtype=formats.scale.dtype)[torch.arange(n * k // 64) % 3]
-        weights = (values.reshape(-1, 64) * scales.float()[:, None]).reshape(n, k)
+        scales = torch.tensor([0.101, 0.313, 0.761], dtype=formats.scale.dtype)[torch.arange(n * k // lanes) % 3]
+        weights = (values.reshape(-1, lanes) * scales.float()[:, None]).reshape(n, k)
         aa, ba, sa, ca = (self.stage(engine, tensor) for tensor in
                           (a, packed, -scales if integer else scales, bias))
 
@@ -198,7 +200,7 @@ class TorchStorageSuite(FP16Suite):
         q, k, v = self.random(batch, dim), self.random(seq, dim), self.random(seq, dim)
         bias = self.random(batch, seq, scale=0.125)
         qa, ka, va, ba = (self.stage(engine, t) for t in (q, k, v, bias))
-        identity = self.stage(engine, torch.eye(64, dtype=torch.float16))
+        identity = self.stage(engine, torch.eye(udc.UE_VECTOR_SIZE, dtype=torch.float16))
         scratch = engine.allocate_tensor_dram((dim * seq + seq * seq + batch * dim) * 2)
         scale_bits = udc.StorageFormat.FP16.encode_scalar(1 / math.sqrt(dim))
 
@@ -221,15 +223,16 @@ def run_torch_storage_suite(*, extended, record):
         print("PYTORCH TENSOR FORMAT SUITE: independent BF16/FP16 selections.")
         print("References: native homogeneous 16-bit ops; mixed/quantized math in FP32; SNR in FP64.")
         suite = TorchStorageSuite(record)
+        lanes = udc.UE_VECTOR_SIZE
         for dynamic in (False, True):
-            for shape in (((3, 128), (2, 4160)) if extended else ((3, 128),)):
+            for shape in (((3, 2 * lanes), (2, 65 * lanes)) if extended else ((3, 2 * lanes),)):
                 for formats in format_combinations("a", "b", "output"):
                     for mode in (udc.UE_MODE.ELTWISE_ADD, udc.UE_MODE.ELTWISE_MUL, udc.UE_MODE.ELTWISE_SUB):
                         suite.vector(formats, mode, dynamic, shape)
                 for formats in format_combinations("a", "scalar", "output"):
                     for mode in (udc.UE_MODE.ADD_BROADCAST, udc.UE_MODE.MUL_BROADCAST):
                         suite.vector(formats, mode, dynamic, shape)
-            for k in ((64, 128, 8192) if extended else (64, 128)):
+            for k in ((lanes, 2 * lanes, 128 * lanes) if extended else (lanes, 2 * lanes)):
                 for formats in format_combinations("a", "b", "output"):
                     suite.dot(formats, dynamic, k, bias_mode=None)
                 for formats in format_combinations("a", "b", "bias", "output"):
@@ -238,7 +241,7 @@ def run_torch_storage_suite(*, extended, record):
                     suite.dot(formats, dynamic, k, clamp=True)
             if extended:
                 for formats in format_combinations("a", "b", "bias", "output"):
-                    suite.dot(formats, dynamic, 128, bias_mode="broadcast_N")
+                    suite.dot(formats, dynamic, 2 * lanes, bias_mode="broadcast_N")
             for bias_mode in (("full_matrix", "broadcast_N") if extended else ("full_matrix",)):
                 for formats in format_combinations("a", "scale", "bias", "output"):
                     for kind in (udc.TYPE.IF4, udc.TYPE.IF8):
@@ -246,7 +249,8 @@ def run_torch_storage_suite(*, extended, record):
                             suite.streamed_dot(formats, dynamic, kind, integer=integer, bias_mode=bias_mode)
                 for formats in format_combinations("a", "scale", "bias", "output", "codebook"):
                     suite.streamed_dot(formats, dynamic, udc.TYPE.TQ4, bias_mode=bias_mode)
-            for seq, dim in (((64, 64), (128, 128), (64, 1024)) if extended else ((64, 64),)):
+            for seq, dim in (((lanes, lanes), (2 * lanes, 2 * lanes), (lanes, 16 * lanes))
+                             if extended else ((lanes, lanes),)):
                 suite.attention(3, seq, dim, dynamic)
         print("PYTORCH TENSOR FORMAT SUITE PASSED")
     finally:

@@ -20,6 +20,7 @@ path = ROOT / 'models/dpdfnet8khz'
 if str(path) not in sys.path:
     sys.path.insert(0, str(path))
 from dpdfnet8khz_engine import StreamingEngine
+from models.engine_geometry import validate_64_lane_artifact
 
 FORMAT = 'andromeda.bigcodec.whole-utterance-v1'
 DEFAULT_BIN = Path(__file__).resolve().parent / 'bigcodec_bin/bigcodec-andromeda.bin'
@@ -114,6 +115,7 @@ def validate_artifact(payload):
     h = payload.get('hardware')
     if not isinstance(h, dict) or h.get('axi_data_width_bits') != 256:
         raise ValueError('BigCodec bin must target AXI256')
+    validate_64_lane_artifact(h, model='BigCodec', error_type=ValueError)
     integer_fields = (
         'model_base', 'model_limit', 'program_address', 'program_offset', 'program_size',
         'parameter_bytes', 'instructions', 'halt_index', 'axi_data_width_bits',

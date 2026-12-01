@@ -103,7 +103,7 @@ def native_matmul(udc, engine, x, weights, bias, formats):
     """HWC input -> device im2col -> production native matmul -> HWC output."""
     channels, height, width = x.shape
     oc, _, kh, kw = weights.shape
-    cp = (channels + 63) // 64 * 64
+    cp = (channels + udc.UE_VECTOR_SIZE - 1) // udc.UE_VECTOR_SIZE * udc.UE_VECTOR_SIZE
     oh, ow = height - kh + 1, width - kw + 1
     m, k = oh * ow, kh * kw * cp
     packed_x = torch.zeros(height, width, cp, dtype=formats.a.dtype)
@@ -145,6 +145,7 @@ def native_matmul(udc, engine, x, weights, bias, formats):
 
 def run_case(udc, engine, name, precision, path, *, formats=None):
     channels, oc, hw, kernel = CASES[name]
+    oc = (oc + udc.UE_VECTOR_SIZE - 1) // udc.UE_VECTOR_SIZE * udc.UE_VECTOR_SIZE
     fmt = udc.StorageFormat.FP16 if precision == "fp16" else udc.StorageFormat.BF16
     formats = formats or udc.TensorFormats.uniform(fmt)
     generator = torch.Generator().manual_seed(126)
@@ -176,6 +177,24 @@ def run_case(udc, engine, name, precision, path, *, formats=None):
             "clock_period_ns": engine._clock_period_ns}
 
 
+def run_int2_layer_case(udc, engine, *, gather, storage_format):
+    """Check cached ternary weights through the real layer emitter, exactly."""
+    channels = 3 if gather else udc.UE_VECTOR_SIZE + 3
+    generator = torch.Generator().manual_seed(932)
+    x = torch.randint(-4, 5, (channels, 8, 8), generator=generator).to(storage_format.dtype) / 8
+    weights = torch.randint(-1, 2, (17, channels, 3, 3), generator=generator)
+    bias = (torch.arange(17) % 3).to(storage_format.dtype) / 8
+    result = engine.run_conv2d_layer(
+        x, weights, stride_s=1, pad=1, data_type=udc.TYPE.INT2,
+        gather=gather, bias=bias, scale_mag=0.125,
+        formats=udc.TensorFormats.uniform(storage_format))
+    reference = F.conv2d(x.float()[None], weights.float() * 0.125,
+                        bias.float(), padding=1)[0].to(storage_format.dtype)
+    torch.testing.assert_close(result, reference, rtol=0, atol=0)
+    return {"shape": [channels, 17, 8, 3], "cycles": engine.last_conv_cycles,
+            "snr_db": float("inf")}
+
+
 def run_hardware_suite(record):
     """Numerical and performance coverage appended after the legacy HW suite."""
     import user_dma_core as udc
@@ -192,7 +211,7 @@ def run_hardware_suite(record):
                     cycles = statistics.median(s["cycles"] for s in samples)
                     score = min(s["snr_db"] for s in samples)
                     label = f"conv_reuse_{precision}_{name}_{path}"
-                    record(label, str(CASES[name]), cycles=cycles, snr_db=score)
+                    record(label, str(samples[0]["shape"]), cycles=cycles, snr_db=score)
                     print(f"{label}: PASS cycles={cycles} SNR={score:.2f} dB", flush=True)
         # The storage selectors are independent, including the output format.
         for a, b, output in product(udc.StorageFormat, repeat=3):
@@ -201,8 +220,17 @@ def run_hardware_suite(record):
                 engine = udc.UnifiedEngine(conv_geometry_mode=udc.CONV_GEOMETRY_QUEUE_CONFIG)
                 row = run_case(udc, engine, name, "bf16", "conv", formats=formats)
                 label = f"conv_reuse_mixed_{name}_fmt{formats.bits:02x}"
-                record(label, str(CASES[name]), cycles=row["cycles"], snr_db=row["snr_db"])
+                record(label, str(row["shape"]), cycles=row["cycles"], snr_db=row["snr_db"])
                 print(f"{label}: PASS SNR={row['snr_db']:.2f} dB", flush=True)
+        if udc.UE_VECTOR_SIZE == 128:
+            for gather in (True, False):
+                for fmt in udc.StorageFormat:
+                    engine = udc.UnifiedEngine(conv_geometry_mode=udc.CONV_GEOMETRY_QUEUE_CONFIG)
+                    row = run_int2_layer_case(udc, engine, gather=gather, storage_format=fmt)
+                    layout = "gather" if gather else "channels"
+                    label = f"conv_reuse_int2_{layout}_{fmt.name.lower()}"
+                    record(label, str(row["shape"]), cycles=row["cycles"], snr_db=row["snr_db"])
+                    print(f"{label}: PASS cycles={row['cycles']} exact PyTorch match", flush=True)
     finally:
         random.setstate(python_state)
         torch.set_rng_state(torch_state)

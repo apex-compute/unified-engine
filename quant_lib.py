@@ -3,11 +3,13 @@
 # and tq_utils.py (TurboQuant Lloyd-Max codebooks, rotation matrices).
 """Block-scale quantization for the unified-engine HW.
 
-Six codebooks (one quantize/dequantize pair each) plus a string-dispatch
-wrapper. Same scale-sign convention across all codecs: negative bf16 scale
-selects the INT path on chip, positive selects the FP path. Magnitude is
-the effective multiplier.
+Seven codebooks (one quantize/dequantize pair each) plus a string-dispatch
+wrapper. IF4/IF8 use negative scales to select integer codes and positive
+scales to select floating-point codes. INT2 always uses ternary codes and
+the scale magnitude; its sign never changes the codebook.
 
+  ``int2`` -- ternary codes (-1, 0, +1), four per byte; BF16 scales by default,
+              or FP16 via the typed packer's ``formats`` argument.
   ``int4`` -- INT4 codes (-8..7), 4-bit nibbles, all-negative bf16 scales.
   ``fp4``  -- FP4 E2M1, 4-bit nibbles, all-positive bf16 scales.
   ``if4``  -- per-block min-MSE pick between INT4 and FP4; the bf16
@@ -27,7 +29,8 @@ calls when only one codebook is needed.
 Wire format (all functions): 2D tensor (N, K) with K % block_size == 0.
 Returns flat byte buffers -- 4-bit codecs emit (N, K/2) packed nibbles
 (low nibble = even K, high nibble = odd K); 8-bit codecs emit (N, K) raw
-bytes. Scale is row-major (N, K/64) bf16. Per-head, N-axis, transposed,
+bytes. Scale is row-major (N, K/block_size) bf16; blocks follow the selected
+profile (64 elements normally, 128 with INT2). Per-head, N-axis, transposed,
 or arbitrary-shape layouts are caller responsibility -- those are
 bin-layout concerns, not codec concerns.
 
@@ -59,6 +62,9 @@ import json
 
 import numpy as np
 import torch
+
+from engine_config import UE_VECTOR_SIZE
+from storage_format import TensorFormats
 
 
 # FP4 E2M1 codebook. Layout matches the HW reference in user_dma_core.py:
@@ -181,12 +187,81 @@ def _fp8_e4m3fn_value_code_table(device=None) -> tuple[torch.Tensor, torch.Tenso
 
 
 def _check_2d_blocked(weight: torch.Tensor, block_size: int) -> tuple[int, int, int]:
+    if block_size <= 0:
+        raise ValueError("block_size must be positive")
     if weight.dim() != 2:
         raise ValueError(f"weight must be 2D (N, K); got shape {tuple(weight.shape)}")
     N, K = weight.shape
     if K % block_size != 0:
         raise ValueError(f"K={K} must be a multiple of block_size={block_size}")
     return N, K, K // block_size
+
+
+def pack_int2(values) -> bytes:
+    """Pack -1/0/+1, four per byte, least significant pair first.
+
+    The reserved code 10 is never emitted; -1 uses two's-complement 11.
+    """
+    if isinstance(values, torch.Tensor):
+        values = values.detach().cpu().float().numpy()
+    values = np.asarray(values)
+    if values.size % 4:
+        raise ValueError("INT2 values must contain a multiple of four elements")
+    if not np.isin(values, (-1, 0, 1)).all():
+        raise ValueError("INT2 supports only -1, 0 and +1; -2 is reserved")
+    codes = (values.astype(np.int8).reshape(-1, 4) & 3).astype(np.uint8)
+    packed = np.bitwise_or.reduce(codes << np.array([0, 2, 4, 6], dtype=np.uint8), axis=1)
+    return packed.tobytes()
+
+
+def unpack_int2(data_bytes: bytes) -> np.ndarray:
+    """Decode ternary bytes; reject reserved 10 instead of interpreting -2."""
+    packed = np.frombuffer(data_bytes, dtype=np.uint8)
+    codes = ((packed[:, None] >> np.array([0, 2, 4, 6], dtype=np.uint8)) & 3).reshape(-1)
+    if np.any(codes == 2):
+        raise ValueError("INT2 contains reserved code 10 (-2 is unsupported)")
+    return np.where(codes == 3, -1, codes.astype(np.int8)).astype(np.int8)
+
+
+def quantize_int2(weight: torch.Tensor, block_size: int = UE_VECTOR_SIZE,
+                  *, formats: TensorFormats | None = None) -> tuple[bytes, bytes]:
+    """Absmax ternary quantization with one positive 16-bit scale per block.
+
+    ``formats.a`` selects input storage and ``formats.scale`` selects scales;
+    both default to BF16. Nearest ties round to even (±0.5 becomes zero).
+    Zero blocks use scale one; the reserved -2 code is never emitted.
+    """
+    formats = TensorFormats() if formats is None else formats
+    N, K, num_blocks_k = _check_2d_blocked(weight, block_size)
+    if block_size % 4:
+        raise ValueError("INT2 block_size must be a multiple of four")
+    blocks = weight.detach().cpu().to(formats.a.dtype).reshape(-1, block_size)
+    if not torch.isfinite(blocks).all():
+        raise ValueError("INT2 quantization requires finite weights")
+    maxima = blocks.abs().amax(dim=1)
+    scales = torch.where(maxima == 0, torch.ones_like(maxima), maxima).to(formats.scale.dtype)
+    if not torch.isfinite(scales).all() or (scales == 0).any():
+        raise ValueError("INT2 scales are outside the selected storage format range")
+    values = (blocks.float() / scales.float()[:, None]).round().clamp(-1, 1)
+    return pack_int2(values), _scale_bytes(scales.reshape(N, num_blocks_k))
+
+
+def dequantize_int2(data_bytes: bytes, scale_bytes: bytes, N: int, K: int,
+                   block_size: int = UE_VECTOR_SIZE,
+                   *, formats: TensorFormats | None = None) -> torch.Tensor:
+    """Decode ``formats.scale`` magnitudes and round to ``formats.output``."""
+    formats = TensorFormats() if formats is None else formats
+    if block_size <= 0 or K % block_size or K % 4:
+        raise ValueError("INT2 K must be a multiple of block_size and four")
+    if len(data_bytes) != N * K // 4:
+        raise ValueError("INT2 packed byte count does not match N*K/4")
+    if len(scale_bytes) != N * (K // block_size) * 2:
+        raise ValueError("INT2 scale byte count does not match the block count")
+    values = torch.from_numpy(unpack_int2(data_bytes).reshape(N, K)).float()
+    bits = np.frombuffer(scale_bytes, dtype="<i2").astype(np.int16)
+    scale = torch.from_numpy(bits).view(formats.scale.dtype).reshape(N, K // block_size)
+    expanded = scale.abs().float().repeat_interleave(block_size, dim=1)
+    return (values * expanded).to(formats.output.dtype)
 
 
 def _pack_nibbles(nibbles: np.ndarray) -> bytes:
@@ -274,7 +349,7 @@ def _snap_to_grid_argmin(scaled: torch.Tensor, values_t: torch.Tensor) -> torch.
 # INT4: codes -8..7, scale stored negative -> HW INT4 dispatch.
 # ---------------------------------------------------------------------------
 
-def quantize_int4(weight: torch.Tensor, block_size: int = 64) -> tuple[bytes, bytes]:
+def quantize_int4(weight: torch.Tensor, block_size: int = UE_VECTOR_SIZE) -> tuple[bytes, bytes]:
     """Pack a 2D weight as INT4 (codes -8..7) per K-block. The bf16 scale
     is stored with a flipped sign so HW dispatches as INT4.
 
@@ -295,7 +370,7 @@ def quantize_int4(weight: torch.Tensor, block_size: int = 64) -> tuple[bytes, by
 
 
 def dequantize_int4(
-    data_bytes: bytes, scale_bytes: bytes, N: int, K: int, block_size: int = 64
+    data_bytes: bytes, scale_bytes: bytes, N: int, K: int, block_size: int = UE_VECTOR_SIZE
 ) -> torch.Tensor:
     """Inverse of :func:`quantize_int4`. Scale magnitude is used; sign is
     ignored (producer always writes negative)."""
@@ -311,7 +386,7 @@ def dequantize_int4(
 # FP4: E2M1, scale stored positive -> HW FP4 dispatch.
 # ---------------------------------------------------------------------------
 
-def quantize_fp4(weight: torch.Tensor, block_size: int = 64) -> tuple[bytes, bytes]:
+def quantize_fp4(weight: torch.Tensor, block_size: int = UE_VECTOR_SIZE) -> tuple[bytes, bytes]:
     """Pack a 2D weight as FP4 E2M1 per K-block. The bf16 scale is stored
     positive so HW dispatches as FP4."""
     N, K, num_blocks_k = _check_2d_blocked(weight, block_size)
@@ -345,7 +420,7 @@ def quantize_fp4(weight: torch.Tensor, block_size: int = 64) -> tuple[bytes, byt
 
 
 def dequantize_fp4(
-    data_bytes: bytes, scale_bytes: bytes, N: int, K: int, block_size: int = 64
+    data_bytes: bytes, scale_bytes: bytes, N: int, K: int, block_size: int = UE_VECTOR_SIZE
 ) -> torch.Tensor:
     """Inverse of :func:`quantize_fp4`. Scale magnitude is used; sign is
     ignored (producer always writes positive)."""
@@ -361,7 +436,7 @@ def dequantize_fp4(
 # IF4: per-block min-MSE pick between INT4 and FP4. Scale sign dispatches.
 # ---------------------------------------------------------------------------
 
-def quantize_if4(weight: torch.Tensor, block_size: int = 64,
+def quantize_if4(weight: torch.Tensor, block_size: int = UE_VECTOR_SIZE,
                  int_variant: "bool | None" = None) -> tuple[bytes, bytes]:
     """Pack a 2D weight as IF4: per K-block, pick INT4 or FP4 by min
     reconstruction MSE. Scale sign carries the per-block selection
@@ -424,7 +499,7 @@ def quantize_if4(weight: torch.Tensor, block_size: int = 64,
 
 
 def dequantize_if4(
-    data_bytes: bytes, scale_bytes: bytes, N: int, K: int, block_size: int = 64
+    data_bytes: bytes, scale_bytes: bytes, N: int, K: int, block_size: int = UE_VECTOR_SIZE
 ) -> torch.Tensor:
     """Inverse of :func:`quantize_if4`. Per-block routing by scale sign:
     negative -> INT4 codes, positive -> FP4 E2M1."""
@@ -448,7 +523,7 @@ def dequantize_if4(
 # -> HW INT8 dispatch.
 # ---------------------------------------------------------------------------
 
-def quantize_int8(weight: torch.Tensor, block_size: int = 64) -> tuple[bytes, bytes]:
+def quantize_int8(weight: torch.Tensor, block_size: int = UE_VECTOR_SIZE) -> tuple[bytes, bytes]:
     """Pack a 2D weight as INT8 (codes -128..127) per K-block. The bf16
     scale is stored with a flipped sign so HW dispatches as INT8. Storage
     is raw bytes (no nibble packing).
@@ -471,7 +546,7 @@ def quantize_int8(weight: torch.Tensor, block_size: int = 64) -> tuple[bytes, by
 
 
 def dequantize_int8(
-    data_bytes: bytes, scale_bytes: bytes, N: int, K: int, block_size: int = 64
+    data_bytes: bytes, scale_bytes: bytes, N: int, K: int, block_size: int = UE_VECTOR_SIZE
 ) -> torch.Tensor:
     """Inverse of :func:`quantize_int8`. Scale magnitude is used; sign is
     ignored (producer always writes negative)."""
@@ -488,7 +563,7 @@ def dequantize_int8(
 # -> HW FP8 dispatch.
 # ---------------------------------------------------------------------------
 
-def quantize_fp8(weight: torch.Tensor, block_size: int = 64) -> tuple[bytes, bytes]:
+def quantize_fp8(weight: torch.Tensor, block_size: int = UE_VECTOR_SIZE) -> tuple[bytes, bytes]:
     """Pack a 2D weight as FP8 E4M3FN per K-block. Snap to the 254-entry
     finite-value grid (NaN codes 0x7F / 0xFF are never emitted). Storage
     is raw bytes (no packing). Scale is stored positive so HW dispatches
@@ -510,7 +585,7 @@ def quantize_fp8(weight: torch.Tensor, block_size: int = 64) -> tuple[bytes, byt
 
 
 def dequantize_fp8(
-    data_bytes: bytes, scale_bytes: bytes, N: int, K: int, block_size: int = 64
+    data_bytes: bytes, scale_bytes: bytes, N: int, K: int, block_size: int = UE_VECTOR_SIZE
 ) -> torch.Tensor:
     """Inverse of :func:`quantize_fp8`. Scale magnitude is used; sign is
     ignored (producer always writes positive)."""
@@ -527,7 +602,7 @@ def dequantize_fp8(
 # (same convention as IF4).
 # ---------------------------------------------------------------------------
 
-def quantize_if8(weight: torch.Tensor, block_size: int = 64,
+def quantize_if8(weight: torch.Tensor, block_size: int = UE_VECTOR_SIZE,
                  int_variant: "bool | None" = None) -> tuple[bytes, bytes]:
     """Pack a 2D weight as IF8: per K-block, pick INT8 or FP8 by min
     reconstruction MSE. Scale sign carries the per-block selection
@@ -583,7 +658,7 @@ def quantize_if8(weight: torch.Tensor, block_size: int = 64,
 
 
 def dequantize_if8(
-    data_bytes: bytes, scale_bytes: bytes, N: int, K: int, block_size: int = 64
+    data_bytes: bytes, scale_bytes: bytes, N: int, K: int, block_size: int = UE_VECTOR_SIZE
 ) -> torch.Tensor:
     """Inverse of :func:`quantize_if8`. Per-block routing by scale sign:
     negative -> INT8 codes, positive -> FP8 E4M3FN."""
@@ -616,6 +691,7 @@ def dequantize_if8(
 #     w_back      = dequant(cfg["precision"], data, scale, N, K)
 
 _QUANTIZERS = {
+    "int2": quantize_int2,
     "int4": quantize_int4,
     "fp4":  quantize_fp4,
     "if4":  quantize_if4,
@@ -624,6 +700,7 @@ _QUANTIZERS = {
     "if8":  quantize_if8,
 }
 _DEQUANTIZERS = {
+    "int2": dequantize_int2,
     "int4": dequantize_int4,
     "fp4":  dequantize_fp4,
     "if4":  dequantize_if4,
@@ -634,10 +711,10 @@ _DEQUANTIZERS = {
 
 
 def quantize(precision: str, weight: torch.Tensor,
-             block_size: int = 64,
+             block_size: int = UE_VECTOR_SIZE,
              int_variant: "bool | None" = None) -> tuple[bytes, bytes]:
     """Pack ``weight`` using the named codebook.
-    ``precision`` ∈ {int4, fp4, if4, int8, fp8, if8}.
+    ``precision`` ∈ {int2, int4, fp4, if4, int8, fp8, if8}.
 
     ``int_variant`` (only valid for ``if4`` / ``if8``):
       ``None`` (default) -- per-block MixMSE selection.
@@ -660,9 +737,9 @@ def quantize(precision: str, weight: torch.Tensor,
 
 
 def dequant(precision: str, data_bytes: bytes, scale_bytes: bytes,
-            N: int, K: int, block_size: int = 64) -> torch.Tensor:
+            N: int, K: int, block_size: int = UE_VECTOR_SIZE) -> torch.Tensor:
     """Inverse of :func:`quantize`.
-    ``precision`` ∈ {int4, fp4, if4, int8, fp8, if8}."""
+    ``precision`` ∈ {int2, int4, fp4, if4, int8, fp8, if8}."""
     try:
         fn = _DEQUANTIZERS[precision]
     except KeyError:
@@ -904,7 +981,7 @@ _FP4_E2M1_TABLE = torch.tensor(
 
 
 def quantize_bf16_to_int4_packed(weight_bf16: torch.Tensor,
-                                 block_size: int = 64) -> tuple[bytes, bytes]:
+                                 block_size: int = UE_VECTOR_SIZE) -> tuple[bytes, bytes]:
     """Quantize bf16 (N_w, K_w) to INT4 packed + per-block bf16 scale along K.
 
     Returns ``(data_bytes, scale_bytes)``. ``K_w`` must be a multiple of
@@ -975,6 +1052,7 @@ __all__ = [
     # Recommended customer entry points (config-driven precision).
     "quantize", "dequant",
     # Typed packers (direct access to a single codebook).
+    "pack_int2", "unpack_int2", "quantize_int2", "dequantize_int2",
     "quantize_int4", "dequantize_int4",
     "quantize_fp4",  "dequantize_fp4",
     "quantize_if4",  "dequantize_if4",

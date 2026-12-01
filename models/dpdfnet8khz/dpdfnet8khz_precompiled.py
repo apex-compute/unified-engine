@@ -28,6 +28,7 @@ from dpdfnet_precompiled import (
     WholeGraphBackend as _FrameBackend, shared, udc,
 )
 from dpdfnet8khz_common import load_config
+from models.engine_geometry import validate_64_lane_artifact
 
 # v1 included the inherited IF4 policy and an unvalidated N=1 transpose.
 # Require a rebuild so older bins cannot silently bypass the native fixes.
@@ -45,6 +46,7 @@ def validate_hardware(payload: dict) -> None:
     hardware = payload.get("hardware")
     if not isinstance(hardware, dict):
         raise RuntimeError("DPDFNet8K artifact has no hardware image")
+    validate_64_lane_artifact(hardware, model="DPDFNet8K")
     if hardware.get("axi_data_width_bits") != 256:
         raise RuntimeError("DPDFNet8K artifact must declare its compiled AXI-256 target; rebuild it")
     if not hardware.get("full_graph") or not hardware.get("one_halt") \

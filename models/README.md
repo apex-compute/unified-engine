@@ -26,6 +26,8 @@ optimized path by default; `--native` selects the original baseline.
 | BigCodec | Speech compression and reconstruction | [BigCodec](bigcodec/README.md) |
 
 Hardware runs require a compatible CONV/MAXPOOL queue-CONFIG FPGA image.
+Only Bonsai and Bonsai8B support the 128-lane INT2 image. Other model compilers
+and runners require a 64-lane image and reject 128-lane settings or artifacts.
 The runners use the loaded image; they do not program the board. Audio model
 bins target RK AXI-256. Each model guide describes its precision, input format,
 CPU comparison and execution boundary. These ports originated in unified-engine

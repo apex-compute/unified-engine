@@ -40,6 +40,13 @@ def main():
     torch.set_num_threads(min(4,torch.get_num_threads()))
     args.bin = args.bin or HERE/('unet_bin/unet-andromeda-router.bin' if args.conv_router
                                  else 'unet_bin/unet-andromeda.bin')
+    clock = None
+    if args.backend == 'hardware':
+        udc.set_dma_device('efinix' if args.device == 'efinix' else args.dev)
+        clock = udc.configure_clock_from_hardware()
+        info = udc.configured_hardware_info()
+        if info.axi_data_width_bits not in (256,512):
+            raise RuntimeError('U-Net requires AXI-256 or AXI-512')
     payload, layers = load_artifact(args.bin)
     if args.conv_router != any(layer.get('wino') for layer in layers.values()):
         parser.error('--conv-router must match how the bin was compiled')
@@ -53,13 +60,7 @@ def main():
     resized = original.resize((width,height), Image.Resampling.BICUBIC)
     x = torch.from_numpy(np.asarray(resized).copy()).permute(2,0,1).float()/255
     engine = None
-    clock = None
     if args.backend == 'hardware':
-        udc.set_dma_device('efinix' if args.device == 'efinix' else args.dev)
-        clock = udc.configure_clock_from_hardware()
-        info = udc.configured_hardware_info()
-        if info.axi_data_width_bits not in (256,512):
-            raise RuntimeError('U-Net requires AXI-256 or AXI-512')
         engine = udc.UnifiedEngine(clock_period_ns=clock,
                      conv_geometry_mode=udc.CONV_GEOMETRY_QUEUE_CONFIG)
         engine.software_reset(run_dram_self_test=False)

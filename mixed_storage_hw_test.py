@@ -89,7 +89,7 @@ class MixedSuite(FP16Suite):
 
     def vectors(self, formats):
         self.formats = formats
-        shape = (3, 128)
+        shape = (3, 2 * udc.UE_VECTOR_SIZE)
         a, b = self.sample(shape, formats.a), self.sample(shape, formats.b)
         for mode in (udc.UE_MODE.ELTWISE_ADD, udc.UE_MODE.ELTWISE_MUL,
                      udc.UE_MODE.MUL_BROADCAST):
@@ -110,7 +110,7 @@ class MixedSuite(FP16Suite):
     def mixed_matmul(self, formats, k, dynamic, activation=None):
         self.formats = formats
         engine = udc.UnifiedEngine()
-        m, n = 3, 64
+        m, n = 3, udc.UE_VECTOR_SIZE
         a = self.sample((m, k), formats.a, 1 / math.sqrt(k))
         b = self.sample((n, k), formats.b)
         c = self.sample((m, n), formats.bias, 0.125)
@@ -139,11 +139,12 @@ class MixedSuite(FP16Suite):
                    f"{activation or 'dot'}_fmt{formats.bits:02x}",
                    reference, output, engine, floor=38.0 if activation == "softmax" else 40.0)
 
-    def mixed_attention(self, formats, v_format, scratch_format, dynamic, dim=128,
+    def mixed_attention(self, formats, v_format, scratch_format, dynamic, dim=None,
                         identity_format=None):
         self.formats = formats
         engine = udc.UnifiedEngine()
-        batch, seq = 3, 64
+        dim = 2 * udc.UE_VECTOR_SIZE if dim is None else dim
+        batch, seq = 3, udc.UE_VECTOR_SIZE
         q = self.sample((batch, dim), formats.a)
         k = self.sample((seq, dim), formats.b)
         v = self.sample((seq, dim), v_format)
@@ -151,7 +152,7 @@ class MixedSuite(FP16Suite):
         qa, ka, va, ba = (self.stage(engine, t) for t in (q, k, v, bias))
         if identity_format is None:
             identity_format = FP16 if v_format == BF16 else BF16
-        identity = self.stage(engine, torch.eye(64, dtype=identity_format.dtype))
+        identity = self.stage(engine, torch.eye(udc.UE_VECTOR_SIZE, dtype=identity_format.dtype))
         scratch = engine.allocate_tensor_dram((dim * seq + seq * seq + batch * dim) * 2)
         scale_bits = formats.scalar.encode_scalar(1 / math.sqrt(dim))
         reference = storage_attention_reference_fp64(
@@ -178,7 +179,7 @@ class MixedSuite(FP16Suite):
     def mixed_pool(self, input_format, output_format):
         self.formats = udc.TensorFormats(a=input_format, output=output_format)
         engine = udc.UnifiedEngine()
-        x = -(self.sample((65, 7, 9), input_format).abs() + 0.125).to(input_format.dtype)
+        x = -(self.sample((udc.UE_VECTOR_SIZE + 1, 7, 9), input_format).abs() + 0.125).to(input_format.dtype)
         x[0, 1:4, 1:4] = torch.tensor(2**-24, dtype=input_format.dtype)
         output = engine.run_maxpool2d_layer(x, kernel=3, stride_s=2, pad=1,
                                            formats=self.formats)
@@ -189,7 +190,7 @@ class MixedSuite(FP16Suite):
     def normalization(self, formats, dynamic, *, layer_norm=False):
         self.formats = formats
         engine = udc.UnifiedEngine()
-        m, n = 3, 128
+        m, n = 3, 2 * udc.UE_VECTOR_SIZE
         x = self.sample((m, n), formats.a, 0.5)
         gamma = (self.sample((n,), formats.b, 0.125) + 1.0).to(formats.b.dtype)
         aa, ga = self.stage(engine, x), self.stage(engine, gamma)
@@ -226,7 +227,7 @@ class MixedSuite(FP16Suite):
     def mixed_rope(self, formats, dynamic):
         self.formats = formats
         engine = udc.UnifiedEngine()
-        m, n = 3, 128
+        m, n = 3, 2 * udc.UE_VECTOR_SIZE
         x = self.sample((m, n), formats.a)
         angle = self.sample((m, n // 2), BF16).double()
         angle_cos, angle_sin = angle.cos(), angle.sin()
@@ -261,15 +262,15 @@ class MixedSuite(FP16Suite):
         for requested in configurations:
             formats = requested if requested is not None else udc.TensorFormats()
             # Exactly representable sums make stale format bits unambiguous.
-            a = torch.arange(64).remainder(13).mul(0.125).to(formats.a.dtype)
-            b = torch.arange(64).remainder(7).mul(-0.25).to(formats.b.dtype)
+            a = torch.arange(udc.UE_VECTOR_SIZE).remainder(13).mul(0.125).to(formats.a.dtype)
+            b = torch.arange(udc.UE_VECTOR_SIZE).remainder(7).mul(-0.25).to(formats.b.dtype)
             cases.append((formats, self.stage(engine, a), self.stage(engine, b),
                           (a.double() + b.double()).to(formats.output.dtype)))
-        output_address = engine.allocate_tensor_dram(len(cases) * 128)
+        output_address = engine.allocate_tensor_dram(len(cases) * udc.UE_ROW_BYTES)
         engine.start_capture()
         for index, (formats, aa, bb, _) in enumerate(cases):
-            engine.eltwise_core_dram(M=1, N=64, dram_a=aa, dram_b=bb,
-                                     dram_out=output_address + index * 128,
+            engine.eltwise_core_dram(M=1, N=udc.UE_VECTOR_SIZE, dram_a=aa, dram_b=bb,
+                                     dram_out=output_address + index * udc.UE_ROW_BYTES,
                                      mode=udc.UE_MODE.ELTWISE_ADD, formats=configurations[index])
         engine.stop_capture()
         engine.generate_instruction_halt()
@@ -277,7 +278,7 @@ class MixedSuite(FP16Suite):
         engine.write_captured_instructions_to_dram(program)
         engine.start_execute_from_dram(program)
         engine.wait_queue(60.0)
-        words = torch.empty((len(cases), 64), dtype=torch.uint16)
+        words = torch.empty((len(cases), udc.UE_VECTOR_SIZE), dtype=torch.uint16)
         engine.dma_read(engine.c2h_device, output_address, words, words.numel() * 2)
         for index, (formats, _, _, reference) in enumerate(cases):
             actual = words[index].view(formats.output.dtype)
@@ -295,8 +296,8 @@ def run_bf16_boundary_suite(*, extended, record):
     suite.bf16_identity()
     suite.vectors(formats)
     for dynamic in (False, True):
-        suite.mixed_matmul(formats, 64, dynamic)
-        suite.mixed_matmul(formats, 128, dynamic, "softmax")
+        suite.mixed_matmul(formats, udc.UE_VECTOR_SIZE, dynamic)
+        suite.mixed_matmul(formats, 2 * udc.UE_VECTOR_SIZE, dynamic, "softmax")
         suite.normalization(formats, dynamic)
         suite.normalization(formats, dynamic, layer_norm=True)
         suite.mixed_rope(formats, dynamic)
@@ -331,7 +332,8 @@ def run_mixed_suite(*, extended, record):
                 suite.normalization(formats, dynamic)
                 suite.normalization(formats, dynamic, layer_norm=True)
                 suite.mixed_rope(formats, dynamic)
-                for k, activation in ((64, None), (128, None), (128, "softmax"), (128, "gelu")):
+                for k, activation in ((udc.UE_VECTOR_SIZE, None), (2 * udc.UE_VECTOR_SIZE, None),
+                                      (2 * udc.UE_VECTOR_SIZE, "softmax"), (2 * udc.UE_VECTOR_SIZE, "gelu")):
                     suite.mixed_matmul(formats, k, dynamic, activation)
                 if extended:
                     suite.mixed_attention(formats, FP16 if bits & 1 else BF16,
