@@ -37,8 +37,13 @@ if __package__:
     from .storage_format import (
         StorageFormat, TensorFormats, UE_TENSOR_FORMATS_ADDR, as_storage_format,
     )
+    from .engine_config import (UE_VECTOR_SIZE, UE_VECTOR_SHIFT, UE_ROW_BYTES,
+                                UE_ROW_BYTE_SHIFT, URAM_ROWS, URAM_BANK_BYTES,
+                                URAM_B_BASE)
     from .andromeda_hw_info import (
         HardwareInfo,
+        INT2_VECTOR_SIZE,
+        LEGACY_VECTOR_SIZE,
         MAX_FREQUENCY_MHZ_Q8,
         UE_HW_INFO_ADDR,
         decode_hardware_info,
@@ -48,8 +53,13 @@ else:  # Direct execution from pcie_utils/.
     from storage_format import (
         StorageFormat, TensorFormats, UE_TENSOR_FORMATS_ADDR, as_storage_format,
     )
+    from engine_config import (UE_VECTOR_SIZE, UE_VECTOR_SHIFT, UE_ROW_BYTES,
+                               UE_ROW_BYTE_SHIFT, URAM_ROWS, URAM_BANK_BYTES,
+                               URAM_B_BASE)
     from andromeda_hw_info import (
         HardwareInfo,
+        INT2_VECTOR_SIZE,
+        LEGACY_VECTOR_SIZE,
         MAX_FREQUENCY_MHZ_Q8,
         UE_HW_INFO_ADDR,
         decode_hardware_info,
@@ -143,12 +153,17 @@ def _clock_period_ns_from_frequency_hz(frequency_hz: float) -> float:
 
 
 def _apply_hardware_info(info: HardwareInfo) -> float:
-    """Update timing, topology, and AXI globals from decoded hardware info."""
+    """Validate lane geometry, then update timing, topology, and AXI globals."""
     global CLOCK_CYCLE_TIME_NS, UE_PEAK_GFLOPS, CORE_CLOCK_FREQ_HZ
     global HW_INFO_RAW, QUEUE_MODE_ENABLED, ANDROMEDA_CORE_COUNT, AVAILABLE_DRAM_SIZE_GB, UE_AXI_DATA_WIDTH_BITS
+    if info.vector_size != UE_VECTOR_SIZE:
+        raise RuntimeError(
+            f"HW_INFO reports {info.vector_size} lanes but the host is configured for "
+            f"ANDROMEDA_VECTOR_SIZE={UE_VECTOR_SIZE}. Select a matching FPGA image."
+        )
     clock_period_ns = _clock_period_ns_from_frequency_hz(info.frequency_hz)
     CLOCK_CYCLE_TIME_NS = clock_period_ns
-    UE_PEAK_GFLOPS = 0.128 / clock_period_ns
+    UE_PEAK_GFLOPS = (2 * UE_VECTOR_SIZE / 1000.0) / clock_period_ns
     CORE_CLOCK_FREQ_HZ = info.frequency_hz
     HW_INFO_RAW = info.raw
     QUEUE_MODE_ENABLED = info.queue_mode
@@ -830,7 +845,6 @@ def configure_clock_from_hardware() -> float:
     return _apply_hardware_info(read_hardware_info())
 
 # Constants
-UE_VECTOR_SIZE = 64
 # Captured decoder instruction line size (matches Vitis ``decoder_inst_t`` / ``INSTRUCTION_SIZE_BYTES``).
 INSTRUCTION_SIZE_BYTES = 32
 UE_FMAX_CONTEXT_SIZE = 64
@@ -863,16 +877,18 @@ def ue_35bit_addr_shifter(byte_addr: int) -> int:
 
 
 # URAM size in bytes
-URAM_START_ADDR = 0x000 # 0th row
-URAM_HALFWAY_ADDR = 0x800 # 2048th row
-URAM_END_ADDR = 0xFFF # 4095th row
-URAM_HALF_WAY_SIZE = (2**11)*UE_VECTOR_SIZE*2  # 262144 bytes
-URAM_0XF00_SIZE = (0xF00)*UE_VECTOR_SIZE*2 # 491520 bytes
-URAM_NEAR_FULL_ADDR = 0xFFF # 1 row less than full
+URAM_START_ADDR = 0x000
+URAM_HALFWAY_ADDR = URAM_ROWS // 2
+URAM_END_ADDR = URAM_ROWS - 1
+URAM_HALF_WAY_SIZE = URAM_HALFWAY_ADDR * UE_ROW_BYTES
+URAM_0XF00_SIZE = (URAM_ROWS * 15 // 16) * UE_ROW_BYTES
+URAM_NEAR_FULL_ADDR = URAM_END_ADDR
 URAM_NEAR_FULL_SIZE = URAM_NEAR_FULL_ADDR * UE_VECTOR_SIZE * 2
 URAM_HALF_ELEMENTS = URAM_HALFWAY_ADDR * UE_VECTOR_SIZE
 URAM_NEAR_FULL_ELEMENTS = URAM_NEAR_FULL_ADDR * UE_VECTOR_SIZE
-URAM_FULL_ELEMENTS = URAM_HALF_ELEMENTS * 2
+URAM_FULL_ELEMENTS = URAM_ROWS * UE_VECTOR_SIZE
+
+
 # Mode definitions
 class UE_MODE(IntEnum):
     DOT_PRODUCT = 0
@@ -894,11 +910,12 @@ class UE_MODE(IntEnum):
     MEMCPY_FROM_DRAM = 15
 
 class TYPE(IntEnum):
-    FLOAT16 = 0  # CONV native 16-bit weights: BF16/FP16 selected by formats.b
+    FLOAT16 = 4  # Host-only native CONV type; lowered to wire 0 with CTRL[30]=1, CTRL[29]=0.
     # Adaptive block-scale formats. For IF4/IF8 the INT vs FP variant is
     # encoded in the sign bit of each block's 16-bit scale: negative scale ->
     # INT path, positive scale -> FP path. The hardware always uses |scale|
     # as the effective multiplier.
+    INT2 = 0  # ternary: 00=0, 01=+1, 11=-1; 10 reserved
     IF8 = 1   # 8-bit: sign=1 -> INT8, sign=0 -> FP8 E4M3
     # TQ4 (TurboQuant 4-bit): 4-bit index into a 16-entry programmable 16-bit
     # codebook latched from URAM-B[0] at dma_start.
@@ -914,6 +931,24 @@ class TYPE(IntEnum):
     # bit clear.
     TQ4 = 2   # 4-bit: codebook[idx] * scale (scale must be positive)
     IF4 = 3   # 4-bit: sign=1 -> INT4, sign=0 -> FP4 E2M1
+
+def ue_weight_bits(data_type: TYPE) -> int:
+    """Packed weight width; numeric format IDs match the two-bit RTL field."""
+    try:
+        return {TYPE.INT2: 2, TYPE.IF4: 4, TYPE.TQ4: 4, TYPE.IF8: 8}[TYPE(data_type)]
+    except (ValueError, KeyError) as exc:
+        raise ValueError(f"Unsupported weight data type {data_type!r}") from exc
+
+
+def ue_weight_bytes(element_count: int, data_type: TYPE) -> int:
+    """Exact packed byte count, rejecting incomplete bytes and unsupported INT2 builds."""
+    if data_type == TYPE.INT2 and UE_VECTOR_SIZE != INT2_VECTOR_SIZE:
+        raise ValueError("INT2 requires a 128-lane bitstream (ANDROMEDA_VECTOR_SIZE=128)")
+    bits = ue_weight_bits(data_type)
+    if element_count < 0 or (element_count * bits) % 8:
+        raise ValueError("Packed weight element count must occupy complete bytes")
+    return element_count * bits // 8
+
 
 class URAM_SECTION(IntEnum):
     URAM_A = 0
@@ -974,7 +1009,6 @@ WB_PADDING_NEG_INF = 1  # 0xFF80
 INSTRUCTION_UE_OP = 0x0
 INSTRUCTION_JUMP = 0x1
 INSTRUCTION_REG_ALU_PREFETCH = 0x2
-# Instruction type 3 is reserved.
 INSTRUCTION_FLAG = 0x4
 INSTRUCTION_UE_PBI = 0x5
 INSTRUCTION_PBI_SET_PREFETCH = 0x6
@@ -1114,7 +1148,9 @@ def validate_conv2d_geometry_words(
     if not all((out_w, out_h, geom_hi, kernel_w, kernel_h, count,
                 row_stride, col_stride, pix_col_step, pix_row_step)):
         raise ValueError("CONV geometry dimensions, counts, and steps must be non-zero")
-    if ctrl & 0x3F000000:
+    if ctrl & (1 << 29) and (UE_VECTOR_SIZE != INT2_VECTOR_SIZE or not ctrl & (1 << 30)):
+        raise ValueError("CONV INT2 weight flag requires weight reuse and 128 lanes")
+    if ctrl & 0x1F000000:
         raise ValueError(f"CONV CTRL reserved bits are non-zero: {ctrl:#010x}")
     if stride & 0xFF000000:
         raise ValueError(f"CONV STRIDE reserved bits are non-zero: {stride:#010x}")
@@ -1128,7 +1164,7 @@ def validate_conv2d_geometry_words(
         ) // UE_VECTOR_SIZE
         if chunks != expected_chunks:
             raise ValueError(
-                f"gather chunks={chunks} != ceil(Kh*Kw*C/64)={expected_chunks}")
+                f"gather chunks={chunks} != ceil(Kh*Kw*C/{UE_VECTOR_SIZE})={expected_chunks}")
         if count * chunks > 0xFFFF:
             raise ValueError(
                 f"gather oc_count*chunks={count * chunks} exceeds 65535")
@@ -1144,7 +1180,8 @@ def pack_conv2d_geometry_words(*, out_w: int, out_h: int, ct: int,
                                gather: bool = False, c_in: Optional[int] = None,
                                blocks_per_pixel: Optional[int] = None,
                                chunks: Optional[int] = None,
-                               weight_reuse: bool = False) -> tuple[int, int, int, int]:
+                               weight_reuse: bool = False,
+                               int2_weights: bool = False) -> tuple[int, int, int, int]:
     """Pack logical CONV/MAXPOOL geometry into the four hardware words."""
     if not 1 <= kernel_w <= 15 or not 1 <= kernel_h <= 15:
         raise ValueError(f"kernel {kernel_h}x{kernel_w} exceeds the 4-bit fields")
@@ -1164,7 +1201,7 @@ def pack_conv2d_geometry_words(*, out_w: int, out_h: int, ct: int,
         ) // UE_VECTOR_SIZE
         if chunks != expected_chunks:
             raise ValueError(
-                f"gather chunks={chunks} != ceil(Kh*Kw*C/64)={expected_chunks}")
+                f"gather chunks={chunks} != ceil(Kh*Kw*C/{UE_VECTOR_SIZE})={expected_chunks}")
         if blocks_per_pixel is None or not 0 < blocks_per_pixel <= 0xFFFF:
             raise ValueError(f"blocks_per_pixel={blocks_per_pixel} exceeds the 16-bit field")
         expected_ct = (c_in + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE
@@ -1183,7 +1220,7 @@ def pack_conv2d_geometry_words(*, out_w: int, out_h: int, ct: int,
         geom_hi, count, ctrl31, chunks_field = ct, oc_count, 0, 0
     return validate_conv2d_geometry_words((
         (geom_hi << 24) | (out_h << 12) | out_w,
-        ctrl31 | (int(weight_reuse) << 30) | (count << 8) | (kernel_h << 4) | kernel_w,
+        ctrl31 | (int(weight_reuse) << 30) | (int(int2_weights) << 29) | (count << 8) | (kernel_h << 4) | kernel_w,
         (col_stride << 12) | row_stride,
         chunks_field | (pix_row_step << 12) | pix_col_step,
     ))
@@ -1366,6 +1403,7 @@ class UnifiedEngine:
 
         # Optional key-value address registry for tests/utilities.
         self._dram_addresses: dict[str, int] = {}
+        self._rms_epsilon_constants: dict[tuple[int, float], int] = {}
 
         self._inst_id = 0
         # During capture: LIFO stack of
@@ -1538,6 +1576,7 @@ class UnifiedEngine:
 
     def reset_params_dram_addr(self):
         self._next_params_dram_addr = self._params_dram_base
+        self._rms_epsilon_constants.clear()
 
     def reset_program_dram_addr(self):
         self._next_program_dram_addr = self._program_dram_base
@@ -1717,7 +1756,7 @@ class UnifiedEngine:
         print(f"{DMA_DEVICE_USER} register access...")
         hw_version = self.get_hardware_version()
         print(f"HW version via user device: 0x{hw_version & 0xFFFFFFFF:08x}")
-        assert hw_version == 0xb9d61f12, f"HW version mismatch: got 0x{hw_version & 0xFFFFFFFF:08x}, expected 0xb9d61f12. Please update FPGA with update_b9d61f12.bin from the repo root using ./update_fpga.sh (released images: https://github.com/apex-compute/unified-engine/releases)"
+        assert hw_version == 0x90065df7, f"HW version mismatch: got 0x{hw_version & 0xFFFFFFFF:08x}, expected 0x90065df7. Please update FPGA with update_90065df7.bin from the repo root using ./update_fpga.sh (released images: https://github.com/apex-compute/unified-engine/releases)"
         if getattr(self, "conv_geometry_mode", CONV_GEOMETRY_LIVE_CSR) == CONV_GEOMETRY_QUEUE_CONFIG:
             # Convolution images have independent build stamps from the legacy
             # release. Explicit queue-CONFIG selection opts into that contract;
@@ -2122,7 +2161,10 @@ class UnifiedEngine:
         # eltwise uram_start default above (mirrors start_queue in andromeda.c).
         dma_start = int((mode == UE_MODE.DOT_PRODUCT) or (mode == UE_MODE.DEQUANTIZE) or
                         (mode == UE_MODE.CONV2D))
-        uram_length_z = dma_length >> 6  # in 64 element units
+        uram_length_z = dma_length // UE_VECTOR_SIZE  # BF16 matrix span in vector rows
+
+        if not 0 <= int(data_type) <= 3:
+            raise ValueError("data_type must fit the two-bit instruction field; use the CONV helper for FLOAT16")
 
         wb_padding_control = 0
         if mode == UE_MODE.BF16_DOT_PRODUCT or mode == UE_MODE.DOT_PRODUCT:
@@ -2328,7 +2370,7 @@ class UnifiedEngine:
                 ``stride_jump_bytes`` must still be AXI-beat multiples, and
                 the length must contain complete chunks. Start
                 address is ISA 8-byte and may be mid-beat. Prefer multiples of
-                128 when staging through full URAM rows, but it is not required
+                UE_ROW_BYTES when staging through full URAM rows, but it is not required
                 for contiguous DMA)
             stride_bytes_per_chunk: Bytes to write per stride (0 = no stride mode)
             stride_jump_bytes: Distance in bytes between start of consecutive writes in DRAM
@@ -2584,20 +2626,14 @@ class UnifiedEngine:
         self.dma_read(self.c2h_device, dma_address, data, data.numel() * 2) # 2 bytes per element
         return data.reshape(shape)
 
-    # Describe URAM A and URAM B as follows:
-    # URAM A is from 0x00000 to 0x7FFFF (2^19 * 64 * 2 = 524288 bytes)
-    # URAM B is from 0x80000 to 0xFFFFF (2^19 * 64 * 2 = 524288 bytes)
     def sram_address_to_uram_address(self, sram_address: int) -> Tuple[int, int]:
-        """Convert SRAM address to URAM address"""
-        assert sram_address & 0x7F == 0, "SRAM address must be aligned to 128 bytes"
-        if ((sram_address >> 19) & 0x1):
-            uram_bank = URAM_SECTION.URAM_B
-            assert sram_address <= 0xFFFFF and sram_address >= 0x80000, f"sram_address={hex(sram_address)} is not in the range of URAM_B"
-        else:
-            uram_bank = URAM_SECTION.URAM_A
-            assert sram_address <= 0x7FFFF and sram_address >= 0x00000, f"sram_address={hex(sram_address)} is not in the range of URAM_A"
-        uram_address = (sram_address >> 7) & 0xFFF
-        return uram_bank, uram_address
+        """Convert a synthetic SRAM byte address to its bank and vector row."""
+        if sram_address < 0 or sram_address >= 2 * URAM_BANK_BYTES:
+            raise ValueError(f"SRAM address {sram_address:#x} is outside both URAM banks")
+        if sram_address % UE_ROW_BYTES:
+            raise ValueError(f"SRAM address must be aligned to {UE_ROW_BYTES} bytes")
+        bank = URAM_SECTION(sram_address // URAM_BANK_BYTES)
+        return bank, (sram_address % URAM_BANK_BYTES) // UE_ROW_BYTES
 
     # -------------------------------------------------------------------------
     # Wrappers for UE eltwise and broadcast ops (wrap ue_arithmetic_op with fixed mode)
@@ -3037,7 +3073,7 @@ class UnifiedEngine:
         Broadcast modes (MUL_BROADCAST/ADD_BROADCAST): ``scalar`` required, ``dram_b`` None.
         Each row is loaded to URAM_A and the scalar broadcast is applied in-place.
 
-        **Staging (fixed):** A at ``0x00000`` (URAM_A), B at ``0x80000`` (URAM_B) for vector modes.
+        **Staging (fixed):** A at ``0x00000`` (URAM_A), B at ``URAM_B_BASE`` (URAM_B) for vector modes.
         """
         formats = self._resolve_tensor_formats(formats)
         _VECTOR_MODES = (UE_MODE.ELTWISE_ADD, UE_MODE.ELTWISE_MUL, UE_MODE.ELTWISE_SUB)
@@ -3065,11 +3101,11 @@ class UnifiedEngine:
 
         def _emit_tile(elements: int) -> None:
             if mode == UE_MODE.ELTWISE_ADD:
-                self.eltwise_add_core(0x00000, 0x80000, 0x00000, elements, formats=formats)
+                self.eltwise_add_core(0x00000, URAM_B_BASE, 0x00000, elements, formats=formats)
             elif mode == UE_MODE.ELTWISE_MUL:
-                self.eltwise_mul_core(0x00000, 0x80000, 0x00000, elements, formats=formats)
+                self.eltwise_mul_core(0x00000, URAM_B_BASE, 0x00000, elements, formats=formats)
             elif mode == UE_MODE.ELTWISE_SUB:
-                self.eltwise_sub_core(0x00000, 0x80000, 0x00000, elements, formats=formats)
+                self.eltwise_sub_core(0x00000, URAM_B_BASE, 0x00000, elements, formats=formats)
             elif mode == UE_MODE.MUL_BROADCAST:
                 self.broadcast_mul(scalar=scalar, sram_start_addr=0x00000,
                                    sram_wb_addr=0x00000, element_size=elements,
@@ -3094,7 +3130,7 @@ class UnifiedEngine:
             if not is_broadcast:
                 self.accelerator_memory_to_sram(
                     accelerator_dram_address=dram_b + byte_off,
-                    sram_address=0x80000,
+                    sram_address=URAM_B_BASE,
                     element_size=elements,
                 )
             _emit_tile(elements)
@@ -3144,7 +3180,7 @@ class UnifiedEngine:
 
         Requires ``N <= URAM_NEAR_FULL_ELEMENTS`` so one row fits staging.
 
-        **Staging (fixed):** A at ``0x00000``, B at ``0x80000``, output reuses A.
+        **Staging (fixed):** A at ``0x00000``, B at ``URAM_B_BASE``, output reuses A.
 
         **Batch dimension / M (dynamic, required):**
         ``gpr_M_reg`` is a **required** GPR index 1..15 holding the runtime row count. Caller
@@ -3216,11 +3252,11 @@ class UnifiedEngine:
 
         def _emit_row() -> None:
             if mode == UE_MODE.ELTWISE_ADD:
-                self.eltwise_add_core(0x00000, 0x80000, 0x00000, N)
+                self.eltwise_add_core(0x00000, URAM_B_BASE, 0x00000, N)
             elif mode == UE_MODE.ELTWISE_MUL:
-                self.eltwise_mul_core(0x00000, 0x80000, 0x00000, N)
+                self.eltwise_mul_core(0x00000, URAM_B_BASE, 0x00000, N)
             elif mode == UE_MODE.ELTWISE_SUB:
-                self.eltwise_sub_core(0x00000, 0x80000, 0x00000, N)
+                self.eltwise_sub_core(0x00000, URAM_B_BASE, 0x00000, N)
             elif mode == UE_MODE.MUL_BROADCAST:
                 if ptr_scalar is None:
                     self.broadcast_mul(scalar=scalar, sram_start_addr=0x00000,
@@ -3235,7 +3271,7 @@ class UnifiedEngine:
                 self.broadcast_add(scalar=scalar, sram_start_addr=0x00000, sram_wb_addr=0x00000, element_size=N)
 
         _, a_uram_row = self.sram_address_to_uram_address(0x00000)
-        _, b_uram_row = self.sram_address_to_uram_address(0x80000)
+        _, b_uram_row = self.sram_address_to_uram_address(URAM_B_BASE)
         _, out_uram_row = self.sram_address_to_uram_address(0x00000)
 
         ptr_a = self.alloc_inst_ptr()
@@ -3329,7 +3365,7 @@ class UnifiedEngine:
         if ptr_b is not None:
             self.accelerator_memory_to_sram(
                 accelerator_dram_address=row_bytes,
-                sram_address=0x80000,
+                sram_address=URAM_B_BASE,
                 element_size=0,
                 inst_pointer_idx=ptr_b,
             )
@@ -3359,9 +3395,11 @@ class UnifiedEngine:
     # row-major tensors is a 1-D op on M*N elements, so it is tiled into compile-time-sized chunks
     # (fast plain compute + batched DMA) with a runtime-sized tail. Power of two so the runtime
     # chunk count is a shift of M*N, not a divide.
-    ELTWISE_DYN_CHUNK_LOG2 = 16
-    ELTWISE_DYN_CHUNK_ELEMS = 1 << ELTWISE_DYN_CHUNK_LOG2          # 65536 elements
-    ELTWISE_DYN_CHUNK_ROWS = ELTWISE_DYN_CHUNK_ELEMS // UE_VECTOR_SIZE  # 1024 URAM rows
+    # Largest power-of-two tile below the 12-bit row-count ceiling. At 128
+    # lanes this is 262144 elements (512 KiB) per bank, or 2048 vector rows.
+    ELTWISE_DYN_CHUNK_LOG2 = URAM_NEAR_FULL_ELEMENTS.bit_length() - 1
+    ELTWISE_DYN_CHUNK_ELEMS = 1 << ELTWISE_DYN_CHUNK_LOG2
+    ELTWISE_DYN_CHUNK_ROWS = ELTWISE_DYN_CHUNK_ELEMS // UE_VECTOR_SIZE
     ELTWISE_DYN_CHUNK_BYTES = ELTWISE_DYN_CHUNK_ELEMS * 2
 
     def eltwise_core_dram_dynamic(
@@ -3389,20 +3427,20 @@ class UnifiedEngine:
         (``total >> CHUNK_LOG2`` trips) where each chunk is ONE batched DMA in, ONE **plain**
         compute op with compile-time chunk dims (identical descriptor to the legacy fast path),
         and ONE batched DMA out — so full chunks run at legacy speed. The sub-chunk tail
-        (``total & (CHUNK-1)``, always a multiple of 64 since N is) runs once after the loop with
+        (``total & (CHUNK-1)``, always a multiple of UE_VECTOR_SIZE since N is) runs once after the loop with
         its DMA lengths and compute row-size sourced from registers via PBI field overrides.
 
         The vector-mode tail compute is emitted **UE_PBI** via a URAM-only compute pointer
         (element-wise modes are PBI-safe; only reductions are not). The one bitstream-gated feature is
         ``gpr_scalar_reg`` (runtime MUL_BROADCAST scale), which rides shared PBI field 11
         (a set-once scalar pointer); without that bitstream it falls back to the baked ``scalar``. The
-        runtime-scalar broadcast is always a plain UE_OP — full chunks and the tail both over-compute a
-        bounded chunk of URAM rows (only rows_take are stored), so no UE_PBI is needed.
+        runtime-scalar broadcast uses UE_PBI for both full chunks and the tail. The tail's
+        compute row count is its actual length, so it does not touch stale rows beyond the tensor.
 
         Vector modes (ELTWISE_ADD/MUL/SUB): ``dram_b`` required. Broadcast modes
         (MUL_BROADCAST/ADD_BROADCAST): ``scalar`` required, ``dram_b`` must be ``None``.
         ``gpr_M_reg`` 1..15, ``gpr_N_reg`` 1..63 (distinct), caller-primed via ADD_SET; runtime N
-        must be a multiple of 64. ``gpr_a/b/out_addr`` optionally source the DRAM bases from GPRs
+        must be a multiple of UE_VECTOR_SIZE. ``gpr_a/b/out_addr`` optionally source the DRAM bases from GPRs
         (word addr = ``byte >> 3``). ``M``/``N`` literals are template/FLOPs only.
 
         Live PBI pointers: A-load, B-load (vector only), writeback, compute — ≤4, with ≤3 used
@@ -3451,7 +3489,7 @@ class UnifiedEngine:
         CHUNK_BYTES = self.ELTWISE_DYN_CHUNK_BYTES
 
         SRAM_A = 0x00000
-        SRAM_B = 0x80000
+        SRAM_B = URAM_B_BASE
         _, a_uram_row = self.sram_address_to_uram_address(SRAM_A)
         _, b_uram_row = self.sram_address_to_uram_address(SRAM_B)
         # Template tail (descriptor fallback values only; runtime values come from registers).
@@ -3465,7 +3503,7 @@ class UnifiedEngine:
 
         total_reg      = _alloc()  # M*N elements
         n_chunks_reg   = _alloc()  # total >> CHUNK_LOG2 (full-chunk trips)
-        tail_rows_reg  = _alloc()  # (total mod CHUNK)/64 (tail compute URAM_ROW_SIZE; 0 iff no tail)
+        tail_rows_reg  = _alloc()  # (total mod CHUNK)/lanes (tail compute URAM_ROW_SIZE; 0 iff no tail)
         tail_bytes_reg = _alloc()  # (total mod CHUNK)*2 (tail DMA length)
         chunk_rows_reg = _alloc()  # constant CHUNK_ROWS (populates the compute pointer's row size)
         zb_reg         = _alloc() if not is_broadcast else None  # constant b-operand URAM row
@@ -3477,7 +3515,7 @@ class UnifiedEngine:
         self.generate_instruction_shl(tail_rows_reg, n_chunks_reg, CHUNK_LOG2)       # n_chunks*CHUNK
         self.generate_instruction_reg_sub(tail_rows_reg, total_reg, tail_rows_reg)   # tail elements
         self.generate_instruction_shl(tail_bytes_reg, tail_rows_reg, 1)              # tail*2 bytes
-        self.generate_instruction_shr(tail_rows_reg, tail_rows_reg, 6)               # tail/64 rows
+        self.generate_instruction_shr(tail_rows_reg, tail_rows_reg, UE_VECTOR_SHIFT)               # tail/lanes rows
         self.generate_instruction_add_set(chunk_rows_reg, CHUNK_ROWS)
         if zb_reg is not None:
             self.generate_instruction_add_set(zb_reg, b_uram_row)
@@ -3751,12 +3789,7 @@ class UnifiedEngine:
 
         assert K % UE_VECTOR_SIZE == 0, f"K={K} must be a multiple of UE_VECTOR_SIZE={UE_VECTOR_SIZE}"
 
-        if data_type == TYPE.IF4 or data_type == TYPE.TQ4:
-            dma_length = (N * K) // 2
-        elif data_type == TYPE.IF8:
-            dma_length = N * K
-        else:
-            assert False, f"data_type={data_type} is not supported"
+        dma_length = ue_weight_bytes(N * K, data_type)
 
         self.ue_arithmetic_op(
             0,  # broadcast_mode
@@ -3912,12 +3945,15 @@ class UnifiedEngine:
         )
 
     def start_queue_for_bf16_rms_mean(self, vector_sram_start_addr: int, N: int,
-                                      *, formats: Optional[TensorFormats] = None) -> None:
+                                      *, bias_adder_en: bool = False,
+                                      formats: Optional[TensorFormats] = None) -> None:
         """
         Start queue for RMS mean operation. Wraps ue_arithmetic_op with UE_MODE.
         Args:
             vector_uram_start_addr: vector_uram_start_addr
             N: number of elements in the vector
+            bias_adder_en: add bias BRAM element zero to the complete sum before
+                RSQRT; callers must preload N * epsilon for epsilon-aware RMSNorm.
         """
         formats = self._resolve_tensor_formats(formats)
         row_size = (N + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE
@@ -3946,6 +3982,7 @@ class UnifiedEngine:
             0,  # dma_length
             0,  # output_size
             formats=formats,
+            bias_adder_en=int(bias_adder_en),
         )
 
     def start_queue_for_bf16_layer_norm_mean(self, vector_sram_start_addr: int, zeros_sram_start_addr: int, N: int,
@@ -4043,7 +4080,7 @@ class UnifiedEngine:
         })
 
         vector_sram_addr = 0x00000
-        gamma_sram_addr = 0x80000
+        gamma_sram_addr = URAM_B_BASE
 
         self.accelerator_memory_to_sram(accelerator_dram_address=GAMMA_DRAM_ADDR,
                                         sram_address=gamma_sram_addr,
@@ -4163,7 +4200,7 @@ class UnifiedEngine:
         **N is baked at capture, not runtime:** ``gpr_N_reg`` is accepted and validated for signature
         compatibility, but the runtime hidden_size at execute time must equal the capture-time ``N``.
         Callers needing a different N must re-capture (norms are captured once per model config, so
-        this is free in practice). Non-64-aligned hidden_size is served by host-side zero padding (see
+        this is free in practice). Non-vector-aligned hidden_size is served by host-side zero padding (see
         below); the padded length is what gets baked.
 
         **``sqrt(N)`` is a runtime scalar sourced from a GPR (fully dynamic N):**
@@ -4183,9 +4220,9 @@ class UnifiedEngine:
         (word addr = ``byte >> 3``). Requires ``N`` a multiple of ``UE_VECTOR_SIZE`` and one row to
         fit URAM staging.
 
-        **Non-64-aligned hidden_size** is served by host-side zero padding: the reduce is
+        **Non-vector-aligned hidden_size** is served by host-side zero padding: the reduce is
         ``sum(x^2)``, which doesn't depend on the reduce length, so the caller pads the row to a
-        multiple of 64 with zeros, captures with the padded length as ``N``, primes ``gpr_sqrt_n_reg``
+        multiple of UE_VECTOR_SIZE with zeros, captures with the padded length as ``N``, primes ``gpr_sqrt_n_reg``
         with the *unpadded* ``sqrt(real_N)`` scalar, and slices the real columns out of the output.
         (LayerNorm can't fold the mean this way — its mean-centering makes pad lanes contaminate the
         variance — so it keeps the ``inv_n`` mask-vector path.) See ``rms_norm_core_dram_dynamic_test``
@@ -4215,7 +4252,7 @@ class UnifiedEngine:
         assert self.is_capture_on, f"{fn}() requires active capture"
 
         vector_sram_addr = 0x00000   # URAM_A
-        gamma_sram_addr = 0x80000    # URAM_B
+        gamma_sram_addr = URAM_B_BASE    # URAM_B
         vector_uram_type, vector_uram_start_addr = self.sram_address_to_uram_address(vector_sram_addr)
         gamma_uram_type, _gamma_uram_row = self.sram_address_to_uram_address(gamma_sram_addr)
         assert vector_uram_type == URAM_SECTION.URAM_A, f"vector_sram_addr must be in URAM_A, got {hex(vector_sram_addr)}"
@@ -4363,7 +4400,7 @@ class UnifiedEngine:
         """
         formats = self._resolve_tensor_formats(formats)
         vector_sram_addr = 0x00000
-        gamma_sram_addr = 0x80000
+        gamma_sram_addr = URAM_B_BASE
 
         self.accelerator_memory_to_sram(accelerator_dram_address=GAMMA_DRAM_ADDR,
                                         sram_address=gamma_sram_addr,
@@ -4387,6 +4424,70 @@ class UnifiedEngine:
         # Total Theoretical FLOPS: 3 * M * N + M * N (gamma)
         total_flops = 3 * M * N + M * N # exp(x), sum(x), broadcast_mul, eltwise_mul(gamma)
         return total_flops
+
+    def rms_norm_core_dram_epsilon(self, M: int, N: int, A_DRAM_ADDR: int,
+                                   OUTPUT_DRAM_ADDR: int, GAMMA_DRAM_ADDR: int,
+                                   epsilon: float = 1e-6) -> int:
+        """Capture row-wise ``x * rsqrt(mean(x**2) + epsilon) * gamma``.
+
+        Adds ``N * epsilon`` once, after the complete squared-sum reduction and
+        before LALU RSQRT, using the existing bias adder. The RSQRT scalar is
+        ``sqrt(N)``. Constants and gamma use BF16 storage, with the normal BF19
+        reduction/LALU arithmetic and BF16 intermediate writebacks; this is the
+        epsilon-aware formula, not a promise of FP32-identical results. Gamma is
+        the learned multiplier directly (there is no implicit addition of one).
+
+        M and N are capture-time dimensions. N must be a whole number of engine
+        vectors and fit one URAM bank. Input and output may be the same matrix.
+        Like weight upload, the first call for an (N, epsilon) pair performs a
+        host DMA write of a cached 64-byte constant in the params allocator.
+        The captured program reloads that constant into bias BRAM on every call,
+        so intervening operations may freely use bias BRAM. All URAM staging and
+        bias BRAM contents are scratch. Existing epsilon-free helpers are unchanged.
+        """
+        if not isinstance(M, int) or M < 1:
+            raise ValueError("rms_norm_core_dram_epsilon: M must be a positive integer")
+        if not isinstance(N, int) or N < UE_VECTOR_SIZE or N % UE_VECTOR_SIZE:
+            raise ValueError(
+                f"rms_norm_core_dram_epsilon: N must be a positive multiple of {UE_VECTOR_SIZE}")
+        if N > URAM_NEAR_FULL_ELEMENTS:
+            raise ValueError("rms_norm_core_dram_epsilon: N must fit one URAM bank")
+        epsilon = float(epsilon)
+        if not math.isfinite(epsilon) or epsilon < 0:
+            raise ValueError("rms_norm_core_dram_epsilon: epsilon must be finite and nonnegative")
+
+        bias = torch.tensor(N * epsilon, dtype=torch.bfloat16)
+        if not torch.isfinite(bias).item() or (epsilon > 0 and bias.item() == 0):
+            raise ValueError("rms_norm_core_dram_epsilon: N * epsilon is outside BF16 range")
+        key = (N, epsilon)
+        bias_dram_addr = self._rms_epsilon_constants.get(key)
+        if bias_dram_addr is None:
+            # One full beat on either supported AXI width. Only element zero is
+            # consumed, because each row RMS operation resets the bias address.
+            constant = torch.zeros(32, dtype=torch.bfloat16)
+            constant[0] = bias
+            bias_dram_addr = self.allocate_params_dram(64, align_bytes=64)
+            written = self.dma_write(self.h2c_device, bias_dram_addr, constant, 64)
+            if written != 64:
+                raise RuntimeError(
+                    f"RMS epsilon constant DMA wrote {written} of 64 bytes at {bias_dram_addr:#x}")
+            self._rms_epsilon_constants[key] = bias_dram_addr
+
+        self.accelerator_memory_to_bias_sram(bias_dram_addr, 32)
+        self.accelerator_memory_to_sram(GAMMA_DRAM_ADDR, URAM_B_BASE, N)
+        chunk_size = min(URAM_NEAR_FULL_ELEMENTS // N, M)
+        for row_start, rows_take in self.chunk_ranges(M, chunk_size):
+            self.accelerator_memory_to_sram(A_DRAM_ADDR + row_start * N * 2, 0, rows_take * N)
+            for row in range(rows_take):
+                row_sram_addr = row * N * 2
+                self.start_queue_for_bf16_rms_mean(row_sram_addr, N, bias_adder_en=True)
+                self.start_queue_broadcast(
+                    UE_MODE.MUL_BROADCAST, BROADCAST_MODE.LALU_RESULT,
+                    row_sram_addr, row_sram_addr, N)
+                self.eltwise_mul_core(row_sram_addr, URAM_B_BASE, row_sram_addr, N)
+            self.sram_to_accelerator_memory(
+                0, OUTPUT_DRAM_ADDR + row_start * N * 2, rows_take * N)
+        return 4 * M * N
 
     # rms_norm dram version of rms norm core
     def rms_norm_core_dram(self, M: int, N: int, A_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int, GAMMA_DRAM_ADDR: int,
@@ -4537,7 +4638,7 @@ class UnifiedEngine:
         # URAM_A: chunk_size input/output rows per iteration
         # URAM_B: zeros | gamma (opt) | beta (opt) — static, loaded once before the loop
         vector_sram_addr = 0x00000
-        zeros_sram_addr  = 0x80000
+        zeros_sram_addr  = URAM_B_BASE
         params_sram_addr = zeros_sram_addr + N * bpe
 
         gamma_sram_addr = None
@@ -4582,7 +4683,7 @@ class UnifiedEngine:
             fmax_context_addr=0,
             inst_pointer_idx=row_load_ptr,
         )
-        # PBI store: reads chunk_size rows from URAM_A (lines 0..chunk_size*N/64-1).
+        # PBI store: reads chunk_size rows from URAM_A (lines 0..chunk_size*N/lanes-1).
         self.generate_instruction_pbi_init(
             dram_shared_addr=OUTPUT_DRAM_ADDR,
             dma_length=chunk_bytes,
@@ -4684,7 +4785,7 @@ class UnifiedEngine:
             ``ADD_REDUCE_MODE``'s LALU operand-swap mux in ``accelerator_wrapper.sv`` only works
             through a plain ``INSTRUCTION_UE_OP`` — driving it through a PBI pointer produces garbage
             (confirmed on HW). Correctness when a replay's runtime N is smaller than the compile-time
-            N depends on ``inv_n`` being zero out to the compile-time N, not just the nearest 64.
+            N depends on ``inv_n`` being zero out to the compile-time N, not just the nearest vector boundary.
           * **1/std** ``= sqrt(N)/sqrt(sum(centered^2))``: the ``RSQRT`` scalar is a **runtime**
             value read from ``gpr_sqrt_n_reg`` (caller-primed with ``float_to_bf19(sqrt(real_N))``) via
             a complete RMS PBI row whose shared field 11 is initialized using
@@ -4713,8 +4814,8 @@ class UnifiedEngine:
         vector fits URAM_A); ``<= 51200`` when ``MASK_DRAM_ADDR`` is given (the mask band needs
         URAM_B room too).
 
-        **Non-64-aligned hidden_size** is served by host-side zero padding to ``padded_N`` (a
-        multiple of 64), same idea as :meth:`rms_norm_core_dram_dynamic`, plus one extra wrinkle:
+        **Non-vector-aligned hidden_size** is served by host-side zero padding to ``padded_N`` (a
+        multiple of UE_VECTOR_SIZE), same idea as :meth:`rms_norm_core_dram_dynamic`, plus one extra wrinkle:
         mean-centering means plain zero-padding alone contaminates both the mean (pad lanes still get
         counted by a naive ``1/padded_N``) and the variance (subtracting the mean turns pad lanes'
         value from 0 into ``-mean``, leaking into the RMS reduce). Both are neutralized without any
@@ -4729,7 +4830,7 @@ class UnifiedEngine:
             the RMS reduce, re-zeroing the pad lanes.
 
         ``MASK_DRAM_ADDR`` is optional; omitting it reproduces the exact instruction sequence for
-        64-aligned callers. Gamma/beta pad lanes don't need special handling: after masking they're
+        vector-aligned callers. Gamma/beta pad lanes don't need special handling: after masking they're
         exactly 0 through the gamma multiply, and the caller slices ``[:N]`` off the output anyway.
         """
         formats = self._resolve_tensor_formats(formats)
@@ -4777,17 +4878,17 @@ class UnifiedEngine:
         # N baked at capture, M runtime (see class docstring). The mean stays a plain ADD_REDUCE
         # (broken via PBI — see [[pbi-hazards-add-reduce-and-preload-race]]).
         #
-        # URAM_A: U vector row-groups [0, U*N/64) + one shared SCRATCH row-group (prescale output, so x
+        # URAM_A: U vector row-groups [0, U*N/lanes) + one shared SCRATCH row-group (prescale output, so x
         # survives for the subtract). URAM_B bands: zeros@0, gamma@1*BAND_ROWS, beta@2*BAND_ROWS,
         # inv_n@3*BAND_ROWS, mask(optional)@4*BAND_ROWS.
         Z_ZEROS, Z_GAMMA, Z_BETA, Z_INV_N = 0, BAND_ROWS, 2 * BAND_ROWS, 3 * BAND_ROWS
         Z_MASK = 4 * BAND_ROWS if MASK_DRAM_ADDR is not None else None
         vector_sram_addr = 0x00000
-        zeros_sram_addr  = 0x80000
-        gamma_sram_addr  = 0x80000 + Z_GAMMA * UE_VECTOR_SIZE * 2
-        beta_sram_addr   = 0x80000 + Z_BETA * UE_VECTOR_SIZE * 2
-        invn_sram_addr   = 0x80000 + Z_INV_N * UE_VECTOR_SIZE * 2
-        mask_sram_addr   = 0x80000 + Z_MASK * UE_VECTOR_SIZE * 2 if Z_MASK is not None else None
+        zeros_sram_addr  = URAM_B_BASE
+        gamma_sram_addr  = URAM_B_BASE + Z_GAMMA * UE_VECTOR_SIZE * 2
+        beta_sram_addr   = URAM_B_BASE + Z_BETA * UE_VECTOR_SIZE * 2
+        invn_sram_addr   = URAM_B_BASE + Z_INV_N * UE_VECTOR_SIZE * 2
+        mask_sram_addr   = URAM_B_BASE + Z_MASK * UE_VECTOR_SIZE * 2 if Z_MASK is not None else None
         _, vector_uram_row = self.sram_address_to_uram_address(vector_sram_addr)
 
         bytes_per_element = 2
@@ -4978,7 +5079,7 @@ class UnifiedEngine:
         Legacy layer norm DRAM path: compile-time chunk-tiled, M-unrolled.
         """
         formats = self._resolve_tensor_formats(formats)
-        zeros_sram_addr = 0x80000
+        zeros_sram_addr = URAM_B_BASE
 
         if ZEROS_DRAM_ADDR is not None:
             zeros_dram_addr = ZEROS_DRAM_ADDR          # caller-supplied shared zeros buffer
@@ -5053,7 +5154,7 @@ class UnifiedEngine:
           :meth:`layer_norm_core_dram_dynamic`. Missing M/N/sqrt(N) registers are allocated and seeded
           from compile-time values, so the former runtime-M-only contract is handled by this path.
           ``gpr_n_scale_reg`` / ``gpr_rms_scale_reg`` are deprecated/ignored. ``MASK_DRAM_ADDR``
-          optionally enables non-64-aligned N via host-side zero padding.
+          optionally enables non-vector-aligned N via host-side zero padding.
         - No runtime arguments (default): :meth:`layer_norm_core_dram_legacy` — compile-time
           chunk-tiled, M-unrolled path.
 
@@ -5147,15 +5248,15 @@ class UnifiedEngine:
         formats = self._resolve_tensor_formats(formats)
         assert N % UE_VECTOR_SIZE == 0 and N >= 64, f"N must be a multiple of {UE_VECTOR_SIZE} and >= 64"
         assert N % 2 == 0, "N must be even for RoPE half layout"
-        assert N >= 128, "N must be >= 128 so half-vector SRAM offsets are 128-byte aligned"
+        assert N >= 2 * UE_VECTOR_SIZE, "N must be >= 2 * UE_VECTOR_SIZE so half-vector SRAM offsets are row-aligned"
         half = N // 2
         bytes_per_elem = 2
         sram_x   = 0x00000
         sram_a   = 0x20000
         sram_d   = 0x40000
-        sram_cos = 0x80000
-        sram_sin = 0x80000 + N * bytes_per_elem
-        sram_bc  = 0x80000 + N * bytes_per_elem * 2
+        sram_cos = URAM_B_BASE
+        sram_sin = URAM_B_BASE + N * bytes_per_elem
+        sram_bc  = URAM_B_BASE + N * bytes_per_elem * 2
         self.accelerator_memory_to_sram(accelerator_dram_address=input_dram_addr, sram_address=sram_x, element_size=N)
         if rope_size_reg is not None:
             self.generate_instruction_add_imm(rope_size_reg, ue_35bit_addr_shifter(cos_dram_addr), tmp_reg)
@@ -5187,25 +5288,27 @@ class UnifiedEngine:
                                 packed_table_addr: int, pos_reg: int, tmp_reg: int,
                                 output_pos_strided: bool = False,
                                 *, formats: Optional[TensorFormats] = None) -> int:
-        """Single-token decode HF RoPE for head_dim ``N < 128`` (the decode analog of
-        :meth:`rope_hf_core_dram_d64_pbi`). :meth:`rope_hf_core_decode` asserts ``N >= 128``;
-        this is the N<128 path. Caller must bracket with start_capture()/stop_capture().
+        """Single-token decode HF RoPE for head_dim ``N < 2 * UE_VECTOR_SIZE`` (the decode analog of
+        :meth:`rope_hf_core_dram_d64_pbi`). :meth:`rope_hf_core_decode` asserts ``N >= 2 * UE_VECTOR_SIZE``;
+        this handles head_dim=128 on a 128-lane engine. Caller must bracket with
+        start_capture()/stop_capture().
 
         The token at runtime position ``pos_reg`` (= gpr_seq_len) is roped against the contiguous
         per-token packed table ``[cos(N) || sin(N)]`` (sin first half pre-negated on the host); the
         token's row lives at ``packed_table_addr + pos * 2*N*bpe``.
 
-        Alignment discipline (why this path exists): each N/2-element half is < 128 bytes, i.e. half
-        a URAM row, and SRAM cannot be addressed mid-row. Each slice is loaded into the START of its
-        own 128-byte URAM row via register-addressed DMAs (DRAM is byte-addressable; SRAM targets
-        stay row-aligned). No PBI pointers are used.
+        Alignment discipline: each N/2-element half is smaller than one URAM
+        row, and SRAM cannot be addressed mid-row. Each slice is loaded into the
+        start of its own UE_ROW_BYTES slot via register-addressed DMAs. The half
+        size must satisfy the active AXI beat alignment. No PBI pointers are used.
 
         input_dram_addr    : single freshly-projected row (static — no position offset).
         output_pos_strided : True  -> write to ``output_dram_addr + pos*N*bpe`` (KV-cache slot, K).
                              False -> write to ``output_dram_addr`` (fixed slot, e.g. Q_PERM).
         """
         formats = self._resolve_tensor_formats(formats)
-        assert 0 < N < 128 and N % 2 == 0, "rope_hf_core_decode_d64 is the N<128 even path"
+        assert 0 < N < 2 * UE_VECTOR_SIZE and N % 2 == 0, (
+            f"rope_hf_core_decode_d64 requires even N < {2 * UE_VECTOR_SIZE}")
         bpe = 2
         half = N // 2
         half_bytes = half * bpe
@@ -5213,14 +5316,14 @@ class UnifiedEngine:
         rope_row_bytes = 2 * row_bytes          # [cos(N) | sin(N)] per token
         shift = ue_35bit_addr_shifter
 
-        SLOT = 128
+        SLOT = UE_ROW_BYTES
         uram_x_lo      = 0x00000                # URAM_A (x + cos-products + results)
-        uram_x_hi      = 0x00080
-        uram_a_lo      = 0x00100
-        uram_a_hi      = 0x00180
-        uram_result_lo = 0x00200
-        uram_result_hi = 0x00280
-        uram_cos_lo    = 0x80000                # URAM_B (cos/sin slices + sin-products)
+        uram_x_hi      = SLOT
+        uram_a_lo      = 2 * SLOT
+        uram_a_hi      = 3 * SLOT
+        uram_result_lo = 4 * SLOT
+        uram_result_hi = 5 * SLOT
+        uram_cos_lo    = URAM_B_BASE                # URAM_B (cos/sin slices + sin-products)
         uram_cos_hi    = uram_cos_lo + SLOT
         uram_sin_lo    = uram_cos_hi + SLOT
         uram_sin_hi    = uram_sin_lo + SLOT
@@ -5277,7 +5380,7 @@ class UnifiedEngine:
 
         - Any runtime dimension/address GPR: :meth:`rope_hf_core_dram_dynamic`. Missing M/N registers
           are allocated and seeded from compile-time values. The dynamic core includes the native
-          padded-split branch needed when ``N < 128``.
+          padded-split branch needed when ``N < 2 * UE_VECTOR_SIZE``.
         - No runtime GPRs (default): :meth:`rope_hf_core_dram_legacy` — Python-unrolled rows.
         """
         formats = self._resolve_tensor_formats(formats)
@@ -5308,7 +5411,7 @@ class UnifiedEngine:
         """
         formats = self._resolve_tensor_formats(formats)
         assert M >= 1, "M must be at least 1"
-        assert N % UE_VECTOR_SIZE == 0 and N >= 128, (
+        assert N % (2 * UE_VECTOR_SIZE) == 0 and N >= 2 * UE_VECTOR_SIZE, (
             f"N must be a multiple of {UE_VECTOR_SIZE} and >= 128")
         assert N % 2 == 0, "N must be even for RoPE half layout"
         assert sin_dram_addr == cos_dram_addr + N * 2, (
@@ -5325,7 +5428,7 @@ class UnifiedEngine:
         # URAM_B=[cos+sin batch | b batch].
         sram_x_base = 0x00000
         sram_a_base = sram_x_base + chunk_rows * row_bytes
-        sram_rope_base = 0x80000
+        sram_rope_base = URAM_B_BASE
         sram_b_base = sram_rope_base + chunk_rows * rope_row_bytes
 
         for row_start, rows_take in self.chunk_ranges(M, chunk_rows):
@@ -5372,12 +5475,12 @@ class UnifiedEngine:
         ``gpr_cos_addr`` are optional GPR indices (1..63) holding the input / output / cos-table
         base as a **word** address (``byte >> 3``); ``sin`` stays contiguous after ``cos`` (the
         ``sin == cos + row`` invariant holds at runtime too). When given, that base is sourced from
-        the GPR so one captured program serves any placement. In the N<128 branch the bases seed the
+        the GPR so one captured program serves any placement. In the N<2*lanes branch the bases seed the
         internal per-row cursor registers (copied so the caller's GPR is preserved across the loop);
-        in the N>=128 branch they override the PBI pointer bases. ``None`` → literal. See
+        in the N>=2*lanes branch they override the PBI pointer bases. ``None`` → literal. See
         :meth:`eltwise_core_dram_pbi`.
 
-        When N//2 * 2 < 128 (e.g. N=64, half=32), each half is placed in a padded 128-byte SRAM
+        When N < 2*UE_VECTOR_SIZE, each half is placed in a padded vector-width SRAM
         slot. Eight PBI pointers are used (2×x, 4×rope, 2×output), each transferring half_bytes
         per iteration with row-stride advances.
         """
@@ -5387,16 +5490,16 @@ class UnifiedEngine:
         self._validate_addr_gprs("rope_hf_core_dram_pbi", gpr_M_reg, {
             "gpr_input_addr": gpr_input_addr, "gpr_out_addr": gpr_out_addr, "gpr_cos_addr": gpr_cos_addr,
         })
-        # The padded-split branch (N<128) places each half in its own 128-byte SRAM slot, so on
+        # The padded-split branch (N<2*lanes) places each half in its own SRAM row, so on
         # the SRAM side it only needs even N. Its per-half DMAs, however, start at multiples of
-        # half_bytes (= N bytes) in DRAM. DMA start is 8-byte aligned; N bytes must
-        # still be a beat multiple so each half starts on a legal ISA address
-        # (32 B at 256-bit, 64 B at 512-bit; asserted below). The N>=128 branch
-        # slices SRAM mid-row, which requires 64-aligned halves (N a multiple of 64).
-        if N < 128:
-            assert 0 < N < 128, "padded-split RoPE expects 0 < N < 128"
+        # half_bytes (= N bytes) in DRAM. This helper stages beat-sized halves
+        # (32 B at 256-bit, 64 B at 512-bit; asserted below). The large-N branch
+        # needs vector-aligned halves (N a multiple of 2*lanes),
+        # which are also beat-aligned.
+        if N < 2 * UE_VECTOR_SIZE:
+            assert 0 < N < 2 * UE_VECTOR_SIZE, "padded-split RoPE expects 0 < N < 2 * UE_VECTOR_SIZE"
         else:
-            assert N % UE_VECTOR_SIZE == 0, f"N>=128 RoPE expects N a multiple of {UE_VECTOR_SIZE}"
+            assert N % (2 * UE_VECTOR_SIZE) == 0, f"RoPE expects N a multiple of {UE_VECTOR_SIZE}"
         if gpr_M_reg is None or not (1 <= gpr_M_reg <= 15):
             raise ValueError(f"rope_hf_core_dram_pbi: gpr_M_reg must be a GPR index 1..15, got {gpr_M_reg}")
 
@@ -5405,8 +5508,8 @@ class UnifiedEngine:
         half_bytes = half * bytes_per_elem
         row_bytes = N * bytes_per_elem
         rope_row_bytes = 2 * row_bytes
-        SRAM_SLOT = 128
-        needs_padding = half_bytes < SRAM_SLOT  # True when N < 128 (e.g. N=64, half=32)
+        SRAM_SLOT = UE_ROW_BYTES
+        needs_padding = half_bytes < SRAM_SLOT  # True when N < 2 * UE_VECTOR_SIZE (e.g. N=64, half=32)
 
         assert sin_dram_addr == cos_dram_addr + row_bytes, "PBI RoPE expects contiguous [cos, sin] rows"
 
@@ -5416,7 +5519,7 @@ class UnifiedEngine:
                 f"rope_hf_core_dram_pbi (padded-split): half_bytes (N={N})",
                 hint="slice DMAs must start on an AXI-beat boundary; "
                      "host-pad each rotate-half up to a beat multiple")
-            # Padded split layout: each half occupies a full 128-byte SRAM slot.
+            # Padded split layout: each half occupies a full SRAM row.
             # No PBI pointers — ISA registers (x_reg, cos_reg, out_reg) track the current-row
             # DRAM addresses and are incremented by the relevant stride at the end of each
             # loop body via ADD_IMM.  Per-halfrow loads/stores use
@@ -5427,7 +5530,7 @@ class UnifiedEngine:
             sram_a_hi      = sram_a_lo + SRAM_SLOT
             sram_result_lo = sram_a_hi + SRAM_SLOT
             sram_result_hi = sram_result_lo + SRAM_SLOT
-            sram_cos_lo    = 0x80000
+            sram_cos_lo    = URAM_B_BASE
             sram_cos_hi    = sram_cos_lo + SRAM_SLOT
             sram_sin_lo    = sram_cos_hi + SRAM_SLOT
             sram_sin_hi    = sram_sin_lo + SRAM_SLOT
@@ -5501,13 +5604,13 @@ class UnifiedEngine:
             self.release_isa_reg()  # cos_reg
             self.release_isa_reg()  # x_reg
         else:
-            # N >= 128: half >= 64 so half_bytes >= 128 — naturally SRAM-slot-aligned
+            # N >= 2 * UE_VECTOR_SIZE: each half contains whole SRAM rows.
             sram_x = 0x00000
             sram_a = 0x20000
             sram_d = 0x40000
-            sram_cos = 0x80000
-            sram_sin = 0x80000 + N * bytes_per_elem
-            sram_bc = 0x80000 + N * bytes_per_elem * 2
+            sram_cos = URAM_B_BASE
+            sram_sin = URAM_B_BASE + N * bytes_per_elem
+            sram_bc = URAM_B_BASE + N * bytes_per_elem * 2
 
             assert sin_dram_addr == cos_dram_addr + row_bytes, "PBI RoPE expects contiguous [cos, sin] rows"
             x_uram_type, x_uram_addr = self.sram_address_to_uram_address(sram_x)
@@ -5611,7 +5714,7 @@ class UnifiedEngine:
 
         Follows the shape of the HW-confirmed :meth:`rms_norm_core_dram_dynamic` and
         :meth:`matmat_mul_core_dynamic`: each eltwise op spans the whole head_dim (or half) in one
-        hardware op rather than 64 elements at a time, which requires a PBI pointer (only PBI field
+        hardware op rather than one vector row at a time, which requires a PBI pointer (only PBI field
         overrides can set ``URAM_ROW_SIZE`` / ``DMA_LENGTH`` at execute time — the register-addressed
         path can move only the DRAM address, not the length).
 
@@ -5640,16 +5743,16 @@ class UnifiedEngine:
 
         **Row batching.** DMAing one row at a time pays a fixed per-DMA setup cost on every row;
         batching ``rows_take`` rows into one transfer amortizes it. ``chunk_rows`` is computed at
-        runtime from the URAM budget: URAM_A holds x/out + a = ``2*(N/64)`` rows/token, URAM_B holds
-        cos+sin + b = ``3*(N/64)`` rows/token, so ``chunk_rows = URAM_NEAR_FULL_ADDR // (3*N/64)``
+        runtime from the URAM budget: URAM_A holds x/out + a = ``2*(N/lanes)`` rows/token, URAM_B holds
+        cos+sin + b = ``3*(N/lanes)`` rows/token, so ``chunk_rows = URAM_NEAR_FULL_ADDR // (3*N/lanes)``
         (URAM_B binds). The outer while-loop runs ``ceil(M / chunk_rows)`` batches
         (``rows_take = min(remaining, chunk_rows)``), matmat's M-tile idiom.
 
-        ``gpr_M_reg`` (1..15, batch row count) and ``gpr_N_reg`` (1..63, derives N/64, N/128, strides)
+        ``gpr_M_reg`` (1..15, batch row count) and ``gpr_N_reg`` (1..63, derives N/lanes, N/(2*lanes), strides)
         are required and caller-primed. ``M`` / ``N`` are template / FLOPs-accounting only. Optional
         ``gpr_input_addr`` / ``gpr_out_addr`` / ``gpr_cos_addr`` source the input / output / cos DRAM
         bases from GPRs (word addr = ``byte >> 3``); ``None`` -> literal. ``N`` must be a multiple of
-        128 (each rotate-half is 64-row aligned); non-64-aligned head_dim is served by host padding
+        2*UE_VECTOR_SIZE (each rotate-half consists of complete SRAM rows); non-vector-aligned head_dim is served by host padding
         (see ``_rope_padded_layout`` in user_hw_test.py). Consumes the identical table layout as
         legacy so existing tests pass unchanged.
 
@@ -5657,7 +5760,7 @@ class UnifiedEngine:
         """
         formats = self._resolve_tensor_formats(formats)
         fn = "rope_hf_core_dram_dynamic"
-        if N < 128:
+        if N < 2 * UE_VECTOR_SIZE:
             return self._rope_hf_core_dram_dynamic_small_n(
                 M, N, input_dram_addr, output_dram_addr, cos_dram_addr, sin_dram_addr,
                 gpr_M_reg=gpr_M_reg, gpr_input_addr=gpr_input_addr,
@@ -5675,21 +5778,21 @@ class UnifiedEngine:
         for _nm, _rg in (("gpr_input_addr", gpr_input_addr), ("gpr_out_addr", gpr_out_addr), ("gpr_cos_addr", gpr_cos_addr)):
             if _rg is not None and _rg == gpr_N_reg:
                 raise ValueError(f"{fn}: {_nm}={_rg} collides with gpr_N_reg={gpr_N_reg}")
-        assert N >= 128 and N % 128 == 0, (
-            f"{fn} handles the N>=128 path with 64-row-aligned halves; N must be a multiple of 128, "
-            f"got N={N}. Use the d64 path for head_dim < 128.")
+        assert N >= 2 * UE_VECTOR_SIZE and N % (2 * UE_VECTOR_SIZE) == 0, (
+            f"{fn} handles vector-aligned halves; N must be a multiple of {2 * UE_VECTOR_SIZE}, "
+            f"got N={N}. Use the d64 path for head_dim < {2 * UE_VECTOR_SIZE}.")
         assert sin_dram_addr == cos_dram_addr + N * 2, "RoPE expects contiguous [cos, sin] rows"
         assert self.is_capture_on, f"{fn}() requires active capture"
-        # One token needs 3*(N/64) URAM_B rows (cos+sin + b); a single batch of >=1 row must fit the
-        # 12-bit (4095) URAM row-address ceiling. (URAM_A needs only 2*(N/64), so URAM_B always binds.)
+        # One token needs 3*(N/lanes) URAM_B rows (cos+sin + b); a single batch of >=1 row must fit the
+        # 12-bit (4095) URAM row-address ceiling. (URAM_A needs only 2*(N/lanes), so URAM_B always binds.)
         assert 3 * (N // UE_VECTOR_SIZE) <= URAM_NEAR_FULL_ADDR, (
-            f"{fn}: N={N} too large — 3*(N/64)={3*(N//UE_VECTOR_SIZE)} rows exceeds "
+            f"{fn}: N={N} too large — 3*(N/lanes)={3*(N//UE_VECTOR_SIZE)} rows exceeds "
             f"URAM_NEAR_FULL_ADDR={URAM_NEAR_FULL_ADDR}; one token must fit URAM_B staging.")
 
         # Fixed SRAM bank anchors (row 0 of each bank). Region *bases* within a bank are runtime
         # (chunk_rows-scaled) so they live in registers, not here.
         SRAM_A = 0x00000   # URAM_A row 0: x / out region base
-        SRAM_B = 0x80000   # URAM_B row 0: cos+sin region base
+        SRAM_B = URAM_B_BASE   # URAM_B row 0: cos+sin region base
         IN_BASE_W  = ue_35bit_addr_shifter(input_dram_addr)
         COS_BASE_W = ue_35bit_addr_shifter(cos_dram_addr)
         OUT_BASE_W = ue_35bit_addr_shifter(output_dram_addr)
@@ -5699,9 +5802,9 @@ class UnifiedEngine:
             r = self.alloc_isa_reg(); _alloc_list.append(r); return r
 
         # --- N-derived counts / strides (words = byte >> 3) ---
-        n_rows_reg     = _alloc()  # N/64   (full-row URAM span & row stride)
-        half_rows_reg  = _alloc()  # N/128  (rotate-half URAM span & half offset)
-        rope_rows_reg  = _alloc()  # N/32   (cos+sin URAM rows/token = 2*n_rows)
+        n_rows_reg     = _alloc()  # N/lanes   (full-row URAM span & row stride)
+        half_rows_reg  = _alloc()  # N/(2*lanes)  (rotate-half URAM span & half offset)
+        rope_rows_reg  = _alloc()  # 2*N/lanes   (cos+sin URAM rows/token = 2*n_rows)
         row_words_reg  = _alloc()  # N/4    (x/out per-row DRAM word stride: N*2 bytes >> 3)
         rope_row_words_reg = _alloc()  # N/2 (cos+sin per-row DRAM word stride: 2N*2 bytes >> 3)
         # --- batch bookkeeping ---
@@ -5736,9 +5839,9 @@ class UnifiedEngine:
                 self.generate_instruction_add_set(dst_reg, lit_base_w)
 
         # ===== Phase 1: derive N-dependent counts / strides =====
-        self.generate_instruction_shr(n_rows_reg, gpr_N_reg, 6)          # N/64
-        self.generate_instruction_shr(half_rows_reg, gpr_N_reg, 7)       # N/128
-        self.generate_instruction_shr(rope_rows_reg, gpr_N_reg, 5)       # N/32  (= 2*n_rows)
+        self.generate_instruction_shr(n_rows_reg, gpr_N_reg, UE_VECTOR_SHIFT)          # N/lanes
+        self.generate_instruction_shr(half_rows_reg, gpr_N_reg, UE_ROW_BYTE_SHIFT)       # N/(2*lanes)
+        self.generate_instruction_shr(rope_rows_reg, gpr_N_reg, UE_VECTOR_SHIFT - 1)       # 2*N/lanes  (= 2*n_rows)
         self.generate_instruction_shr(row_words_reg, gpr_N_reg, 2)       # N*2 bytes >> 3 = N/4 words
         self.generate_instruction_shr(rope_row_words_reg, gpr_N_reg, 1)  # 2N*2 bytes >> 3 = N/2 words
 
@@ -5782,8 +5885,8 @@ class UnifiedEngine:
         body_start_inst_cnt = self.capture_count
 
         # --- batch DMA loads: rows_take rows of x -> URAM_A, rows_take rows of [cos|sin] -> URAM_B ---
-        self.generate_instruction_mul32_shl_reg(dma_len_x_reg, rows_take_reg, n_rows_reg, 7)     # rows_take*N*2 bytes
-        self.generate_instruction_mul32_shl_reg(dma_len_rope_reg, rows_take_reg, rope_rows_reg, 7)  # rows_take*2N*2 bytes
+        self.generate_instruction_mul32_shl_reg(dma_len_x_reg, rows_take_reg, n_rows_reg, UE_ROW_BYTE_SHIFT)     # rows_take*N*2 bytes
+        self.generate_instruction_mul32_shl_reg(dma_len_rope_reg, rows_take_reg, rope_rows_reg, UE_ROW_BYTE_SHIFT)  # rows_take*2N*2 bytes
         _set(ptr_x, PBI_FIELD.DRAM_ADDR, x_cur_reg)
         _set(ptr_x, PBI_FIELD.DMA_LENGTH, dma_len_x_reg)
         self.accelerator_memory_to_sram(accelerator_dram_address=0, sram_address=SRAM_A, element_size=0, inst_pointer_idx=ptr_x)
@@ -5906,16 +6009,16 @@ class UnifiedEngine:
         assert group_size >= 1, "group_size must be at least 1"
         assert N % UE_VECTOR_SIZE == 0 and N >= 64, f"N must be a multiple of {UE_VECTOR_SIZE} and >= 64"
         assert N % 2 == 0, "N must be even for RoPE half layout"
-        assert N >= 128, "N must be >= 128 so half-vector SRAM offsets are 128-byte aligned"
+        assert N >= 2 * UE_VECTOR_SIZE, "N must be >= 2 * UE_VECTOR_SIZE so half-vector SRAM offsets are row-aligned"
         half = N // 2
         bytes_per_elem = 2
         row_bytes = N * bytes_per_elem
         rope_row_bytes = 2 * row_bytes
         sram_x = 0x00000
         sram_a = 0x20000
-        sram_cos = 0x80000
-        sram_sin = 0x80000 + N * bytes_per_elem
-        sram_bc = 0x80000 + N * bytes_per_elem * 2
+        sram_cos = URAM_B_BASE
+        sram_sin = URAM_B_BASE + N * bytes_per_elem
+        sram_bc = URAM_B_BASE + N * bytes_per_elem * 2
         for row_idx in range(M):
             # Dynamic loads the contiguous [cos|sin] row once and reuses it for every query group.
             self.accelerator_memory_to_sram(accelerator_dram_address=cos_dram_addr + row_idx * rope_row_bytes,
@@ -5942,7 +6045,7 @@ class UnifiedEngine:
         ``[M, group_size, N]``, RoPE rows ``[M, N]``; one cos/sin row is loaded once per group and
         shared by all ``group_size`` Q rows (the group loop re-reads it from URAM_B, saving
         ``group_size-1`` rope loads/token vs a per-Q-row reload). Each Q row is roped with full-row
-        runtime-length eltwise ops (one op spans the whole head_dim / half), not 64 elements at a time.
+        runtime-length eltwise ops (one op spans the whole head_dim / half), not one vector row at a time.
 
         **Four PBI pointers**: ``ptr_rope`` (cos+sin load, once per outer M iter -> URAM_B row 0),
         ``ptr_x`` (Q-row load, per group member -> URAM_A row 0), ``ptr_compute`` (shared by the 4
@@ -5953,12 +6056,12 @@ class UnifiedEngine:
         Per Q row (identical math to legacy; ``[cos|sin]`` table with sin lower half pre-negated):
         ``a = x*cos`` (full->URAM_A), ``b[:h]=x[h:]*sin[:h]`` + ``b[h:]=x[:h]*sin[h:]`` (half->URAM_B),
         ``out = a+b`` (full->URAM_A in place). URAM_A: x/out@0, a@n_rows; URAM_B: cos@0, sin@n_rows,
-        b@2*n_rows -> URAM_B needs 3*(N/64) rows (must fit the 4095 row ceiling).
+        b@2*n_rows -> URAM_B needs 3*(N/lanes) rows (must fit the 4095 row ceiling).
 
         ``gpr_M_reg`` (1..15) and ``gpr_N_reg`` (1..63) required; ``gpr_group_reg`` (1..15) optional
         (runtime group_size; ``None`` -> compile-time ``group_size``). Optional ``gpr_input_addr`` /
         ``gpr_out_addr`` / ``gpr_cos_addr`` source DRAM bases from GPRs (word addr = ``byte >> 3``).
-        N>=128, multiple of 128; non-64-aligned head_dim via host padding, same as the non-GQA core.
+        N>=2*UE_VECTOR_SIZE, multiple of 2*UE_VECTOR_SIZE; non-vector-aligned head_dim via host padding, same as the non-GQA core.
         Caller brackets with start_capture() and primes the supplied registers.
 
         **Status: offline-validated only (HW-UNVALIDATED)**.
@@ -5981,16 +6084,16 @@ class UnifiedEngine:
         for _nm, _rg in (("gpr_input_addr", gpr_input_addr), ("gpr_out_addr", gpr_out_addr), ("gpr_cos_addr", gpr_cos_addr)):
             if _rg is not None and _rg in (gpr_N_reg, gpr_group_reg):
                 raise ValueError(f"{fn}: {_nm}={_rg} collides with gpr_N_reg/gpr_group_reg")
-        assert N >= 128 and N % 128 == 0, (
-            f"{fn} handles the N>=128 path with 64-row-aligned halves; N must be a multiple of 128, got N={N}.")
+        assert N >= 2 * UE_VECTOR_SIZE and N % (2 * UE_VECTOR_SIZE) == 0, (
+            f"{fn} handles vector-aligned halves; N must be a multiple of {2 * UE_VECTOR_SIZE}, got N={N}.")
         assert sin_dram_addr == cos_dram_addr + N * 2, "GQA RoPE expects contiguous [cos, sin] rows"
         assert self.is_capture_on, f"{fn}() requires active capture"
         assert 3 * (N // UE_VECTOR_SIZE) <= URAM_NEAR_FULL_ADDR, (
-            f"{fn}: N={N} too large — 3*(N/64)={3*(N//UE_VECTOR_SIZE)} rows exceeds "
+            f"{fn}: N={N} too large — 3*(N/lanes)={3*(N//UE_VECTOR_SIZE)} rows exceeds "
             f"URAM_NEAR_FULL_ADDR={URAM_NEAR_FULL_ADDR}.")
 
         SRAM_A = 0x00000   # URAM_A row 0: x / out
-        SRAM_B = 0x80000   # URAM_B row 0: cos (sin @ n_rows, b @ 2*n_rows)
+        SRAM_B = URAM_B_BASE   # URAM_B row 0: cos (sin @ n_rows, b @ 2*n_rows)
         IN_BASE_W  = ue_35bit_addr_shifter(input_dram_addr)
         COS_BASE_W = ue_35bit_addr_shifter(cos_dram_addr)
         OUT_BASE_W = ue_35bit_addr_shifter(output_dram_addr)
@@ -5999,9 +6102,9 @@ class UnifiedEngine:
         def _alloc():
             r = self.alloc_isa_reg(); _alloc_list.append(r); return r
 
-        n_rows_reg     = _alloc()  # N/64  (a-region base in URAM_A; sin base in URAM_B; full row_size)
-        half_rows_reg  = _alloc()  # N/128 (x2 row; rotate-half span)
-        rope_rows_reg  = _alloc()  # N/32  (b-region base in URAM_B = 2*n_rows)
+        n_rows_reg     = _alloc()  # N/lanes  (a-region base in URAM_A; sin base in URAM_B; full row_size)
+        half_rows_reg  = _alloc()  # N/(2*lanes) (x2 row; rotate-half span)
+        rope_rows_reg  = _alloc()  # 2*N/lanes  (b-region base in URAM_B = 2*n_rows)
         row_words_reg  = _alloc()  # N/4   (x/out per-Q-row DRAM word stride)
         rope_row_words_reg = _alloc()  # N/2 (cos+sin per-outer-row DRAM word stride)
         x_row_bytes_reg  = _alloc()  # N*2   (x/out DMA length)
@@ -6023,9 +6126,9 @@ class UnifiedEngine:
                 self.generate_instruction_add_set(dst_reg, lit_base_w)
 
         # ===== Phase 1: derive N-dependent counts / strides =====
-        self.generate_instruction_shr(n_rows_reg, gpr_N_reg, 6)          # N/64
-        self.generate_instruction_shr(half_rows_reg, gpr_N_reg, 7)       # N/128
-        self.generate_instruction_shr(rope_rows_reg, gpr_N_reg, 5)       # N/32
+        self.generate_instruction_shr(n_rows_reg, gpr_N_reg, UE_VECTOR_SHIFT)          # N/lanes
+        self.generate_instruction_shr(half_rows_reg, gpr_N_reg, UE_ROW_BYTE_SHIFT)       # N/(2*lanes)
+        self.generate_instruction_shr(rope_rows_reg, gpr_N_reg, UE_VECTOR_SHIFT - 1)       # 2*N/lanes
         self.generate_instruction_shr(row_words_reg, gpr_N_reg, 2)       # N/4 words
         self.generate_instruction_shr(rope_row_words_reg, gpr_N_reg, 1)  # N/2 words
         self.generate_instruction_shl(x_row_bytes_reg, gpr_N_reg, 1)     # N*2 bytes
@@ -6133,9 +6236,9 @@ class UnifiedEngine:
                             gpr_input_addr: Optional[int] = None, gpr_out_addr: Optional[int] = None,
                             gpr_cos_addr: Optional[int] = None, gpr_sin_addr: Optional[int] = None,
                             *, formats: Optional[TensorFormats] = None) -> int:
-        """HF RoPE via a swap-matmul rotate-half, for **small head_dim (N=64)** where each ``N/2``-wide
-        rotate-half is a *sub-URAM-row* slice (< 64 elements) and so cannot be addressed in URAM the way
-        :meth:`rope_hf_core_dram_dynamic` does for N>=128. Rotate-half is a batched matmul against a
+        """HF RoPE via a swap-matmul rotate-half for small head dimensions where each ``N/2``-wide
+        rotate-half is smaller than one SRAM row and cannot be addressed in URAM the way
+        :meth:`rope_hf_core_dram_dynamic` does for N>=2*UE_VECTOR_SIZE. Rotate-half is a batched matmul against a
         static swap permutation, then the elementwise finish runs full-width::
 
             rot = X @ P_swap                 # [M,N]@[N,N], P[n,(n+N/2)%N]=1 -> rot = [x_hi, x_lo]
@@ -6200,12 +6303,11 @@ class UnifiedEngine:
         output_uram_type, output_uram_start_addr = self.sram_address_to_uram_address(output_sram_wb_addr)
         row_size = (element_size + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE # round up to the nearest multiple of UE_VECTOR_SIZE - K is inner dimension of the matrix
 
-        assert data_type in (TYPE.IF4, TYPE.IF8, TYPE.TQ4), f"data_type={data_type} must be one of TYPE.IF4, TYPE.IF8, TYPE.TQ4"
+        assert data_type in (TYPE.INT2, TYPE.IF4, TYPE.IF8, TYPE.TQ4), f"data_type={data_type} must be one of TYPE.IF4, TYPE.IF8, TYPE.TQ4"
 
-        if data_type == TYPE.IF4 or data_type == TYPE.TQ4:
-            dma_length = element_size >> 1
-        elif data_type == TYPE.IF8:
-            dma_length = element_size
+        if element_size % UE_VECTOR_SIZE:
+            raise ValueError("Dequantize requires complete vector blocks")
+        dma_length = ue_weight_bytes(element_size, data_type)
 
         self.accelerator_memory_to_scale_sram(accelerator_dram_address=SCALE_INPUT_DRAM_ADDR, element_size=row_size)
 
@@ -6295,7 +6397,7 @@ class UnifiedEngine:
         The hardware auto-loads the lowest 256 bits of URAM-B[0] into the TQ4
         codebook register on the rising edge of every DEQUANTIZE / DOT_PRODUCT
         dma_start. Entries use ``formats.codebook``. Pad the 16 entries (32 bytes)
-        up to a full 128-byte URAM row so one 64-element transfer copies them into place.
+        to a full vector-width URAM row so one row transfer copies them into place.
         """
         formats = self._resolve_tensor_formats(formats)
         if codebook_bf16.dtype != formats.codebook.dtype:
@@ -6316,7 +6418,7 @@ class UnifiedEngine:
         DEQUANTIZE / DOT_PRODUCT op so URAM-B[0] is primed when dma_start
         rises and the on-chip auto-load FSM latches the codebook register.
         """
-        URAM_B_BASE_SRAM_ADDR = 0x80000
+        URAM_B_BASE_SRAM_ADDR = URAM_B_BASE
         self.accelerator_memory_to_sram(
             accelerator_dram_address=codebook_dram_addr,
             sram_address=URAM_B_BASE_SRAM_ADDR,
@@ -6341,7 +6443,7 @@ class UnifiedEngine:
 
         - any of ``gpr_M_reg`` / ``gpr_K_reg`` / ``gpr_N_reg`` provided: :meth:`matmat_mul_core_dynamic` —
           fully dynamic path. Missing dimension GPRs are auto-allocated, seeded from the compile-time
-          scalar, and released after the call. Fixed K/N with output rows aligned to 64 elements can
+          scalar, and released after the call. Fixed K/N with output rows aligned to the vector width can
           use one strided writeback DMA per tile; runtime K/N or a runtime output row stride
           retain per-row writeback.
         - none provided (default): :meth:`matmat_mul_core_legacy` — compile-time M/K/N tiling.
@@ -6497,13 +6599,17 @@ class UnifiedEngine:
 
         formats = self._resolve_tensor_formats(formats)
         bytes_per_element = 2
+        if M <= 0 or K <= 0 or K % UE_VECTOR_SIZE:
+            raise ValueError("matmat_mul_core_legacy: M must be positive and K a positive vector multiple")
+        if N <= 0 or (M > 1 and not write_back_disable and N % (ISA_DRAM_ALIGN_BYTES // bytes_per_element)):
+            raise ValueError("matmat_mul_core_legacy: N must be positive and multi-row output rows must be 8-byte aligned")
         bias_enable = C_DRAM_ADDR is not None
 
         if bias_enable:
             assert bias_mode in ("broadcast_N", "full_matrix"), f"bias_mode={bias_mode} must be either 'broadcast_N' or 'full_matrix'"
 
         if is_B_quantized:
-            assert data_type in (TYPE.IF4, TYPE.IF8), f"data_type={data_type} must be one of TYPE.IF4, TYPE.IF8"
+            assert data_type in (TYPE.INT2, TYPE.IF4, TYPE.IF8, TYPE.TQ4), f"data_type={data_type} must be one of TYPE.IF4, TYPE.IF8"
 
         assert sum([gelu_enable, silu_enable, sigmoid_enable, clamp_enable, log_enable]) <= 1, "only one activation can be True"
 
@@ -6520,18 +6626,17 @@ class UnifiedEngine:
         N_chunk = min(N, (URAM_NEAR_FULL_ELEMENTS // K) // UE_VECTOR_SIZE * UE_VECTOR_SIZE)
         N_chunk_aligned = None
         if N_chunk < UE_VECTOR_SIZE:
-            # Try 32 then 16 columns. At K >= 8192 a 32-column strip needs
-            # 4096 URAM_B rows, past the 12-bit row field (max 4095), so K in
-            # [8192, 16320] gets 16 columns: a 32-byte output row, which is half
-            # a beat on a 512-bit master and starts mid-beat for every odd strip.
-            # The master's non-aligned writes handle that (#1185).
-            if (K * 32) <= URAM_NEAR_FULL_ELEMENTS:
-                N_chunk = 32
-            elif (K * 16) <= URAM_NEAR_FULL_ELEMENTS:
-                N_chunk = 16
-            else:
-                assert False, f"N={N} is too large to fit in URAM_NEAR_FULL_ELEMENTS={URAM_NEAR_FULL_ELEMENTS}"
-            N_chunk_aligned = UE_VECTOR_SIZE
+            # Partial output rows still use all lanes for every dot product.
+            # A 16-column strip writes 32 bytes: half an AXI512 beat. The
+            # master's non-aligned writes handle each odd strip's mid-beat
+            # address, so the bus width does not set the minimum strip (#1185).
+            N_chunk = next((width for width in (64, 32, 16)
+                            if width < UE_VECTOR_SIZE and width <= N
+                            and K * width <= URAM_NEAR_FULL_ELEMENTS), None)
+            if N_chunk is None:
+                raise ValueError(f"K={K}, N={N} cannot fit a partial output strip")
+        if N_chunk % UE_VECTOR_SIZE:
+            N_chunk_aligned = ((N_chunk + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE) * UE_VECTOR_SIZE
 
         assert N_chunk <= N, f"N_chunk={N_chunk} must be less than or equal to N={N}"
 
@@ -6565,23 +6670,21 @@ class UnifiedEngine:
                                             element_size=m_take * K)
 
             output_sram_wb_addr = 0x00000 + m_take * K * bytes_per_element
-            assert output_sram_wb_addr < 0x80000, f"output_sram_wb_addr={output_sram_wb_addr} is greater than or equal to 0x80000, which is the size of URAM_B"
+            assert output_sram_wb_addr < URAM_B_BASE, f"output_sram_wb_addr={output_sram_wb_addr} is greater than or equal to URAM_B_BASE, which is the size of URAM_B"
 
             clear_en = 1
             for j, n_take in self.chunk_ranges(N, N_chunk):
+                output_row_width = ((n_take + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE) * UE_VECTOR_SIZE
                 if is_B_quantized:
-                    if data_type == TYPE.IF4:
-                        offset = j * K >> 1
-                    elif data_type == TYPE.IF8:
-                        offset = j * K
+                    offset = ue_weight_bytes(j * K, data_type)
                     self.start_queue_for_bf16_dequantize_operation(VECTOR_INPUT_DRAM_ADDR=B_DRAM_ADDR + offset,
                                                                   SCALE_INPUT_DRAM_ADDR=SCALE_DRAM_ADDR + ((j * K) // UE_VECTOR_SIZE) * bytes_per_element,
                                                                   data_type=data_type,
-                                                                  output_sram_wb_addr=0x80000,
+                                                                  output_sram_wb_addr=URAM_B_BASE,
                                                                   element_size=n_take * K, formats=formats.with_formats(output=formats.b))
                 else:
                     self.accelerator_memory_to_sram(accelerator_dram_address=B_DRAM_ADDR + j * K * bytes_per_element,
-                                                sram_address=0x80000,
+                                                sram_address=URAM_B_BASE,
                                                 element_size=n_take * K)
 
                 if bias_enable and bias_mode == "broadcast_N":
@@ -6594,15 +6697,12 @@ class UnifiedEngine:
                                                              element_size=n_take)
 
                     in_sram_offset = output_row * K * bytes_per_element
-                    if N_chunk_aligned is None:
-                        out_sram_offset = output_row * n_take * bytes_per_element
-                    else:
-                        out_sram_offset = output_row * N_chunk_aligned * bytes_per_element
+                    out_sram_offset = output_row * output_row_width * bytes_per_element
 
                     self.start_queue_for_bf16_matvec_operation(max_clear_en=clear_en,
                                                             fmax_context_addr=output_row,
                                                             vector_sram_start_addr=0x00000 + in_sram_offset,
-                                                            matrix_sram_start_addr=0x80000,
+                                                            matrix_sram_start_addr=URAM_B_BASE,
                                                             output_sram_wb_addr=output_sram_wb_addr + out_sram_offset,
                                                             K=K,
                                                             N=n_take,
@@ -6624,18 +6724,18 @@ class UnifiedEngine:
 
                 # New way of copying with stride
                 if not write_back_disable:
-                    if N_chunk_aligned is None:
+                    if n_take == output_row_width:
                         self.sram_to_accelerator_memory(sram_address=output_sram_wb_addr,
                                                     accelerator_dram_address=start_dram_address_of_partial_matrix,
                                                     element_size=m_take * n_take,
                                                     stride_bytes_per_chunk=n_take * bytes_per_element,
                                                     stride_jump_bytes=N * bytes_per_element)
-                    else: # this means output from matrix-vector operation is non-aligned - less than UE_VECTOR_SIZE elements
+                    else:  # Padded SRAM rows need individual DRAM writeback.
                         for o_row_idx in range(m_take):
                             self.ue_memcpy_to_dram(
                                 memcpy_type=MEMCPY_TYPE.URAM.value,
                                 uram_type=URAM_SECTION.URAM_A.value,
-                                uram_src_addr=(m_take * K * bytes_per_element >> 7) + o_row_idx,
+                                uram_src_addr=(m_take * K + o_row_idx * output_row_width) >> UE_VECTOR_SHIFT,
                                 dram_dst_addr=OUTPUT_DRAM_ADDR + (i * N + j) * bytes_per_element + o_row_idx * N * bytes_per_element,
                                 memcpy_length_bytes=n_take * 2,
                             )
@@ -6652,7 +6752,7 @@ class UnifiedEngine:
                                                 sram_address=input_sram_start_addr,
                                                 element_size=m_take_chunk * N)
 
-                    output_sram_wb_addr = 0x80000 # URAM_B start
+                    output_sram_wb_addr = URAM_B_BASE # URAM_B start
                     for row_idx in range(m_take_chunk):
                         if debug_fmax:
                             zero_sram_addr = input_sram_start_addr + m_take_chunk * N * bytes_per_element
@@ -6726,7 +6826,7 @@ class UnifiedEngine:
         ALU ops (``div_reg``, ``mul32_reg``, ``shr``, ``shl``, ``reg_min``) so K and N can be
         runtime registers. The software ``for i,j in chunk_ranges`` tile loops become ISA
         while-loops (``reg_sub`` + ``JNZ``); per-row URAM/DRAM cursors are tracked in registers
-        because every PBI auto-advance delta (``K/64``, ``ceil(n_take/64)``, ``N*2``) is runtime.
+        because every PBI auto-advance delta (``K/lanes``, ``ceil(n_take/lanes)``, ``N*2``) is runtime.
 
         Args:
             M, K, N: Compile-time values used for FLOPS accounting and validation.
@@ -6753,10 +6853,14 @@ class UnifiedEngine:
         """
         formats = self._resolve_tensor_formats(formats)
         bytes_per_element = 2
+        if M <= 0 or K <= 0 or K % UE_VECTOR_SIZE:
+            raise ValueError("matmat_mul_core_dynamic: M must be positive and K a positive vector multiple")
+        if N <= 0 or (M > 1 and not write_back_disable and N % (ISA_DRAM_ALIGN_BYTES // bytes_per_element)):
+            raise ValueError("matmat_mul_core_dynamic: N must be positive and multi-row output rows must be 8-byte aligned")
         bias_enable = C_DRAM_ADDR is not None
 
         if is_B_quantized:
-            assert data_type in (TYPE.IF4, TYPE.IF8), f"matmat_mul_core_dynamic quantized-B: data_type must be IF4 or IF8, got {data_type}"
+            assert data_type in (TYPE.INT2, TYPE.IF4, TYPE.IF8, TYPE.TQ4), f"matmat_mul_core_dynamic quantized-B: data_type must be IF4 or IF8, got {data_type}"
             assert SCALE_DRAM_ADDR is not None, "matmat_mul_core_dynamic: SCALE_DRAM_ADDR required when is_B_quantized=True"
         if bias_enable:
             assert bias_mode in ("broadcast_N", "full_matrix"), (
@@ -6816,7 +6920,7 @@ class UnifiedEngine:
 
         # Strided writeback: one DMA per (M-tile, N-strip) whose DRAM row stride (N*2) is sourced from
         # a GPR at runtime (RTL stride-jump override), replacing the m_take per-row DMA loop. Requires
-        # every n_take to be a multiple of 64 so the m_take output rows are contiguous in URAM (the
+        # every n_take to be a multiple of UE_VECTOR_SIZE so the m_take output rows are contiguous in URAM (the
         # strided DMA reads URAM contiguously and writes DRAM in strided rows). That holds on the main
         # column-strip path; the sub-64 fallback (K large enough that a 64-wide strip overflows the
         # eff_z field) produces N_chunk=32 padded URAM lines and must keep per-row writeback.
@@ -6828,16 +6932,12 @@ class UnifiedEngine:
         # A caller-supplied output stride is also runtime: its byte jump might be word-aligned
         # but not AXI-beat-aligned (e.g. 68 BF16 elements = 136 bytes), requiring per-row DMA.
         # The default N*2 byte jump must fit its 21-bit PBI field without truncation.
-        _kr_ct = K // UE_VECTOR_SIZE
-        _main_nchunk_ct = min(
-            (URAM_NEAR_FULL_ELEMENTS // K) // UE_VECTOR_SIZE * UE_VECTOR_SIZE,
-            (4095 // _kr_ct) * UE_VECTOR_SIZE,
-        )
+        max_z_rows = min(4095, URAM_NEAR_FULL_ELEMENTS // UE_VECTOR_SIZE)
+        # One full strip consumes lanes * (K / lanes) SRAM rows.
+        full_vector_strips = _static_k_n and N % UE_VECTOR_SIZE == 0 and K <= max_z_rows
         use_strided_wb = (
             (not write_back_disable)
-            and (N % UE_VECTOR_SIZE == 0)
-            and (_main_nchunk_ct >= UE_VECTOR_SIZE)
-            and _static_k_n
+            and full_vector_strips
             and (gpr_out_row_stride_reg is None)
             and (N * bytes_per_element <= UE_STRIDE_JUMP_MAX_BYTES)
         )
@@ -6863,9 +6963,9 @@ class UnifiedEngine:
                 raise ValueError(f"matmat_mul_core_dynamic: a {strip_cols}-column strip with K={K} overflows "
                                  f"the 12-bit URAM row field")
             if strip_cols % UE_VECTOR_SIZE:
-                use_strided_wb = False        # non-64 strips: per-row contiguous write-back (rows are padded)
+                use_strided_wb = False        # partial-vector strips: per-row contiguous write-back (rows are padded)
 
-        URAM_B_ROW0 = (0x80000 >> 7) & 0xFFF  # URAM_B base row index (== 0)
+        URAM_B_ROW0 = (URAM_B_BASE >> UE_ROW_BYTE_SHIFT) & 0xFFF  # URAM_B base row index (== 0)
         A_BASE_W = A_DRAM_ADDR >> 3            # DRAM word addresses (byte >> 3, PBI DRAM_ADDR format)
         B_BASE_W = B_DRAM_ADDR >> 3
         OUT_BASE_W = OUTPUT_DRAM_ADDR >> 3
@@ -6880,18 +6980,17 @@ class UnifiedEngine:
         # get dedicated registers so both bias modes work with softmax.
         # N and M totals are aliased onto the caller's gpr regs when provided (read-only).
         # ----------------------------------------------------------------------
-        # A strip narrower than 16 columns cannot satisfy the 12-bit Z-row field
-        # (16 columns stay legal at any AXI width: the master writes a mid-beat
-        # 32-byte row, #1185).  The old fallback aligned such a width down to
-        # zero and emitted a runtime N loop that could never make progress.
-        # Reject that geometry while it is still a compile-time model error;
-        # large quantized projections must use quantized_matmat_core's one-pass
-        # 16-column streaming path.
-        if K // UE_VECTOR_SIZE > 4095 // 16:
+        # Sixteen columns are legal on either bus: AXI512 writes the
+        # 32-byte rows at mid-beat addresses (#1185). Smaller strips cannot
+        # be emitted by this two-pass kernel. Honor both the physical SRAM
+        # capacity and the fixed 12-bit Z-row field when bounding runtime K.
+        min_strip = 16
+        max_k_rows = max_z_rows // min_strip
+        if K // UE_VECTOR_SIZE > max_k_rows:
             raise ValueError(
                 "matmat_mul_core_dynamic: K is too large for a nonzero "
-                f"16-column strip (K={K}); use quantized_matmat_core for "
-                "quantized weights"
+                f"{min_strip}-column strip (K={K}); use quantized_matmat_core "
+                "for quantized weights"
             )
 
         _alloc_list = []
@@ -6900,7 +6999,7 @@ class UnifiedEngine:
             _alloc_list.append(r)
             return r
 
-        K_rows_reg    = _alloc()  # K // 64 (URAM row count for one A/B vector)
+        K_rows_reg    = _alloc()  # K // lanes (URAM row count for one A/B vector)
         N_chunk_reg   = _alloc()  # column strip width (elements)
         M_chunk_reg   = _alloc()  # rows per M tile (URAM cap)
         gpr_M_counter = _alloc()  # remaining M rows
@@ -6935,10 +7034,46 @@ class UnifiedEngine:
         program_dram_start_addr = self.get_program_dram_addr()
 
         # ===== Phase 1: startup tiling arithmetic =============================
-        self.generate_instruction_shr(K_rows_reg, gpr_K_reg, 6)         # K_rows = K >> 6
+        self.generate_instruction_shr(K_rows_reg, gpr_K_reg, UE_VECTOR_SHIFT)         # K_rows = K >> UE_VECTOR_SHIFT
 
-        # s1 = K (elements) = K_rows << 6
-        self.generate_instruction_shl(s1, K_rows_reg, 6)
+        # s1 = K (elements) = K_rows << UE_VECTOR_SHIFT
+        self.generate_instruction_shl(s1, K_rows_reg, UE_VECTOR_SHIFT)
+
+        # The wrapper can prove K/N constant when it owns both seeded GPRs.
+        # Preserve the guard for caller-owned dimensions and for partial output
+        # rows whose runtime M could turn an allowed single row into bad strides.
+        dimensions_proven = _static_k_n and (
+            write_back_disable or N % (ISA_DRAM_ALIGN_BYTES // bytes_per_element) == 0)
+        if not dimensions_proven:
+            # Runtime K can differ from the compile-time hint. Halt before issuing
+            # DMA if it is zero, not vector-aligned, or leaves no AXI-aligned strip.
+            self.generate_instruction_add_set(s2, max_k_rows)
+            self.generate_instruction_reg_min(s3, K_rows_reg, s2)
+            self.generate_instruction_reg_sub(s2, K_rows_reg, s3)
+            self.generate_instruction_reg_sub(s3, gpr_K_reg, s1)
+            self.generate_instruction_add_reg(s2, s2, s3)
+            self.generate_instruction_add_set(s3, 1)
+            self.generate_instruction_reg_min(s4, K_rows_reg, s3)
+            self.generate_instruction_reg_sub(s3, s3, s4)
+            self.generate_instruction_add_reg(s2, s2, s3)
+            # SRAM-only argmax reductions retain the true, unpadded vocabulary length.
+            if not write_back_disable:
+                self.generate_instruction_shr(s3, N_reg, 2)
+                self.generate_instruction_shl(s3, s3, 2)
+                self.generate_instruction_reg_sub(s3, N_reg, s3)
+                # A single output row may end with a partial beat. Repeated rows
+                # require an 8-byte-aligned stride for each subsequent ISA DMA address.
+                self.generate_instruction_add_set(s4, 1)
+                self.generate_instruction_reg_sub(s4, M_total_reg, s4)
+                self.generate_instruction_mul32_reg(s3, s3, s4)
+                self.generate_instruction_add_reg(s2, s2, s3)
+            self.generate_instruction_add_set(s3, 1)
+            self.generate_instruction_reg_min(s4, N_reg, s3)
+            self.generate_instruction_reg_sub(s3, s3, s4)
+            self.generate_instruction_add_reg(s2, s2, s3)
+            valid_dimensions_patch = self._emit_forward_skip_jz(s2, program_dram_start_addr)
+            self.generate_instruction_halt()
+            valid_dimensions_patch()
 
         # ---- runtime no-chunk fast path (skips the 3 startup divides for small problems) ----
         # When the whole problem fits one URAM tile + one column strip, the column-strip search
@@ -6951,17 +7086,17 @@ class UnifiedEngine:
         nochunk_eligible = (not softmax_enable) and (not is_B_quantized)
         nochunk_patch = None
         if nochunk_eligible:
-            # n_ceil = ceil(N/64)*64 (URAM output rows are 64-padded); total_A = M*(K + n_ceil).
-            self.generate_instruction_add_imm(src_reg_idx=N_reg, immediate_value=63, dst_reg_idx=s2)
-            self.generate_instruction_shr(s2, s2, 6)
-            self.generate_instruction_shl(s2, s2, 6)                       # n_ceil
+            # n_ceil = ceil(N/lanes)*lanes (URAM output rows are vector-padded); total_A = M*(K + n_ceil).
+            self.generate_instruction_add_imm(src_reg_idx=N_reg, immediate_value=UE_VECTOR_SIZE - 1, dst_reg_idx=s2)
+            self.generate_instruction_shr(s2, s2, UE_VECTOR_SHIFT)
+            self.generate_instruction_shl(s2, s2, UE_VECTOR_SHIFT)                       # n_ceil
             self.generate_instruction_add_reg(s2, s1, s2)                  # K + n_ceil
             self.generate_instruction_mul32_reg(s2, M_total_reg, s2)       # total_A = M*(K+n_ceil)
             self.generate_instruction_add_set(s3, URAM_FULL_ELEMENTS)
             self.generate_instruction_reg_min(s4, s2, s3)                  # min(total_A, URAM_FULL)
             self.generate_instruction_reg_sub(s2, s2, s4)                  # over_A (>0 iff A tile too big)
             self.generate_instruction_mul32_reg(s3, N_reg, K_rows_reg)     # eff_z need = N*K_rows
-            self.generate_instruction_add_set(s4, 4095)
+            self.generate_instruction_add_set(s4, max_z_rows)
             self.generate_instruction_reg_min(s4, s3, s4)
             self.generate_instruction_reg_sub(s3, s3, s4)                  # over_Z (>0 iff eff_z field overflows)
             self.generate_instruction_add_reg(s2, s2, s3)                  # needs_chunk = over_A + over_Z (0 => fits)
@@ -6970,49 +7105,66 @@ class UnifiedEngine:
             self.generate_instruction_add_imm(src_reg_idx=M_total_reg, immediate_value=0, dst_reg_idx=M_chunk_reg)
             nochunk_patch = self._emit_forward_skip_jz(s2, program_dram_start_addr)
 
-        # N_chunk = floor(URAM_NEAR_FULL / K) rounded down to a multiple of 64,
+        # N_chunk = floor(URAM_NEAR_FULL / K) rounded down to a multiple of UE_VECTOR_SIZE,
         # then capped so N_chunk * K_rows <= 4095 (URAM_ROW_SIZE_Z is a 12-bit field).
-        # hw_max = floor(4095 / K_rows) aligned down to 64.
+        # hw_max = floor(4095 / K_rows) aligned down to a vector multiple.
         self.generate_instruction_add_set(s2, URAM_NEAR_FULL_ELEMENTS)
         self.generate_instruction_div_reg(s2, s2, s1)          # floor(URAM_NEAR_FULL / K)
-        self.generate_instruction_shr(N_chunk_reg, s2, 6)
-        self.generate_instruction_shl(N_chunk_reg, N_chunk_reg, 6)
-        self.generate_instruction_add_set(s2, 4095)
+        self.generate_instruction_shr(N_chunk_reg, s2, UE_VECTOR_SHIFT)
+        self.generate_instruction_shl(N_chunk_reg, N_chunk_reg, UE_VECTOR_SHIFT)
+        self.generate_instruction_add_set(s2, max_z_rows)
         self.generate_instruction_div_reg(s2, s2, K_rows_reg)  # floor(4095 / K_rows)
-        self.generate_instruction_shr(s2, s2, 6)
-        self.generate_instruction_shl(s2, s2, 6)               # hw_max (64-aligned)
+        self.generate_instruction_shr(s2, s2, UE_VECTOR_SHIFT)
+        self.generate_instruction_shl(s2, s2, UE_VECTOR_SHIFT)               # hw_max (vector-aligned)
         self.generate_instruction_reg_min(N_chunk_reg, N_chunk_reg, s2)
-        # If N_chunk == 0 (K too large for a 64-wide strip to fit the HW limit):
-        # sub-64 fallback: use up to 32 columns but aligned to 16 (= 32 bytes) so the output
-        # DRAM address (cols_done >> 2 words) stays word-aligned every iteration. 32 bytes is
-        # a whole beat at 256-bit and half a beat at 512-bit; the master writes mid-beat (#1185).
-        cur = self.capture_count
-        skip_target = ue_35bit_addr_shifter(program_dram_start_addr + (cur + 7) * INSTRUCTION_SIZE_BYTES)
-        # TODO(perf, needs RTL): make this a relative jump. Absolute jumps route
-        # through STATE_RAM_DMA_START and refetch the whole i-cache line just to
-        # step over 6 instructions that are already resident -- 688 cycles in the
-        # 128x512x512 trace, once per program. It cannot be relative today:
-        # queue_state_module computes jump_imm_diff_r = inst_ram_read_ptr -
-        # immediate (saturating at 0), so every RELA_* mode is backward-only.
-        # REQUEST: forward (signed) relative jump support in the RTL, then switch
-        # this and _emit_forward_skip_jz over to it. Alternative with no RTL work:
-        # run the sub-64 fallback unconditionally and select with MIN/SUB, which
-        # removes the branch entirely (~36 cycles + one div_reg vs 688).
-        self.generate_instruction_jump_abs_jnz(skip_target, N_chunk_reg)
-        self.generate_instruction_add_set(s2, 4095)
-        self.generate_instruction_div_reg(s2, s2, K_rows_reg)  # floor(4095 / K_rows)
-        self.generate_instruction_add_set(N_chunk_reg, 32)
-        self.generate_instruction_reg_min(N_chunk_reg, N_chunk_reg, s2)  # min(32, hw_limit)
-        self.generate_instruction_shr(N_chunk_reg, N_chunk_reg, 4)       # align down to multiple of 16
-        self.generate_instruction_shl(N_chunk_reg, N_chunk_reg, 4)
-        # cap at N (shared between main path and sub-64 fallback)
+        # If a full vector strip cannot fit, use a power-of-two partial
+        # strip (64, 32 or 16 columns). A 16-column result remains legal on
+        # AXI512 because the master supports mid-beat writes (#1185).
+        # Both fallback bodies have even length. Place the jump in the second
+        # half of a fetch beat so its destination is aligned on both profiles.
+        if self.capture_count % 2 == 0:
+            self.generate_instruction_nop()
+        fallback_skip_idx = self.capture_count
+        self.generate_instruction_jump_abs_jnz(0, N_chunk_reg)
+        self.generate_instruction_add_set(s2, max_z_rows)
+        self.generate_instruction_div_reg(s2, s2, K_rows_reg)
+        self.generate_instruction_add_set(N_chunk_reg, UE_VECTOR_SIZE // 2)
+        self.generate_instruction_reg_min(N_chunk_reg, N_chunk_reg, s2)
+        if UE_VECTOR_SIZE == LEGACY_VECTOR_SIZE:
+            # The narrow engine supports 16- and 32-column partial strips.
+            self.generate_instruction_shr(N_chunk_reg, N_chunk_reg, 4)
+            self.generate_instruction_shl(N_chunk_reg, N_chunk_reg, 4)
+        else:
+            # For a capacity in [16,64], 16 + 16*(capacity>=32) +
+            # 32*(capacity>=64) chooses the largest fitting power of two.
+            self.generate_instruction_shr(s2, N_chunk_reg, 5)
+            self.generate_instruction_add_set(s3, 1)
+            self.generate_instruction_reg_min(s2, s2, s3)
+            self.generate_instruction_shl(s2, s2, 4)
+            self.generate_instruction_shr(s3, N_chunk_reg, 6)
+            self.generate_instruction_shl(s3, s3, 5)
+            self.generate_instruction_add_reg(N_chunk_reg, s2, s3)
+            self.generate_instruction_add_imm(N_chunk_reg, 16, N_chunk_reg)
+        self._patch_jump_immediate(fallback_skip_idx, ue_35bit_addr_shifter(
+            program_dram_start_addr + self.capture_count * INSTRUCTION_SIZE_BYTES))
+        # cap at N (shared between main path and partial-vector fallback)
         self.generate_instruction_reg_min(N_chunk_reg, N_reg, N_chunk_reg)
         if strip_cols is not None:
-            # Size the M tile for ONE strip: its URAM output rows are padded to 64 columns.
+            # Size the M tile for ONE strip: its URAM output rows are padded to vector width.
             self.generate_instruction_add_set(N_chunk_reg, _strip_rows_aligned)
 
-        # M_chunk = URAM_FULL // (K + N_chunk)
-        self.generate_instruction_add_reg(s2, s1, N_chunk_reg)  # s2 = K + N_chunk
+        # Strip output uses an explicitly padded width above. Fixed full-vector
+        # tiles also have no row padding, preserving their original program.
+        if strip_cols is not None or full_vector_strips:
+            self.generate_instruction_add_reg(s2, s1, N_chunk_reg)
+        elif _static_k_n and (K > max_z_rows or N <= UE_VECTOR_SIZE):
+            # Every strip fits in a single padded output row.
+            self.generate_instruction_add_imm(s1, UE_VECTOR_SIZE, s2)
+        else:
+            self.generate_instruction_add_imm(N_chunk_reg, UE_VECTOR_SIZE - 1, s2)
+            self.generate_instruction_shr(s2, s2, UE_VECTOR_SHIFT)
+            self.generate_instruction_shl(s2, s2, UE_VECTOR_SHIFT)
+            self.generate_instruction_add_reg(s2, s1, s2)
         self.generate_instruction_add_set(s3, URAM_FULL_ELEMENTS)
         self.generate_instruction_div_reg(M_chunk_reg, s3, s2)
         if softmax_enable:
@@ -7035,7 +7187,7 @@ class UnifiedEngine:
         self.generate_instruction_reg_min(m_take_reg, gpr_M_counter, M_chunk_reg)
 
         # Precompute strip/row strides used throughout the loop body.
-        self.generate_instruction_shl(k_strip_word_stride_reg, K_rows_reg, 4)  # K/4 words per matrix row
+        self.generate_instruction_shl(k_strip_word_stride_reg, K_rows_reg, UE_VECTOR_SHIFT - 2)  # K/4 words per matrix row
         # OUTPUT ROW STRIDE. Normally N -- the output IS the whole [M, N] result, so
         # consecutive rows are N apart. An N-SHARD computes columns [n0, n0+N) of a WIDER
         # output, whose rows are still N_full apart: pass gpr_out_row_stride_reg (in
@@ -7122,8 +7274,8 @@ class UnifiedEngine:
 
         # ---- A-tile load (m_take * K * 2 bytes) -> URAM_A row 0 ----
         self.generate_instruction_pbi_inc(general_reg_src=a_dram_reg, pbi_field_select=PBI_FIELD.DRAM_ADDR, inst_pointer_idx=ptr_A)
-        # DMA_LENGTH = (m_take * K_rows) << 7  (== m_take*K*2 bytes).
-        self.generate_instruction_mul32_shl_reg(s2, m_tile_rows_reg, K_rows_reg, 7)
+        # DMA_LENGTH = (m_take * K_rows) << UE_ROW_BYTE_SHIFT  (== m_take*K*2 bytes).
+        self.generate_instruction_mul32_shl_reg(s2, m_tile_rows_reg, K_rows_reg, UE_ROW_BYTE_SHIFT)
         self.generate_instruction_pbi_inc(general_reg_src=s2, pbi_field_select=PBI_FIELD.DMA_LENGTH, inst_pointer_idx=ptr_A)
         self.accelerator_memory_to_sram(accelerator_dram_address=0, sram_address=0, element_size=0,
                                         memcpy_length_bytes=0, inst_pointer_idx=ptr_A)
@@ -7152,8 +7304,8 @@ class UnifiedEngine:
 
         # ---- B-strip load -> URAM_B row 0 ----
         if is_B_quantized:
-            b_quant_dma_shift  = 5 if data_type == TYPE.IF4 else 6  # IF4: *32B; IF8: *64B per block
-            b_quant_word_shift = 2 if data_type == TYPE.IF4 else 3  # IF4: *4W; IF8: *8W per block
+            b_quant_dma_shift  = ue_weight_bytes(UE_VECTOR_SIZE, data_type).bit_length() - 1  # bytes per configured packed vector
+            b_quant_word_shift = b_quant_dma_shift - 3  # IF4: *4W; IF8: *8W per block
             # 1. Load scale (n_take * K_rows blocks, 2 bytes each) -> BRAM
             self.generate_instruction_pbi_inc(general_reg_src=scale_dram_reg, pbi_field_select=PBI_FIELD.DRAM_ADDR, inst_pointer_idx=ptr_scale)
             self.generate_instruction_mul32_shl_reg(s2, n_take_reg, K_rows_reg, 1)  # n_take * K_rows * 2 bytes
@@ -7177,13 +7329,13 @@ class UnifiedEngine:
             # Advance scale cursor: n_take * K_rows * 2 bytes / 8 = n_take * K_rows / 4 words
             self.generate_instruction_mul32_shr_reg(s1, n_take_reg, K_rows_reg, 2)
             self.generate_instruction_add_reg(scale_dram_reg, scale_dram_reg, s1)
-            # Advance B_quant cursor: n_take * K_rows * (32 or 64) bytes / 8 words
+            # Advance B_quant cursor: the packed byte count for n_take vectors, converted to 8-byte words
             self.generate_instruction_mul32_shl_reg(s1, n_take_reg, K_rows_reg, b_quant_word_shift)
             self.generate_instruction_add_reg(b_dram_reg, b_dram_reg, s1)
         else:
             # BF16 B: n_take * K * 2 bytes -> URAM_B
             self.generate_instruction_pbi_inc(general_reg_src=b_dram_reg, pbi_field_select=PBI_FIELD.DRAM_ADDR, inst_pointer_idx=ptr_B)
-            self.generate_instruction_mul32_shl_reg(s2, n_take_reg, K_rows_reg, 7)   # n_take*K*2 bytes
+            self.generate_instruction_mul32_shl_reg(s2, n_take_reg, K_rows_reg, UE_ROW_BYTE_SHIFT)   # n_take*K*2 bytes
             self.generate_instruction_pbi_inc(general_reg_src=s2, pbi_field_select=PBI_FIELD.DMA_LENGTH, inst_pointer_idx=ptr_B)
             self.ue_memcpy_from_dram(0, 0, MEMCPY_TYPE.URAM.value, 0, URAM_SECTION.URAM_B, inst_pointer_idx=ptr_B)
             # Advance B cursor by n_take matrix rows (n_take * K/4 words).
@@ -7215,9 +7367,9 @@ class UnifiedEngine:
             # DMA_LENGTH is constant per strip (n_take*2 bytes); set once, reused each M-row.
             self.generate_instruction_shl(s1, n_take_reg, 1)                    # n_take*2 bytes
             self.generate_instruction_pbi_inc(general_reg_src=s1, pbi_field_select=PBI_FIELD.DMA_LENGTH, inst_pointer_idx=ptr_bias_full)
-        # n_take_rows = ceil(n_take / 64) = (n_take + 63) >> 6  (unifies main + aligned path)
-        self.generate_instruction_add_imm(src_reg_idx=n_take_reg, immediate_value=63, dst_reg_idx=s4)
-        self.generate_instruction_shr(s4, s4, 6)
+        # n_take_rows = ceil(n_take / lanes) = (n_take + lanes - 1) >> UE_VECTOR_SHIFT  (unifies main + aligned path)
+        self.generate_instruction_add_imm(src_reg_idx=n_take_reg, immediate_value=UE_VECTOR_SIZE - 1, dst_reg_idx=s4)
+        self.generate_instruction_shr(s4, s4, UE_VECTOR_SHIFT)
         # URAM cursors: A row 0 of tile; output base = M_chunk * K_rows (constant across tiles)
         self.generate_instruction_add_set(s2, 0)                # uram_a_cur
         self.generate_instruction_mul32_reg(s3, M_chunk_reg, K_rows_reg)   # uram_wb_cur (base)
@@ -7255,7 +7407,7 @@ class UnifiedEngine:
         # ---- writeback (URAM_A -> DRAM) ----
         if use_strided_wb:
             # One strided DMA for the whole m_take x n_take tile: the m_take rows are contiguous in
-            # URAM (uram_wb cursor stepped by n_take_rows == n_take/64 per row) and map to DRAM rows
+            # URAM (uram_wb cursor stepped by n_take_rows == n_take/lanes per row) and map to DRAM rows
             # n_take wide at row stride N. chunk bytes = n_take*2 (OUTPUT_SIZE), total = m_take*n_take*2
             # (DMA_LENGTH), DRAM row stride = N*2 sourced from n_stride_bytes_reg at runtime. Replaces
             # the per-row DMA loop (one DMA per M-row) -- the dominant fixed cost on small/skinny shapes.
@@ -7276,7 +7428,7 @@ class UnifiedEngine:
                                    uram_src_addr=0, dram_dst_addr=0, memcpy_length_bytes=0,
                                    inst_pointer_idx=ptr_wb, pbi_stride_en=True)
         elif not write_back_disable:
-            # ---- per-row writeback (sub-64 column-strip fallback: non-64 n_take, URAM rows padded) ----
+            # ---- per-row writeback (partial-vector column-strip fallback: partial-vector n_take, URAM rows padded) ----
             self.generate_instruction_shl(s1, n_take_reg, 1)            # n_take*2 bytes (DMA length)
             self.generate_instruction_pbi_inc(general_reg_src=s1, pbi_field_select=PBI_FIELD.DMA_LENGTH, inst_pointer_idx=ptr_wb)
             self.generate_instruction_mul32_reg(s1, rows_done_reg, _out_stride_reg)
@@ -7320,8 +7472,8 @@ class UnifiedEngine:
             self.generate_instruction_pbi_inc(general_reg_src=s2, pbi_field_select=PBI_FIELD.DRAM_ADDR, inst_pointer_idx=ptr_sm_reload)
             self.ue_memcpy_from_dram(0, 0, MEMCPY_TYPE.URAM.value, 0, URAM_SECTION.URAM_A, inst_pointer_idx=ptr_sm_reload)
 
-            # N_chunks = N // 64 URAM rows per output row; set EXP/MUL uram_length
-            self.generate_instruction_shr(s4, N_reg, 6)
+            # N_chunks = N // lanes URAM rows per output row; set EXP/MUL uram_length
+            self.generate_instruction_shr(s4, N_reg, UE_VECTOR_SHIFT)
             self.generate_instruction_pbi_inc(general_reg_src=s4, pbi_field_select=PBI_FIELD.URAM_ROW_SIZE, inst_pointer_idx=ptr_sm_exp)
             self.generate_instruction_pbi_inc(general_reg_src=s4, pbi_field_select=PBI_FIELD.URAM_ROW_SIZE, inst_pointer_idx=ptr_sm_mul)
 
@@ -7780,6 +7932,8 @@ class UnifiedEngine:
         """
         formats = self._resolve_tensor_formats(formats)
         bytes_per_element = 2
+        if M <= 0 or M % ue_axi_beat_bf16_elems() or N <= 0 or N % UE_VECTOR_SIZE:
+            raise ValueError("bf16_transpose_core_legacy: M must be a positive AXI-beat multiple and N a positive vector multiple")
         # Allocate identity matrix of size UE_VECTOR_SIZE x UE_VECTOR_SIZE in URAM_A start
         identity_matrix_sram_start_addr = 0x00000
         if IDENTITY_DRAM_ADDR is not None:
@@ -7788,8 +7942,6 @@ class UnifiedEngine:
             identity_matrix_dram_addr = self.get_params_dram_addr()
             self.allocate_params_dram(UE_VECTOR_SIZE * UE_VECTOR_SIZE * bytes_per_element)
             self.dma_write(self.h2c_device, identity_matrix_dram_addr, torch.eye(UE_VECTOR_SIZE, dtype=formats.b.dtype), UE_VECTOR_SIZE * UE_VECTOR_SIZE * bytes_per_element)
-
-        identity_tensor = torch.eye(N, dtype=formats.b.dtype)
 
         # transfer identity matrix to URAM_A start
         self.accelerator_memory_to_sram(accelerator_dram_address=identity_matrix_dram_addr,
@@ -7801,17 +7953,17 @@ class UnifiedEngine:
         M_chunk = min(M, (usable_uram_b_elements // N) // UE_VECTOR_SIZE * UE_VECTOR_SIZE)
         M_chunk_aligned = None
         if M_chunk < UE_VECTOR_SIZE:
-            if (N * 32) <= usable_uram_b_elements:
-                M_chunk = 32
-            elif (N * 16) <= usable_uram_b_elements:
-                M_chunk = 16
-            else:
-                assert False, f"N={N} is too large to fit in usable URAM elements={usable_uram_b_elements}"
-            M_chunk_aligned = UE_VECTOR_SIZE
+            M_chunk = next((width for width in (64, 32, 16)
+                            if ue_axi_beat_bf16_elems() <= width < UE_VECTOR_SIZE
+                            and N * width <= usable_uram_b_elements), None)
+            if M_chunk is None:
+                raise ValueError(f"N={N} is too large for a partial transpose tile")
+        if M_chunk % UE_VECTOR_SIZE:
+            M_chunk_aligned = ((M_chunk + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE) * UE_VECTOR_SIZE
 
         usable_uram_a_elements = URAM_FULL_ELEMENTS - UE_VECTOR_SIZE * UE_VECTOR_SIZE
         output_M_size = M_chunk_aligned if M_chunk_aligned is not None else M_chunk
-        N_chunk = min(N, usable_uram_a_elements // output_M_size)
+        N_chunk = min(N, (usable_uram_a_elements // output_M_size) // UE_VECTOR_SIZE * UE_VECTOR_SIZE)
         assert N_chunk % UE_VECTOR_SIZE == 0, f"N_chunk={N_chunk} must be a multiple of UE_VECTOR_SIZE={UE_VECTOR_SIZE}"
         assert N_chunk >= 1 and N_chunk <= N, f"N_chunk={N_chunk} must be greater than 0 and less than N={N}"
 
@@ -7820,22 +7972,22 @@ class UnifiedEngine:
         print(f"URAM_B usage: {100 * M_chunk * N / URAM_FULL_ELEMENTS:.2f}% of URAM_FULL_ELEMENTS")
 
         output_sram_wb_addr = usable_uram_a_start_addr
-        uram_b_start_addr = 0x80000
+        uram_b_start_addr = URAM_B_BASE
         for i, n_take in self.chunk_ranges(N, N_chunk):
             for j, m_take in self.chunk_ranges(M, M_chunk):
+                output_row_width = ((m_take + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE) * UE_VECTOR_SIZE
 
                 self.accelerator_memory_to_sram(accelerator_dram_address=INPUT_DRAM_ADDR + j * N * bytes_per_element,
                                             sram_address=uram_b_start_addr,
                                             element_size=m_take * N)
 
                 for output_row in range(n_take):
-                    if M_chunk_aligned is None:
-                        out_sram_offset = output_row * m_take * bytes_per_element
-                    else:
-                        out_sram_offset = output_row * M_chunk_aligned * bytes_per_element
+                    out_sram_offset = output_row * output_row_width * bytes_per_element
 
-                    ones_idx = identity_tensor[output_row+i, :].reshape(-1, UE_VECTOR_SIZE).sum(axis=1).argmax(axis=0)
-                    vector_idx = identity_tensor[output_row+i, :].reshape(-1, UE_VECTOR_SIZE)[ones_idx, :].argmax(axis=0)
+                    # Column j selects identity row j % lanes and matrix vector
+                    # j // lanes. Keep addresses as Python integers and avoid
+                    # constructing a host-side N-by-N identity just for indices.
+                    ones_idx, vector_idx = divmod(output_row + i, UE_VECTOR_SIZE)
 
                     self.start_queue_for_bf16_matvec_operation(max_clear_en=0,
                                                                 fmax_context_addr=0,
@@ -7848,7 +8000,7 @@ class UnifiedEngine:
 
                 start_dram_address_of_partial_matrix = OUTPUT_DRAM_ADDR + i * M * bytes_per_element + j * bytes_per_element
 
-                if M_chunk_aligned is None:
+                if m_take == output_row_width:
                     self.sram_to_accelerator_memory(sram_address=output_sram_wb_addr,
                                                     accelerator_dram_address=start_dram_address_of_partial_matrix,
                                                     element_size=n_take * m_take,
@@ -7856,7 +8008,7 @@ class UnifiedEngine:
                                                     stride_jump_bytes=M * bytes_per_element)
                 else:
                     for o_row_idx in range(n_take):
-                        self.sram_to_accelerator_memory(sram_address=output_sram_wb_addr + o_row_idx * M_chunk_aligned * bytes_per_element,
+                        self.sram_to_accelerator_memory(sram_address=output_sram_wb_addr + o_row_idx * output_row_width * bytes_per_element,
                                                         accelerator_dram_address=start_dram_address_of_partial_matrix + o_row_idx * M * bytes_per_element,
                                                         element_size=m_take)
 
@@ -7881,27 +8033,27 @@ class UnifiedEngine:
         otherwise it stays the compile-time ``N`` (backward-compatible path).
 
         Dynamic N hinges on the identity-matvec column read, whose URAM-B walk stride
-        ``uram_row_stride_z = N/64`` is stored in pointer-row field 10 (``URAM_ROW_STRIDE_Z``).
-        When ``gpr_N_reg`` is supplied the field is overridden with ``n_blocks_reg = N >> 6``
+        ``uram_row_stride_z = N/lanes`` is stored in pointer-row field 10 (``URAM_ROW_STRIDE_Z``).
+        When ``gpr_N_reg`` is supplied the field is overridden with ``n_blocks_reg = N >> UE_VECTOR_SHIFT``
         right after ``ptr_dot`` init, so N no longer has to be baked in at capture time.
-        The block trip count (N/64), the tile height ``M_chunk = floor(4095 / (N/64))`` and
+        The block trip count (N/lanes), the tile height ``M_chunk = floor(4095 / (N/lanes))`` and
         the per-tile DRAM/eff_z arithmetic are likewise derived in the ISA register file at
         startup.
 
-        ``N`` must be a multiple of 64 and ``<= 4032`` (eff_z = M_chunk * N/64 must fit the
+        ``N`` must be a multiple of UE_VECTOR_SIZE and ``<= 4032`` (eff_z = M_chunk * N/lanes must fit the
         12-bit ``URAM_ROW_SIZE_Z`` field); the same bound applies to the runtime N value.
 
         Algorithm (same identity-matvec trick as the legacy core): X[rows..rows+m_take, :]
         is loaded into URAM_B; column ``c`` of that tile (= row ``c`` of Y) is gathered by a
-        BF16 dot product of the one-hot identity row ``c%64`` (URAM_A) against URAM-B block
-        ``c//64`` strided by N/64, producing the ``m_take`` elements ``Y[c, rows..]``. Each
+        BF16 dot product of the one-hot identity row ``c%lanes`` (URAM_A) against URAM-B block
+        ``c//lanes`` strided by N/lanes, producing the ``m_take`` elements ``Y[c, rows..]``. Each
         Y row is written straight back to DRAM (per-column writeback is unavoidable because
         the N*2-byte output stride is dynamic and cannot be pointer-row backed).
 
         Pointer rows (one per independently advancing stream):
           * ``ptr_in``  — DRAM->URAM_B tile load (DRAM_ADDR, DMA_LENGTH)
           * ``ptr_dot`` — identity matvec (URAM_START_ADDR_Y=identity row, _Z=URAM-B block,
-                          OUTPUT_SIZE=m_take, URAM_ROW_SIZE_Z=m_take*N/64, WRITEB=scratch)
+                          OUTPUT_SIZE=m_take, URAM_ROW_SIZE_Z=m_take*N/lanes, WRITEB=scratch)
           * ``ptr_wb``  — URAM_A scratch -> DRAM Y-row writeback (DRAM_ADDR, DMA_LENGTH)
 
         Note: ``URAM_START_ADDR_Y`` backs the descriptor's ``uram_a_start_addr`` (the
@@ -7931,41 +8083,41 @@ class UnifiedEngine:
                 self.generate_instruction_add_imm(src_reg_idx=off_reg, immediate_value=lit_base_w, dst_reg_idx=dst_reg)
 
         # Dynamic N is enabled when the caller supplies gpr_N_reg. The column-gather matvec's
-        # uram_row_stride_z (= N/64) is held in pointer-row field 10 (URAM_ROW_STRIDE_Z) and
+        # uram_row_stride_z (= N/lanes) is held in pointer-row field 10 (URAM_ROW_STRIDE_Z) and
         # overridden with n_blocks_reg after pbi_init, so N becomes a runtime value up to the 4032 cap.
         dynamic_N = gpr_N_reg is not None
         N_reg = gpr_N_reg
 
         assert N % UE_VECTOR_SIZE == 0, f"N={N} must be a multiple of UE_VECTOR_SIZE={UE_VECTOR_SIZE}"
         assert N <= 4032, (
-            f"N={N} exceeds the 4032 transpose cap (eff_z = M_chunk * N/64 must fit the 12-bit "
+            f"N={N} exceeds the 4032 transpose cap (eff_z = M_chunk * N/lanes must fit the 12-bit "
             f"URAM_ROW_SIZE_Z field). For dynamic N, the runtime value must also be <= 4032."
         )
-        N_blocks = N // UE_VECTOR_SIZE          # number of 64-col blocks (== dot stride in URAM rows)
+        N_blocks = N // UE_VECTOR_SIZE          # number of vector-width column blocks (== dot stride in URAM rows)
         stride_z_rows = N // UE_VECTOR_SIZE     # uram_row_stride_z for the column-gather matvec
                                                 # (compile-time fallback; overridden by reg when dynamic_N)
 
-        # Rows of X that fit in URAM_B (m_take * N elements), rounded down to a 64-multiple
-        # so every m_take is 64-aligned (keeps DMA lengths 128-byte aligned).
+        # Rows of X that fit in URAM_B (m_take * N elements), rounded down to a vector multiple
+        # so every m_take is vector-aligned (keeps DMA lengths aligned to complete SRAM rows).
         M_chunk = (URAM_NEAR_FULL_ELEMENTS // N) // UE_VECTOR_SIZE * UE_VECTOR_SIZE
         if M_chunk == 0:
             M_chunk = UE_VECTOR_SIZE
-        assert M_chunk * N <= URAM_FULL_ELEMENTS, f"N={N} too large: one 64-row tile does not fit URAM_B"
+        assert M_chunk * N <= URAM_FULL_ELEMENTS, f"N={N} too large: one vector-width tile does not fit URAM_B"
         assert M_chunk * stride_z_rows <= 0xFFF, (
             f"N={N} too large: eff_z = M_chunk({M_chunk}) * stride_z({stride_z_rows}) = "
             f"{M_chunk * stride_z_rows} overflows the 12-bit URAM_ROW_SIZE_Z field (max 4095). "
             f"Max supported N is 4032."
         )
-        # Per-block strided writeback gathers a 64-column block (64 Y-rows of m_take elements) into a
-        # contiguous URAM_A buffer that follows the 64-row identity, then writes it back with ONE
-        # strided DMA (chunk = m_take*2, DRAM row stride = M*2 from a GPR) instead of 64 per-column
-        # DMAs. The buffer is 64*m_take elements; it plus the identity must fit URAM_A.
+        # Per-block strided writeback gathers a vector-width column block (one vector of Y-rows of m_take elements) into a
+        # contiguous URAM_A buffer that follows the vector-width identity, then writes it back with ONE
+        # strided DMA (chunk = m_take*2, DRAM row stride = M*2 from a GPR) instead of one-vector-worth of per-column
+        # DMAs. The buffer is lanes*m_take elements; it plus the identity must fit URAM_A.
         assert UE_VECTOR_SIZE * UE_VECTOR_SIZE + UE_VECTOR_SIZE * M_chunk <= URAM_FULL_ELEMENTS, (
-            f"transpose per-block writeback buffer (identity + 64*M_chunk={UE_VECTOR_SIZE * M_chunk}) "
+            f"transpose per-block writeback buffer (identity + lanes*M_chunk={UE_VECTOR_SIZE * M_chunk}) "
             f"does not fit URAM_A ({URAM_FULL_ELEMENTS}); reduce N's M_chunk."
         )
 
-        # --- Identity matrix (64x64 one-hot rows) in URAM_A rows 0..63; scratch follows. ---
+        # --- Vector-width square identity in URAM_A; scratch follows its rows. ---
         identity_matrix_sram_start_addr = 0x00000
         if IDENTITY_DRAM_ADDR is not None:
             identity_matrix_dram_addr = IDENTITY_DRAM_ADDR
@@ -7982,8 +8134,8 @@ class UnifiedEngine:
                                         element_size=UE_VECTOR_SIZE * UE_VECTOR_SIZE,
                                         general_reg_src=gpr_identity_addr)
 
-        URAM_B_ROW0 = (0x80000 >> 7) & 0xFFF    # URAM_B base row index (== 0)
-        SCRATCH_LINE = UE_VECTOR_SIZE           # URAM_A row after the 64-row identity (one Y-row buffer)
+        URAM_B_ROW0 = (URAM_B_BASE >> UE_ROW_BYTE_SHIFT) & 0xFFF    # URAM_B base row index (== 0)
+        SCRATCH_LINE = UE_VECTOR_SIZE           # URAM_A row after the vector-width identity (one Y-row buffer)
         A_BASE_W = INPUT_DRAM_ADDR >> 3         # DRAM word addresses (byte >> 3, PBI DRAM_ADDR format)
         OUT_BASE_W = OUTPUT_DRAM_ADDR >> 3
 
@@ -7998,14 +8150,14 @@ class UnifiedEngine:
         M_counter     = _alloc()  # remaining M rows
         m_take_reg    = _alloc()  # min(remaining, M_chunk)
         rows_done_reg = _alloc()  # M rows completed before current tile
-        eff_z_reg     = _alloc()  # m_take * (N/64)  -> URAM_ROW_SIZE_Z span for the matvec
+        eff_z_reg     = _alloc()  # m_take * (N/lanes)  -> URAM_ROW_SIZE_Z span for the matvec
         out_stride_reg = _alloc() # M >> 2 (output DRAM word advance per gathered column)
-        out_dram_reg  = _alloc()  # running output DRAM word cursor (per 64-col block)
-        n_blocks_reg  = _alloc() if dynamic_N else None  # N/64 == stride_z_rows == block trip count
-        m_rows_reg    = _alloc()  # ceil(m_take/64) URAM rows per gathered Y-row (buffer cursor step)
-        wb_cursor_reg = _alloc()  # URAM_A buffer write cursor (per column within a 64-col block)
+        out_dram_reg  = _alloc()  # running output DRAM word cursor (per vector-width column block)
+        n_blocks_reg  = _alloc() if dynamic_N else None  # N/lanes == stride_z_rows == block trip count
+        m_rows_reg    = _alloc()  # ceil(m_take/lanes) URAM rows per gathered Y-row (buffer cursor step)
+        wb_cursor_reg = _alloc()  # URAM_A buffer write cursor (per column within a vector-width column block)
         m_stride_bytes_reg = _alloc()  # M*2 (DRAM row stride for the per-block strided writeback)
-        blk_adv_reg   = _alloc()  # 64*M>>2 words (output DRAM advance per 64-col block)
+        blk_adv_reg   = _alloc()  # lanes*M>>2 words (output DRAM advance per vector-width column block)
         s1 = _alloc()             # scratch
         s2 = _alloc()             # scratch
 
@@ -8015,14 +8167,14 @@ class UnifiedEngine:
 
         # ===== Phase 1: startup tiling arithmetic =====
         if dynamic_N:
-            # n_blocks = N >> 6 (== stride_z_rows). M_chunk = floor(4095 / n_blocks) aligned down to
-            # 64. This single cap covers BOTH the 12-bit eff_z field (m_take*n_blocks <= 4095) and the
-            # URAM_B capacity (m_take*N <= URAM_NEAR_FULL), which coincide since URAM_NEAR_FULL == 4095*64.
-            self.generate_instruction_shr(n_blocks_reg, gpr_N_reg, 6)
+            # n_blocks = N >> UE_VECTOR_SHIFT (== stride_z_rows). M_chunk = floor(4095 / n_blocks) aligned down to
+            # a vector multiple. This single cap covers BOTH the 12-bit eff_z field (m_take*n_blocks <= 4095) and the
+            # URAM_B capacity (m_take*N <= URAM_NEAR_FULL), which coincide since URAM_NEAR_FULL == 4095*lanes.
+            self.generate_instruction_shr(n_blocks_reg, gpr_N_reg, UE_VECTOR_SHIFT)
             self.generate_instruction_add_set(s1, 0xFFF)
             self.generate_instruction_div_reg(s1, s1, n_blocks_reg)
-            self.generate_instruction_shr(M_chunk_reg, s1, 6)
-            self.generate_instruction_shl(M_chunk_reg, M_chunk_reg, 6)
+            self.generate_instruction_shr(M_chunk_reg, s1, UE_VECTOR_SHIFT)
+            self.generate_instruction_shl(M_chunk_reg, M_chunk_reg, UE_VECTOR_SHIFT)
         else:
             self.generate_instruction_add_set(M_chunk_reg, M_chunk)
         # Y ROW STRIDE. Normally M*2 bytes, because Y is the whole [N, M] result. An
@@ -8045,7 +8197,7 @@ class UnifiedEngine:
         ptr_dot = self.alloc_inst_ptr()
         ptr_wb  = self.alloc_inst_ptr()
         self.generate_instruction_pbi_init(dram_shared_addr=INPUT_DRAM_ADDR, inst_pointer_idx=ptr_in)
-        # ptr_dot: uram_length=1 (K=64 -> 1 row), uram_a=identity row 0, uram_b=URAM_B row 0, wb=scratch.
+        # ptr_dot: uram_length=1 (K=lanes -> 1 row), uram_a=identity row 0, uram_b=URAM_B row 0, wb=scratch.
         # Field 10 (uram_row_stride_z) initialised to stride_z_rows; overridden with n_blocks_reg below if dynamic_N.
         self.generate_instruction_pbi_init(uram_length=1, uram_a_start_addr=0, uram_b_start_addr=URAM_B_ROW0,
                                            uram_wb_addr=SCRATCH_LINE, uram_row_stride_z=stride_z_rows,
@@ -8092,25 +8244,25 @@ class UnifiedEngine:
         # ---- dot-product per-tile setup ----
         _set(ptr_dot, PBI_FIELD.OUTPUT_SIZE, m_take_reg)                        # m_take outputs per gather
         if dynamic_N:
-            self.generate_instruction_mul32_reg(eff_z_reg, m_take_reg, n_blocks_reg)    # m_take * (N/64)
+            self.generate_instruction_mul32_reg(eff_z_reg, m_take_reg, n_blocks_reg)    # m_take * (N/lanes)
         else:
-            self.generate_instruction_mul32_imm(eff_z_reg, m_take_reg, stride_z_rows)   # m_take * (N/64)
+            self.generate_instruction_mul32_imm(eff_z_reg, m_take_reg, stride_z_rows)   # m_take * (N/lanes)
         _set(ptr_dot, PBI_FIELD.URAM_ROW_SIZE_Z, eff_z_reg)                     # total URAM-B span (eff_z)
         self.generate_instruction_pbi_inc(general_reg_src=REGFILE_R0_ZERO, pbi_field_select=PBI_FIELD.URAM_START_ADDR_Z, inst_pointer_idx=ptr_dot)  # block := 0
 
-        # ---- writeback per-tile setup (one strided DMA per 64-column block) ----
-        self.generate_instruction_add_imm(src_reg_idx=m_take_reg, immediate_value=63, dst_reg_idx=m_rows_reg)
-        self.generate_instruction_shr(m_rows_reg, m_rows_reg, 6)                 # ceil(m_take/64) URAM rows per Y-row
+        # ---- writeback per-tile setup (one strided DMA per vector-width column block) ----
+        self.generate_instruction_add_imm(src_reg_idx=m_take_reg, immediate_value=UE_VECTOR_SIZE - 1, dst_reg_idx=m_rows_reg)
+        self.generate_instruction_shr(m_rows_reg, m_rows_reg, UE_VECTOR_SHIFT)                 # ceil(m_take/lanes) URAM rows per Y-row
         self.generate_instruction_shl(s1, m_take_reg, 1)                         # m_take*2 (chunk bytes = OUTPUT_SIZE)
         _set(ptr_wb, PBI_FIELD.OUTPUT_SIZE, s1)
-        self.generate_instruction_shl(s1, m_take_reg, 7)                         # 64*m_take*2 (total = DMA_LENGTH)
+        self.generate_instruction_shl(s1, m_take_reg, UE_ROW_BYTE_SHIFT)                         # lanes*m_take*2 (total = DMA_LENGTH)
         _set(ptr_wb, PBI_FIELD.DMA_LENGTH, s1)
         self.generate_instruction_shr(s1, rows_done_reg, 2)                      # rows_done*2 bytes >> 3
         _off_plus_base(s1, OUT_BASE_W, gpr_out_addr, out_dram_reg)               # block-0 DRAM word addr
-        self.generate_instruction_shl(blk_adv_reg, out_stride_reg, 6)            # 64 * (M>>2) words = output advance per block
+        self.generate_instruction_shl(blk_adv_reg, out_stride_reg, UE_VECTOR_SHIFT)            # lanes * (M>>2) words = output advance per block
 
-        # ===== Phase 4: block loop (N/64): gather 64 columns -> URAM buffer, ONE strided DMA out =====
-        # Block trip count is N/64: a register when dynamic_N, else the compile-time literal.
+        # ===== Phase 4: block loop (N/lanes): gather one vector of columns -> URAM buffer, ONE strided DMA out =====
+        # Block trip count is N/lanes: a register when dynamic_N, else the compile-time literal.
         if dynamic_N:
             blk_reg = self.loop_start(gpr_loop_cnt=n_blocks_reg)
         else:
@@ -8121,7 +8273,7 @@ class UnifiedEngine:
 
         win_reg = self.loop_start(loop_cnt=UE_VECTOR_SIZE)
         # gather column (one-hot identity row) into the URAM buffer at the running cursor. The URAM-B
-        # read stride is N/64: sourced from pointer-row field 10 (uram_row_stride_z), which was initialised
+        # read stride is N/lanes: sourced from pointer-row field 10 (uram_row_stride_z), which was initialised
         # to stride_z_rows above and overridden with n_blocks_reg when dynamic_N.
         _set(ptr_dot, PBI_FIELD.URAM_WRITEB_ADDR, wb_cursor_reg)
         self.ue_arithmetic_op(
@@ -8134,18 +8286,18 @@ class UnifiedEngine:
         # advance identity row (+1) and buffer write cursor (+m_rows)
         self.generate_instruction_pbi_inc(uram_a_start_addr=1, inst_pointer_idx=ptr_dot)
         self.generate_instruction_add_reg(wb_cursor_reg, wb_cursor_reg, m_rows_reg)
-        self.loop_end()  # within (64 columns)
+        self.loop_end()  # within (one vector of columns)
 
-        # ONE strided DMA: 64 Y-rows from the URAM buffer (SCRATCH_LINE) -> DRAM, each m_take*2 bytes,
+        # ONE strided DMA: one vector of Y-rows from the URAM buffer (SCRATCH_LINE) -> DRAM, each m_take*2 bytes,
         # at DRAM row stride M*2 sourced from pointer-row field 11 (stride_jump, set after ptr_wb pbi_init).
         _set(ptr_wb, PBI_FIELD.DRAM_ADDR, out_dram_reg)
         self.ue_memcpy_to_dram(memcpy_type=MEMCPY_TYPE.URAM.value, uram_type=URAM_SECTION.URAM_A.value,
                                uram_src_addr=0, dram_dst_addr=0, memcpy_length_bytes=0,
                                inst_pointer_idx=ptr_wb, pbi_stride_en=True)
-        # advance output DRAM cursor by one block and URAM-B block (+1 row) for the next 64 columns
+        # advance output DRAM cursor by one block and URAM-B block (+1 row) for the next block of columns
         self.generate_instruction_add_reg(out_dram_reg, out_dram_reg, blk_adv_reg)
         self.generate_instruction_pbi_inc(uram_b_start_addr=1, inst_pointer_idx=ptr_dot)
-        self.loop_end()  # block (N/64)
+        self.loop_end()  # block (N/lanes)
 
         # ===== M-counter update / loop back (mirror loop_end: decrement then JNZ, size +2) =====
         m_loop_sz = self.capture_count - m_body_start + 2
@@ -8285,7 +8437,7 @@ class UnifiedEngine:
                       matrix_dram_addrs: list, scale_dram_addrs: list,
                       C: int = 3, H: int = 384, W: int = 384,
                       patch_h: int = 4, patch_w: int = 4,
-                      K: int = 1024, N: int = 64,
+                      K: Optional[int] = None, N: int = UE_VECTOR_SIZE,
                       data_type: 'TYPE' = None,
                       *, formats: Optional[TensorFormats] = None) -> int:
         """
@@ -8324,21 +8476,33 @@ class UnifiedEngine:
             data_type = TYPE.IF4
 
         bytes_per_element = 2
+        if min(C, H, W, patch_h, patch_w, N) <= 0:
+            raise ValueError("patching_core: image, patch, and output dimensions must be positive")
+        if H % patch_h or W % patch_w:
+            raise ValueError("patching_core: image dimensions must be divisible by the patch size")
+        input_rows = C * patch_h
+        K = input_rows * UE_VECTOR_SIZE if K is None else K
+        if K != input_rows * UE_VECTOR_SIZE:
+            raise ValueError("patching_core: K must equal C * patch_h * UE_VECTOR_SIZE")
+        if N % UE_VECTOR_SIZE:
+            raise ValueError("patching_core: N must be a multiple of UE_VECTOR_SIZE")
         n_patches_h = H // patch_h
         n_patches_w = W // patch_w
         patches_per_group = len(matrix_dram_addrs)
+        if not patches_per_group or len(scale_dram_addrs) != patches_per_group:
+            raise ValueError("patching_core: nonempty matrix and scale lists must match")
+        if n_patches_w % patches_per_group or patches_per_group * patch_w != UE_VECTOR_SIZE:
+            raise ValueError("patching_core: patch groups must span exactly one vector row and divide the image width")
+        output_rows_per_patch = N // UE_VECTOR_SIZE
+        if input_rows > URAM_HALFWAY_ADDR or (patches_per_group * output_rows_per_patch
+                                              > URAM_FULL_ELEMENTS // UE_VECTOR_SIZE - URAM_HALFWAY_ADDR):
+            raise ValueError("patching_core: input or output group exceeds its SRAM half")
         n_groups_w = n_patches_w // patches_per_group
-
-        assert len(matrix_dram_addrs) == len(scale_dram_addrs), "matrix and scale lists must match"
-        assert n_patches_w % patches_per_group == 0, f"n_patches_w={n_patches_w} must be divisible by patches_per_group={patches_per_group}"
-        assert patches_per_group * patch_w == UE_VECTOR_SIZE, \
-            f"patches_per_group*patch_w={patches_per_group * patch_w} must equal UE_VECTOR_SIZE={UE_VECTOR_SIZE}"
-
-        ALIGNMENT_SIZE = K * 2
-        BRAM_SIZE_ALIGNED = (SCALE_BRAM_SIZE_BYTES // ALIGNMENT_SIZE) * ALIGNMENT_SIZE
-
-        # Each URAM row holds patches_per_group * patch_w = 64 elements = 128 bytes
-        input_bytes_per_uram_row = patches_per_group * patch_w * bytes_per_element
+        alignment_size = K * 2  # scales for a complete vector-width output strip
+        bram_size_aligned = (SCALE_BRAM_SIZE_BYTES // alignment_size) * alignment_size
+        if not bram_size_aligned:
+            raise ValueError("patching_core: K is too large for a vector-width scale strip")
+        input_bytes_per_uram_row = UE_ROW_BYTES
 
         output_row_uram_addr = URAM_HALFWAY_ADDR
         output_sram_addr = output_row_uram_addr * UE_VECTOR_SIZE * bytes_per_element
@@ -8360,20 +8524,17 @@ class UnifiedEngine:
                 for p in range(patches_per_group):
                     scale_remaining_bytes = N * K * 2 // UE_VECTOR_SIZE
                     scale_addr = scale_dram_addrs[p]
-                    wb_addr = output_row_uram_addr + p
+                    wb_addr = output_row_uram_addr + p * output_rows_per_patch
                     dram_addr = matrix_dram_addrs[p]
 
                     while scale_remaining_bytes > 0:
-                        chunk_scale_bytes = min(scale_remaining_bytes, BRAM_SIZE_ALIGNED)
+                        chunk_scale_bytes = min(scale_remaining_bytes, bram_size_aligned)
                         number_of_elements = (chunk_scale_bytes * UE_VECTOR_SIZE) >> 1
 
                         self.ue_memcpy_from_dram(scale_addr, chunk_scale_bytes,
                                                 MEMCPY_TYPE.BRAM.value, 0, 0)
 
-                        if data_type == TYPE.IF4:
-                            chunk_dma_bytes = number_of_elements >> 1
-                        else:
-                            chunk_dma_bytes = number_of_elements
+                        chunk_dma_bytes = ue_weight_bytes(number_of_elements, data_type)
 
                         N_chunk = number_of_elements // K
 
@@ -8393,7 +8554,7 @@ class UnifiedEngine:
                             data_type.value,
                             URAM_START_ADDR,
                             0,  # uram_b_start_addr
-                            K >> 6,
+                            K >> UE_VECTOR_SHIFT,
                             dram_addr,
                             chunk_dma_bytes,
                             N_chunk,
@@ -8458,7 +8619,7 @@ class UnifiedEngine:
         docstring): unpadded output width for the final P @ V matmul alone.
         ``head_dim`` stays the padded value everywhere else in this core (the
         score matmul's contraction dim and the V-transpose both need it
-        64-aligned) -- only P @ V's OUTPUT width is unconstrained.
+        vector-aligned) -- only P @ V's OUTPUT width is unconstrained.
 
         ``q_scale`` overrides the Q pre-scale multiplier. ``None`` (default) keeps
         the standard ``1/sqrt(head_dim)``; pass an explicit value when the model
@@ -8676,12 +8837,12 @@ class UnifiedEngine:
 
         ``pv_head_dim`` (optional, defaults to ``head_dim``): output width of
         ONLY the final P @ V context matmul. ``head_dim`` itself must stay
-        padded to a 64-multiple everywhere else in this core -- it is the
+        padded to a vector multiple everywhere else in this core -- it is the
         CONTRACTION dim of the score matmul (Q @ K^T), which the matmul core
-        always requires 64-aligned, and it is what the V-transpose step's own
-        N must be 64-aligned to. But P @ V contracts over aligned_seq_len, not
+        always requires vector-aligned, and it is what the V-transpose step's own
+        N must be vector-aligned to. But P @ V contracts over aligned_seq_len, not
         head_dim -- head_dim is only that matmul's OUTPUT width, which has no
-        64-rule unless softmax_enable is set (it never is here) -- so this one
+        vector-alignment rule unless softmax_enable is set (it never is here) -- so this one
         matmul can write the real, unpadded head_dim if the caller passes it.
         V^T is unaffected (still built at the full padded head_dim, since the
         transpose itself needs that); the context matmul simply reads fewer of
@@ -8958,6 +9119,10 @@ class UnifiedEngine:
         """
         formats = self._resolve_tensor_formats(formats)
         bytes_per_element = 2
+        if M <= 0 or K <= 0 or K % UE_VECTOR_SIZE:
+            raise ValueError("quantized_matmat_core_legacy: M must be positive and K a positive vector multiple")
+        if N <= 0 or (M > 1 and not write_back_disable and N % (ISA_DRAM_ALIGN_BYTES // bytes_per_element)):
+            raise ValueError("quantized_matmat_core_legacy: N must be positive and multi-row output rows must be 8-byte aligned")
 
         bias_enable = False
         if C_DRAM_ADDR is not None:
@@ -8966,7 +9131,7 @@ class UnifiedEngine:
         if bias_enable:
             assert bias_mode in ("broadcast_N", "full_matrix"), f"bias_mode={bias_mode} must be either 'broadcast_N' or 'full_matrix'"
 
-        if data_type in (TYPE.IF4, TYPE.IF8, TYPE.TQ4):
+        if data_type in (TYPE.INT2, TYPE.IF4, TYPE.IF8, TYPE.TQ4):
             assert SCALE_DRAM_ADDR is not None, "SCALE_DRAM_ADDR must be provided when data_type is IF4, IF8 or TQ4"
 
         assert sum([gelu_enable, silu_enable, sigmoid_enable, clamp_enable, log_enable]) <= 1, "only one activation can be True"
@@ -8984,18 +9149,18 @@ class UnifiedEngine:
         )
         N_chunk_aligned = None
         if N_chunk < UE_VECTOR_SIZE:
-            # DOT_PRODUCT supports a partial 64-lane output. Mirror
-            # matmat_mul_core_legacy's small-N fallback so one strip's scales
-            # still fit when K > SCALE_BRAM_ELEMENTS.
-            if N >= 32 and (32 * K) // UE_VECTOR_SIZE <= SCALE_BRAM_ELEMENTS:
-                N_chunk = 32
-            elif N >= 16 and (16 * K) // UE_VECTOR_SIZE <= SCALE_BRAM_ELEMENTS:
-                N_chunk = 16
-            else:
+            # A partial output row still computes every dot over all vector
+            # lanes. At 128 lanes, the 8B MLP's K=12288 fits 64 columns of
+            # group-128 scales; jumping directly to 32 doubles strip overhead.
+            N_chunk = next((width for width in (64, 32, 16)
+                            if ue_axi_beat_bf16_elems() <= width < UE_VECTOR_SIZE and N >= width
+                            and (width * K) // UE_VECTOR_SIZE <= SCALE_BRAM_ELEMENTS), None)
+            if N_chunk is None:
                 raise ValueError(
-                    "quantized_matmat_core_legacy: no 16/32/64-wide "
+                    "quantized_matmat_core_legacy: no partial "
                     f"column strip fits scale BRAM for K={K}")
-            N_chunk_aligned = UE_VECTOR_SIZE
+        if N_chunk % UE_VECTOR_SIZE:
+            N_chunk_aligned = ((N_chunk + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE) * UE_VECTOR_SIZE
 
         output_row_width = N_chunk if N_chunk_aligned is None else N_chunk_aligned
         M_chunk = min(M, URAM_FULL_ELEMENTS // (K + output_row_width))
@@ -9018,6 +9183,7 @@ class UnifiedEngine:
                                             element_size=M_chunk_size * K)
 
             for N_chunk_idx, N_take_size in self.chunk_ranges(N, N_chunk):
+                output_row_stride = ((N_take_size + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE) * UE_VECTOR_SIZE
 
                 if bias_enable and bias_mode == "broadcast_N":
                     self.accelerator_memory_to_bias_sram(accelerator_dram_address=C_DRAM_ADDR + N_chunk_idx * bytes_per_element,
@@ -9031,12 +9197,7 @@ class UnifiedEngine:
                 self.accelerator_memory_to_scale_sram(accelerator_dram_address=SCALE_DRAM_ADDR + ((N_chunk_idx * K) // UE_VECTOR_SIZE) * bytes_per_element,
                                                     element_size=(N_take_size * K) // UE_VECTOR_SIZE)
 
-                if data_type == TYPE.IF4 or data_type == TYPE.TQ4:
-                    dma_offset = N_chunk_idx * K // 2
-                elif data_type == TYPE.IF8:
-                    dma_offset = N_chunk_idx * K
-                else:
-                    assert False, f"data_type={data_type} is not supported"
+                dma_offset = ue_weight_bytes(N_chunk_idx * K, data_type)
 
                 for vector_idx in range(M_chunk_size): # for each input vector
 
@@ -9044,12 +9205,10 @@ class UnifiedEngine:
                         self.accelerator_memory_to_bias_sram(accelerator_dram_address=C_DRAM_ADDR + ((M_chunk_idx + vector_idx) * N + N_chunk_idx) * bytes_per_element,
                                                             element_size=N_take_size)
 
-                    output_row_stride = (N_take_size if N_chunk_aligned is None
-                                         else N_chunk_aligned)
                     self.start_queue_for_dot_product_operation(max_clear_en=max_clear_en,
                                                                 fmax_context_addr=0,
                                                                 vector_sram_start_addr=0x00000 + vector_idx * K * bytes_per_element,
-                                                                output_sram_wb_addr=0x80000 + vector_idx * output_row_stride * bytes_per_element,
+                                                                output_sram_wb_addr=URAM_B_BASE + vector_idx * output_row_stride * bytes_per_element,
                                                                 K=K,
                                                                 N=N_take_size,
                                                                 dma_start_addr=B_DRAM_ADDR + dma_offset,
@@ -9060,19 +9219,19 @@ class UnifiedEngine:
                                                                 lalu_b=lalu_b, formats=formats)
                     max_clear_en = 0
 
-                if not write_back_disable and N_chunk_aligned is None:
-                    self.sram_to_accelerator_memory(sram_address=0x80000,
+                if not write_back_disable and N_take_size == output_row_stride:
+                    self.sram_to_accelerator_memory(sram_address=URAM_B_BASE,
                                                     accelerator_dram_address=OUTPUT_DRAM_ADDR + (M_chunk_idx * N + N_chunk_idx) * bytes_per_element,
                                                     element_size=M_chunk_size * N_take_size,
                                                     stride_bytes_per_chunk=N_take_size * bytes_per_element,
                                                     stride_jump_bytes=N * bytes_per_element)
                 elif not write_back_disable:
-                    # Partial DOT_PRODUCT outputs occupy padded 64-wide SRAM
-                    # rows. Copy only the valid 16/32 elements from each row.
+                    # Partial DOT_PRODUCT outputs occupy padded vector rows.
+                    # Copy only the valid elements from each padded row.
                     for vector_idx in range(M_chunk_size):
                         self.sram_to_accelerator_memory(
-                            sram_address=(0x80000
-                                          + vector_idx * N_chunk_aligned
+                            sram_address=(URAM_B_BASE
+                                          + vector_idx * output_row_stride
                                           * bytes_per_element),
                             accelerator_dram_address=(
                                 OUTPUT_DRAM_ADDR
@@ -9126,15 +9285,16 @@ class UnifiedEngine:
         ``broadcast_N`` loads once per N-strip; ``full_matrix`` loads per row. For M==1 both are
         identical (one row). One activation (gelu/silu/sigmoid/clamp/log) may fuse into the LALU.
 
-        Large K (sub-64 strips): when a 64-wide strip's scales exceed the scale BRAM (compile-time
-        K > 8192), strip width falls back to 32 (K <= 16384) or 16 (K <= 32768); sub-64 strips use a
-        per-strip/per-row writeback of the valid ``strip_w`` elements. Regime is fixed by compile-time
-        K (runtime K must match it), so one capture is valid within one K regime only.
+        Large K (partial output rows): when a full vector row's scales exceed scale BRAM,
+        choose the largest fitting power-of-two column strip, down to 16 columns. For 128 lanes,
+        K=12288 uses 64 columns and group-128 scales, while each dot still uses all 128 lanes.
+        Partial rows use per-strip/per-row writeback of the valid ``strip_w`` elements. The regime
+        is fixed by compile-time K (runtime K must match it).
         """
         formats = self._resolve_tensor_formats(formats)
         fn = "quantized_matmat_core_dynamic"
         assert self.is_capture_on, f"{fn}() requires active capture"
-        if data_type not in (TYPE.IF4, TYPE.IF8, TYPE.TQ4):
+        if data_type not in (TYPE.INT2, TYPE.IF4, TYPE.IF8, TYPE.TQ4):
             raise ValueError(f"{fn}: data_type must be IF4/IF8/TQ4, got {data_type!r}")
         if M < 1:
             raise ValueError(f"{fn}: M must be >= 1, got M={M}")
@@ -9170,26 +9330,23 @@ class UnifiedEngine:
             if gpr_out_row_stride_reg in (gpr_M_reg, gpr_K_reg, gpr_N_reg):
                 raise ValueError(f"{fn}: gpr_out_row_stride_reg={gpr_out_row_stride_reg} "
                                  f"collides with a dimension GPR")
-        # Template feasibility + column-strip width. One column strip's per-block scales
-        # (strip_w * K_rows blocks) must fit the scale BRAM. Prefer a 64-wide strip; when compile-time
-        # K is large enough that a 64-wide strip overflows the scale BRAM (K > 8192), fall back to a
-        # 32- (K <= 16384) or 16-wide (K <= 32768) strip, mirroring quantized_matmat_core_legacy. The
-        # regime is fixed by compile-time K (the gemma constant-dim contract makes runtime K == the
-        # template K), so this is a compile-time decision with no mid-program branch. sub-64 strips
-        # write a padded 64-wide URAM output row and take a per-strip (not batched/strided) writeback.
+        # Match the static path: use full vector rows when their scales fit,
+        # otherwise take the largest fitting partial output row. Inner-product
+        # groups remain UE_VECTOR_SIZE wide in either case.
         K_rows_ct = K // UE_VECTOR_SIZE
         if K_rows_ct == 0:
             raise ValueError(f"{fn}: K={K} must be a positive multiple of {UE_VECTOR_SIZE}")
         if (SCALE_BRAM_ELEMENTS // K_rows_ct) >= UE_VECTOR_SIZE:
-            strip_w = None          # main path: runtime 64-aligned N_chunk
+            strip_w = None          # main path: runtime vector-aligned N_chunk
             strip_w_log2 = None
-        elif K_rows_ct * 32 <= SCALE_BRAM_ELEMENTS:
-            strip_w, strip_w_log2 = 32, 5
-        elif K_rows_ct * 16 <= SCALE_BRAM_ELEMENTS:
-            strip_w, strip_w_log2 = 16, 4
         else:
-            raise ValueError(
-                f"{fn}: K={K} too large — no 16/32/64-wide column strip's scales fit the scale BRAM")
+            strip_w = next((width for width in (64, 32, 16)
+                            if ue_axi_beat_bf16_elems() <= width < UE_VECTOR_SIZE
+                            and K_rows_ct * width <= SCALE_BRAM_ELEMENTS), None)
+            if strip_w is None:
+                raise ValueError(
+                    f"{fn}: K={K} too large — no partial column strip's scales fit the scale BRAM")
+            strip_w_log2 = strip_w.bit_length() - 1
 
         # Activation -> LALU (baked into the dot descriptor; identical mapping to quantized_matmat_core).
         lalu_mode, lalu_a, lalu_b = self._matmul_activation(
@@ -9197,7 +9354,7 @@ class UnifiedEngine:
             clamp_min, clamp_max, formats=formats)
 
         SRAM_A = 0x00000
-        SRAM_B = 0x80000
+        SRAM_B = URAM_B_BASE
         _, a_urow = self.sram_address_to_uram_address(SRAM_A)
         out_type, out_urow = self.sram_address_to_uram_address(SRAM_B)
         A_BASE_W = ue_35bit_addr_shifter(A_DRAM_ADDR)
@@ -9206,8 +9363,8 @@ class UnifiedEngine:
         SCALE_BASE_W = ue_35bit_addr_shifter(SCALE_DRAM_ADDR)
         C_BASE_W = ue_35bit_addr_shifter(C_DRAM_ADDR) if bias_enable else 0  # bias vector/matrix base (word addr)
         bias_adder = 1 if bias_enable else 0
-        # Quantized B stream bytes per (col, block): IF4/TQ4 -> 32 (= K/2 per col over K_rows blocks); IF8 -> 64.
-        b_dma_shift = 5 if data_type in (TYPE.IF4, TYPE.TQ4) else 6   # n_take*K_rows << b_dma_shift bytes
+        # Quantized B stream size follows lane count and packed element width (INT2/IF4/TQ4/IF8).
+        b_dma_shift = ue_weight_bytes(UE_VECTOR_SIZE, data_type).bit_length() - 1   # n_take*K_rows << b_dma_shift bytes
         b_word_shift = b_dma_shift - 3                                 # bytes>>3 -> words (IF4:2, IF8:3)
 
         if M == 1:
@@ -9228,9 +9385,9 @@ class UnifiedEngine:
             # enabling the dot's bias adder. The bias DRAM cursor advances exactly like the scale cursor.
 
             if strip_w is None:
-                # =============================== main path (64-aligned N_chunk) ===============================
-                K_rows_reg    = _alloc()   # K/64 (dot depth)
-                N_chunk_reg   = _alloc()   # column strip width (scale-BRAM bound, 64-aligned)
+                # =============================== main path (vector-aligned N_chunk) ===============================
+                K_rows_reg    = _alloc()   # K/lanes (dot depth)
+                N_chunk_reg   = _alloc()   # column strip width (scale-BRAM bound, vector-aligned)
                 N_counter_reg = _alloc()   # remaining columns
                 n_take_reg    = _alloc()   # min(remaining, N_chunk)
                 b_dram_reg    = _alloc()   # running quantized-B strip DRAM word cursor
@@ -9250,12 +9407,12 @@ class UnifiedEngine:
 
                 # ----- Phase 1: runtime tiling. K_rows is always needed; N_chunk (3 startup divides) only
                 # for the multi-strip loop, so single_strip skips it. -----
-                self.generate_instruction_shr(K_rows_reg, gpr_K_reg, 6)        # K_rows = K/64 (dot depth)
+                self.generate_instruction_shr(K_rows_reg, gpr_K_reg, UE_VECTOR_SHIFT)        # K_rows = K/lanes (dot depth)
                 if not single_strip:
                     self.generate_instruction_add_set(s1, SCALE_BRAM_ELEMENTS)
                     self.generate_instruction_div_reg(s1, s1, K_rows_reg)      # max cols such that cols*K_rows <= scale BRAM
-                    self.generate_instruction_shr(N_chunk_reg, s1, 6)
-                    self.generate_instruction_shl(N_chunk_reg, N_chunk_reg, 6) # align down to a multiple of 64
+                    self.generate_instruction_shr(N_chunk_reg, s1, UE_VECTOR_SHIFT)
+                    self.generate_instruction_shl(N_chunk_reg, N_chunk_reg, UE_VECTOR_SHIFT) # align down to a multiple of UE_VECTOR_SIZE
                     self.generate_instruction_reg_min(N_chunk_reg, N_chunk_reg, gpr_N_reg)
 
                 # ----- Phase 2: one-shot A vector (1xK) load into URAM_A (temp pointer, released before loop) -----
@@ -9319,7 +9476,7 @@ class UnifiedEngine:
                         UE_MODE.DOT_PRODUCT, data_type.value,
                         a_urow, 0, 0, 0, 0, 0, bias_adder_en=bias_adder, inst_pointer_idx=ptr_dot, formats=formats)
                     if advance:
-                        # B += nt*K/2 words ; scale += nt*K_rows*2>>3 words ; bias += nt*2>>3 words ; out-row += nt/64 rows
+                        # B += nt*K/2 words ; scale += nt*K_rows*2>>3 words ; bias += nt*2>>3 words ; out-row += nt/lanes rows
                         self.generate_instruction_mul32_shl_reg(s1, nt_reg, K_rows_reg, b_word_shift)
                         self.generate_instruction_add_reg(b_dram_reg, b_dram_reg, s1)
                         self.generate_instruction_mul32_shr_reg(s1, nt_reg, K_rows_reg, 2)   # nt*K_rows*2>>3
@@ -9327,7 +9484,7 @@ class UnifiedEngine:
                         if bias_enable:
                             self.generate_instruction_shr(s1, nt_reg, 2)                     # nt*2>>3 = nt/4 words
                             self.generate_instruction_add_reg(bias_dram_reg, bias_dram_reg, s1)
-                        self.generate_instruction_shr(s1, nt_reg, 6)                          # nt/64 rows
+                        self.generate_instruction_shr(s1, nt_reg, UE_VECTOR_SHIFT)                          # nt/lanes rows
                         self.generate_instruction_add_reg(out_urow_reg, out_urow_reg, s1)
 
                 def _emit_final_wb():
@@ -9379,17 +9536,17 @@ class UnifiedEngine:
                 self.release_inst_ptr(ptr_scale)
 
             else:
-                # ======================= sub-64 large-K fallback (strip_w in {16, 32}) =======================
-                # A 64-wide strip's scales overflow the scale BRAM, so each strip is strip_w (16/32) columns.
-                # N is a multiple of 64 and strip_w divides 64, so every strip is exactly strip_w wide (no
+                # ======================= partial-vector large-K fallback (strip_w in {16, 32, 64}) =======================
+                # A vector-width strip's scales overflow the scale BRAM, so each strip is strip_w (16/32/64) columns.
+                # N is a multiple of UE_VECTOR_SIZE and strip_w divides UE_VECTOR_SIZE, so every strip is exactly strip_w wide (no
                 # remainder) and there are N/strip_w strips. Each partial dot writes strip_w valid outputs
-                # into a padded 64-wide URAM_B row (row 0, reused every strip), so the batched writeback is
+                # into a padded vector-width URAM_B row (row 0, reused every strip), so the batched writeback is
                 # replaced by a per-strip DMA of strip_w elements. strip_w*K_rows / K_rows / strip_w are the
                 # only runtime quantities; the per-strip byte/word strides are precomputed once.
                 out_words = strip_w // 4         # strip_w*2 bytes >> 3 (output/bias DRAM word advance per strip)
                 out_bytes = strip_w * 2          # per-strip writeback / bias DMA length (bytes)
 
-                K_rows_reg     = _alloc()   # K/64 (dot depth)
+                K_rows_reg     = _alloc()   # K/lanes (dot depth)
                 N_counter_reg  = _alloc()   # remaining columns
                 b_dram_reg     = _alloc()   # running quantized-B strip DRAM word cursor
                 scale_dram_reg = _alloc()   # running scale strip DRAM word cursor
@@ -9404,7 +9561,7 @@ class UnifiedEngine:
                 s1 = _alloc()
 
                 # ----- Phase 1: precompute the constant per-strip strides -----
-                self.generate_instruction_shr(K_rows_reg, gpr_K_reg, 6)               # K_rows = K/64
+                self.generate_instruction_shr(K_rows_reg, gpr_K_reg, UE_VECTOR_SHIFT)               # K_rows = K/lanes
                 self.generate_instruction_shl(strip_blocks_reg, K_rows_reg, strip_w_log2)  # strip_w*K_rows
                 self.generate_instruction_add_set(strip_w_reg, strip_w)
                 self.generate_instruction_shl(dot_bytes_reg, strip_blocks_reg, b_dma_shift)
@@ -9489,14 +9646,14 @@ class UnifiedEngine:
                 # exactly on body_start with a +1 offset (mirrors the M>1 outer M-tile loop convention).
                 loop_sz = self.capture_count - body_start + 1
                 self.generate_instruction_jump_rela_jnz(loop_sz, N_counter_reg)
-                assert loop_sz <= 256, f"{fn}: sub-64 N-loop body {loop_sz} exceeds i-cache budget 256"
+                assert loop_sz <= 256, f"{fn}: partial-vector N-loop body {loop_sz} exceeds i-cache budget 256"
 
                 if bias_enable:
                     self.release_inst_ptr(ptr_bias)
                 for ptr in (ptr_wb, ptr_dot, ptr_scale):
                     self.release_inst_ptr(ptr)
                 _bias_tag = f", bias={bias_mode}" if bias_enable else ""
-                print(f"{fn}: sub-64 large-K fallback strip_w={strip_w} N-loop body={loop_sz} "
+                print(f"{fn}: partial-row large-K fallback strip_w={strip_w} N-loop body={loop_sz} "
                       f"(M=1, K=GPR[{gpr_K_reg}], N=GPR[{gpr_N_reg}] runtime{_bias_tag}, per-strip writeback)")
 
             for _ in range(len(_alloc_list)):
@@ -9508,8 +9665,8 @@ class UnifiedEngine:
             # matmat_mul_core_dynamic's tiling skeleton (URAM-capacity tiling + strided writeback
             # via PBI_FIELD.STRIDE_JUMP), but keeping the 1-pass streaming quantized dot instead of
             # matmat's 2-pass dequantize-then-bf16-dot body. Supports bias (broadcast_N once per
-            # strip / full_matrix per row) and the sub-64 large-K column-strip fallback (strip_w in
-            # {16,32}, per-row writeback of the padded output rows). EXPERIMENTAL / HW-UNVALIDATED
+            # strip / full_matrix per row) and the partial-row large-K fallback (strip_w in
+            # {16,32,64}, per-row writeback of the padded output rows). EXPERIMENTAL / HW-UNVALIDATED
             # (see class docstring for the M==1 path, which remains the HW-validated production path).
             # ================================================================================
             sub64 = strip_w is not None
@@ -9525,16 +9682,16 @@ class UnifiedEngine:
             def _alloc():
                 r = self.alloc_isa_reg(); _alloc_list.append(r); return r
 
-            K_rows_reg      = _alloc()   # K/64 (dot depth)
+            K_rows_reg      = _alloc()   # K/lanes (dot depth)
             M_chunk_reg     = _alloc()   # rows per M-tile (URAM_A capacity bound)
-            N_chunk_reg     = _alloc()   # column strip width (scale-BRAM + output-capacity bound; 64-aligned, or strip_w)
+            N_chunk_reg     = _alloc()   # column strip width (scale-BRAM + output-capacity bound; vector-aligned, or strip_w)
             gpr_M_counter   = _alloc()   # remaining M rows
             m_take_reg      = _alloc()   # min(remaining, M_chunk); reused as the row-loop counter
             m_tile_rows_reg = _alloc()   # m_take snapshot that survives the N-strip/row loops
             rows_done_reg   = _alloc()   # M rows completed before the current M-tile
             N_counter_reg   = _alloc()   # remaining N columns within this M-tile
             n_take_reg      = _alloc()   # min(remaining, N_chunk)
-            n_take_rows_reg = _alloc()   # n_take/64 (main path) or 1 (sub-64 padded output rows)
+            n_take_rows_reg = _alloc()   # n_take/lanes (main path) or 1 (partial-vector padded output rows)
             a_row_reg       = _alloc()   # URAM_A row cursor for the current row within the tile
             out_row_reg     = _alloc()   # URAM_B row cursor for the current row's output
             a_dram_reg      = _alloc()   # running A DRAM word cursor
@@ -9544,8 +9701,8 @@ class UnifiedEngine:
             n_row_words_reg = _alloc()        # N/4 (output DRAM row word stride; full_matrix bias row stride)
             n_stride_bytes_reg = _alloc() if not sub64 else None  # N*2 bytes (strided writeback DRAM row stride)
             bias_full_row_reg  = _alloc() if full_bias else None  # running full_matrix bias DRAM word cursor
-            wb_row_reg     = _alloc() if sub64 else None          # sub-64 per-row writeback DRAM word cursor
-            wb_out_row_reg = _alloc() if sub64 else None          # sub-64 per-row writeback URAM_B row cursor
+            wb_row_reg     = _alloc() if sub64 else None          # partial-vector per-row writeback DRAM word cursor
+            wb_out_row_reg = _alloc() if sub64 else None          # partial-vector per-row writeback URAM_B row cursor
             s1 = _alloc()
             s2 = _alloc()
             s3 = _alloc()
@@ -9565,8 +9722,8 @@ class UnifiedEngine:
 
             # ----- Phase 1: tiling arithmetic (mirrors quantized_matmat_core's static formula:
             # M_chunk bound by URAM_A capacity, N_chunk bound by scale BRAM AND by the output tile
-            # (M_chunk x N_chunk) fitting URAM_B). sub-64 bakes N_chunk = strip_w. -----
-            self.generate_instruction_shr(K_rows_reg, gpr_K_reg, 6)                    # K_rows = K/64
+            # (M_chunk x N_chunk) fitting URAM_B). partial-vector bakes N_chunk = strip_w. -----
+            self.generate_instruction_shr(K_rows_reg, gpr_K_reg, UE_VECTOR_SHIFT)                    # K_rows = K/lanes
             self.generate_instruction_add_set(s1, URAM_FULL_ELEMENTS)
             self.generate_instruction_div_reg(M_chunk_reg, s1, gpr_K_reg)              # URAM_FULL // K
             self.generate_instruction_reg_min(M_chunk_reg, M_chunk_reg, gpr_M_reg)
@@ -9574,24 +9731,24 @@ class UnifiedEngine:
             if not sub64:
                 self.generate_instruction_add_set(s1, SCALE_BRAM_ELEMENTS)
                 self.generate_instruction_div_reg(s1, s1, K_rows_reg)                  # scale-BRAM bound (elements)
-                self.generate_instruction_shr(N_chunk_reg, s1, 6)
-                self.generate_instruction_shl(N_chunk_reg, N_chunk_reg, 6)             # aligned down to 64
+                self.generate_instruction_shr(N_chunk_reg, s1, UE_VECTOR_SHIFT)
+                self.generate_instruction_shl(N_chunk_reg, N_chunk_reg, UE_VECTOR_SHIFT)             # aligned down to vector width
 
                 self.generate_instruction_add_set(s2, URAM_FULL_ELEMENTS)
                 self.generate_instruction_div_reg(s2, s2, M_chunk_reg)                 # URAM_FULL // M_chunk
-                self.generate_instruction_shr(s2, s2, 6)
-                self.generate_instruction_shl(s2, s2, 6)
+                self.generate_instruction_shr(s2, s2, UE_VECTOR_SHIFT)
+                self.generate_instruction_shl(s2, s2, UE_VECTOR_SHIFT)
                 self.generate_instruction_reg_min(N_chunk_reg, N_chunk_reg, s2)
                 self.generate_instruction_reg_min(N_chunk_reg, N_chunk_reg, gpr_N_reg)
             else:
-                # A 64-wide strip's scales overflow the scale BRAM; fixed strip_w columns per strip
-                # (N is a multiple of 64 and strip_w divides 64, so every strip is exactly strip_w wide).
+                # A full vector row's scales overflow scale BRAM. N is a multiple
+                # of UE_VECTOR_SIZE and strip_w divides it, so every strip is full.
                 self.generate_instruction_add_set(N_chunk_reg, strip_w)
 
             self.generate_instruction_add_imm(src_reg_idx=gpr_M_reg, immediate_value=0, dst_reg_idx=gpr_M_counter)
             self.generate_instruction_reg_min(m_take_reg, gpr_M_counter, M_chunk_reg)
 
-            self.generate_instruction_shl(k_row_word_stride_reg, K_rows_reg, 4)        # K_rows*16 words/A-row
+            self.generate_instruction_shl(k_row_word_stride_reg, K_rows_reg, UE_VECTOR_SHIFT - 2)        # K_rows*16 words/A-row
             self.generate_instruction_shr(n_row_words_reg, gpr_N_reg, 2)               # N/4 words/output row
             if not sub64:
                 self.generate_instruction_shl(n_stride_bytes_reg, out_stride_reg, 1)   # pitch*2 bytes
@@ -9625,7 +9782,7 @@ class UnifiedEngine:
 
             # A-tile load: m_take*K*2 bytes -> URAM_A row 0
             _set(ptr_A, PBI_FIELD.DRAM_ADDR, a_dram_reg)
-            self.generate_instruction_mul32_shl_reg(s1, m_tile_rows_reg, K_rows_reg, 7)   # m_take*K*2 bytes
+            self.generate_instruction_mul32_shl_reg(s1, m_tile_rows_reg, K_rows_reg, UE_ROW_BYTE_SHIFT)   # m_take*K*2 bytes
             _set(ptr_A, PBI_FIELD.DMA_LENGTH, s1)
             self.accelerator_memory_to_sram(accelerator_dram_address=0, sram_address=SRAM_A, element_size=0,
                                             memcpy_length_bytes=0, inst_pointer_idx=ptr_A)
@@ -9654,7 +9811,7 @@ class UnifiedEngine:
             _set(ptr_dot, PBI_FIELD.OUTPUT_SIZE, n_take_reg)
             _set(ptr_dot, PBI_FIELD.URAM_ROW_SIZE, K_rows_reg)
             if not sub64:
-                self.generate_instruction_shr(n_take_rows_reg, n_take_reg, 6)   # n_take/64 (64-aligned strips)
+                self.generate_instruction_shr(n_take_rows_reg, n_take_reg, UE_VECTOR_SHIFT)   # n_take/lanes (vector-aligned strips)
             else:
                 self.generate_instruction_add_set(n_take_rows_reg, 1)           # each row -> one padded URAM_B row
 
@@ -9709,7 +9866,7 @@ class UnifiedEngine:
 
             # ----- writeback for this (M-tile, N-strip) -----
             if not write_back_disable and not sub64:
-                # One strided DMA for the whole m_take x n_take tile (n_take 64-aligned -> contiguous URAM).
+                # One strided DMA for the whole m_take x n_take tile (n_take vector-aligned -> contiguous URAM).
                 self.generate_instruction_mul32_shl_reg(s1, m_tile_rows_reg, n_take_reg, 1)   # m_take*n_take*2 (total)
                 _set(ptr_wb, PBI_FIELD.DMA_LENGTH, s1)
                 self.generate_instruction_shl(s2, n_take_reg, 1)                               # n_take*2 (chunk)
@@ -9727,8 +9884,8 @@ class UnifiedEngine:
                                        uram_src_addr=0, dram_dst_addr=0, memcpy_length_bytes=0,
                                        inst_pointer_idx=ptr_wb, pbi_stride_en=True)
             elif not write_back_disable:
-                # sub-64 per-row writeback: each row's strip_w padded outputs (URAM_B row cursor) -> DRAM
-                # row [global_row, cols_done .. +strip_w). URAM rows are padded to 64, so copy only the
+                # partial-vector per-row writeback: each row's strip_w padded outputs (URAM_B row cursor) -> DRAM
+                # row [global_row, cols_done .. +strip_w). URAM rows are padded to vector width, so copy only the
                 # valid strip_w=n_take elements per row (no strided DMA).
                 self.generate_instruction_shl(s1, n_take_reg, 1)                               # n_take*2 bytes
                 _set(ptr_wb, PBI_FIELD.DMA_LENGTH, s1)
@@ -9750,7 +9907,7 @@ class UnifiedEngine:
                 wb_loop_sz = self.capture_count - wb_body + 2
                 self.generate_instruction_add_dec(m_take_reg)
                 self.generate_instruction_jump_rela_jnz(wb_loop_sz, m_take_reg)
-                assert wb_loop_sz <= 256, f"{fn}: sub-64 writeback loop body {wb_loop_sz} exceeds i-cache budget 256"
+                assert wb_loop_sz <= 256, f"{fn}: partial-vector writeback loop body {wb_loop_sz} exceeds i-cache budget 256"
                 self.generate_instruction_add_imm(src_reg_idx=m_tile_rows_reg, immediate_value=0, dst_reg_idx=m_take_reg)
 
             # ----- N-counter update / loop back -----
@@ -9769,7 +9926,7 @@ class UnifiedEngine:
             assert m_loop_sz <= 512, f"{fn}: M-tile loop body {m_loop_sz} exceeds i-cache budget 512"
 
             _bias_tag = f", bias={bias_mode}" if bias_enable else ""
-            _strip_tag = f", sub-64 strip_w={strip_w}" if sub64 else ", strided writeback"
+            _strip_tag = f", partial-row strip_w={strip_w}" if sub64 else ", strided writeback"
             print(f"{fn}: general M>1 path, M-tile/N-strip/row loop body={m_loop_sz} "
                   f"(M=GPR[{gpr_M_reg}], K=GPR[{gpr_K_reg}], N=GPR[{gpr_N_reg}] runtime{_bias_tag}{_strip_tag}, "
                   f"1-pass streaming quantized dot) [EXPERIMENTAL / HW-UNVALIDATED]")
@@ -9818,7 +9975,8 @@ class UnifiedEngine:
                                         gather: bool = False, c_in: Optional[int] = None,
                                         blocks_per_pixel: Optional[int] = None,
                                         chunks: Optional[int] = None,
-                                        weight_reuse: bool = False) -> None:
+                                        weight_reuse: bool = False,
+                                        int2_weights: bool = False) -> None:
         """Program or queue the four UE_CONV_* geometry words.
 
         Immediate operations and ``live-csr-v1`` captures retain the legacy
@@ -9837,7 +9995,7 @@ class UnifiedEngine:
             row_stride=row_stride, col_stride=col_stride,
             pix_col_step=pix_col_step, pix_row_step=pix_row_step,
             gather=gather, c_in=c_in, blocks_per_pixel=blocks_per_pixel, chunks=chunks,
-            weight_reuse=weight_reuse)
+            weight_reuse=weight_reuse, int2_weights=int2_weights)
         if self.is_capture_on:
             if self.conv_geometry_mode == CONV_GEOMETRY_QUEUE_CONFIG:
                 # Always emit at the operation site. Linear capture-time
@@ -9884,34 +10042,35 @@ class UnifiedEngine:
         before this op runs. Hardware rewinds that pattern at every pixel.
 
         ``weight_reuse=True`` (new RTL, UE_CONV_CTRL[30]) loads only one
-        ``[oc][tap]`` FLOAT16/IF4/IF8 pattern into URAM_B and replays it for all tile pixels.
+        ``[oc][tap]`` FLOAT16/INT2/IF4/IF8 pattern into URAM_B and replays it for all tile pixels.
         This clobbers URAM_B and requires output in URAM_A. Pack weights with
         out_h=out_w=1; DMA length is oc_count*uram_length*block_bytes, where
-        block_bytes is 32 for IF4, 64 for IF8, or 128 for FLOAT16.
-        Limits: 8192 quantized blocks, 4096 native blocks. FLOAT16 requires
+        block_bytes follows UE_VECTOR_SIZE and the weight format. INT2 reuse
+        also sets UE_CONV_CTRL[29], distinguishing it from native FLOAT16.
+        The pattern must fit URAM_BANK_BYTES. FLOAT16 requires
         reuse and bypasses scales; formats.b selects BF16/FP16 weight storage.
         The default preserves the legacy repeated-stream interface.
 
         ``gather=True`` selects the small-C GATHER path (UE_CONV_CTRL[31], doc
         §9.4): the whole Kh*Kw*C im2col patch computes as a plain dot summed over
-        ``chunks = ceil(Kh*Kw*C/64)`` by the bf20 ladder. Pass ``c_in`` (channels,
+        ``chunks = ceil(Kh*Kw*C/UE_VECTOR_SIZE)`` by the bf20 ladder. Pass ``c_in`` (channels,
         <= 255); weights use :func:`conv2d_pack_weight_stream_gather` ([pixel]
         [oc][chunk]) and scales :func:`conv2d_pack_scale_stream_gather` (ONE
         pixel's oc*chunks blocks — hardware rewinds per pixel). The gather
         operand rejoins the normal bias/LALU epilogue. Requires
-        Kh*Kw*C <= 256 (MAX_CHUNKS=4).
+        Kh*Kw*C <= 4*UE_VECTOR_SIZE (MAX_CHUNKS=4; 512 taps with 128 lanes).
 
         Args:
             act_sram_start_addr: SRAM byte address of the padded map (URAM_A only)
             output_sram_wb_addr: SRAM byte address for the dot-style writeback
             weights_dram_addr: DRAM byte address of the [pixel][oc][tap] weight stream
             kernel_w, kernel_h: kernel extent (<= 15 each)
-            ct: channel tiles = ceil(C_in/64)
+            ct: channel tiles = ceil(C_in/UE_VECTOR_SIZE)
             oc_count: output channels (window is replayed once per oc)
             out_w, out_h: output tile extent
             w_pad: padded map width W_in + 2*pad (host pre-fills the halo)
             stride_s: convolution stride (dilation folds into the stride regs)
-            data_type: TYPE.FLOAT16 / TYPE.IF4 / TYPE.IF8 / TYPE.TQ4
+            data_type: TYPE.FLOAT16 / TYPE.INT2 / TYPE.IF4 / TYPE.IF8 / TYPE.TQ4
             bias_enable: one reusable per-oc vector in bias BRAM
             lalu_mode/lalu_a/lalu_b: fused activation (e.g. CLAMP-as-ReLU)
             dilation: kernel-tap dilation. Rides the kernel-step registers for
@@ -9927,8 +10086,8 @@ class UnifiedEngine:
         if data_type == TYPE.FLOAT16 and not weight_reuse:
             raise ValueError("FLOAT16 convolution requires weight_reuse=True")
         if weight_reuse:
-            if data_type not in (TYPE.FLOAT16, TYPE.IF4, TYPE.IF8):
-                raise ValueError("weight_reuse requires FLOAT16, IF4 or IF8 weights")
+            if data_type not in (TYPE.FLOAT16, TYPE.INT2, TYPE.IF4, TYPE.IF8):
+                raise ValueError("weight_reuse requires FLOAT16, INT2, IF4 or IF8 weights")
             if output_uram_type != URAM_SECTION.URAM_A:
                 raise ValueError("weight_reuse reserves all of URAM_B; output must use URAM_A")
 
@@ -9937,7 +10096,7 @@ class UnifiedEngine:
         pix_col_step = stride_s * ct
         pix_row_step = stride_s * w_pad * ct
         results = out_h * out_w * oc_count
-        bytes_per_blk = 128 if data_type == TYPE.FLOAT16 else (64 if data_type == TYPE.IF8 else 32)
+        bytes_per_blk = UE_ROW_BYTES if data_type == TYPE.FLOAT16 else ue_weight_bytes(UE_VECTOR_SIZE, data_type)
         assert results <= 0xFFFF, f"output_size={results} exceeds the 16-bit descriptor field"
         if bias_enable:
             assert oc_count <= BIAS_BRAM_ELEMENTS, (
@@ -9946,22 +10105,23 @@ class UnifiedEngine:
         if gather:
             assert c_in is not None and 0 < c_in <= 0xFF, f"gather requires 0 < c_in <= 255, got {c_in}"
             patch_taps = kernel_h * kernel_w * c_in
-            assert patch_taps <= 256, f"gather Kh*Kw*C={patch_taps} exceeds 256 (MAX_CHUNKS=4)"
+            assert patch_taps <= 4 * UE_VECTOR_SIZE, f"gather Kh*Kw*C={patch_taps} exceeds {4 * UE_VECTOR_SIZE} (MAX_CHUNKS=4)"
             chunks = (patch_taps + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE
             bpp = oc_count * chunks                       # blocks_per_pixel
             blocks = out_h * out_w * bpp                  # whole weight stream
             assert bpp <= SCALE_BRAM_ELEMENTS, (
                 f"gather scale needs {bpp} blocks (one pixel) > scale BRAM {SCALE_BRAM_ELEMENTS}"
             )
-            if weight_reuse and bpp * bytes_per_blk > 512 * 1024:
-                raise ValueError("weight_reuse pattern exceeds the 512 KiB URAM_B bank")
+            if weight_reuse and bpp * bytes_per_blk > URAM_BANK_BYTES:
+                raise ValueError(f"weight_reuse pattern exceeds the {URAM_BANK_BYTES // 1024} KiB URAM_B bank")
             self.write_conv2d_geometry_registers(
                 out_w=out_w, out_h=out_h, ct=ct,
                 kernel_w=kernel_w, kernel_h=kernel_h, oc_count=oc_count,
                 row_stride=row_stride, col_stride=col_stride,
                 pix_col_step=pix_col_step, pix_row_step=pix_row_step,
                 gather=True, c_in=c_in, blocks_per_pixel=bpp, chunks=chunks,
-                weight_reuse=weight_reuse)
+                weight_reuse=weight_reuse,
+                int2_weights=weight_reuse and data_type == TYPE.INT2)
             uram_length = chunks                          # itr_add = chunks
         else:
             taps = kernel_h * kernel_w * ct
@@ -9972,14 +10132,15 @@ class UnifiedEngine:
                 f"channel CONV scale pattern has {scale_blocks} blocks > scale BRAM "
                 f"capacity {SCALE_BRAM_ELEMENTS}; chunk output channels"
             )
-            if weight_reuse and scale_blocks * bytes_per_blk > 512 * 1024:
-                raise ValueError("weight_reuse pattern exceeds the 512 KiB URAM_B bank")
+            if weight_reuse and scale_blocks * bytes_per_blk > URAM_BANK_BYTES:
+                raise ValueError(f"weight_reuse pattern exceeds the {URAM_BANK_BYTES // 1024} KiB URAM_B bank")
             self.write_conv2d_geometry_registers(
                 out_w=out_w, out_h=out_h, ct=ct,
                 kernel_w=kernel_w, kernel_h=kernel_h, oc_count=oc_count,
                 row_stride=row_stride, col_stride=col_stride,
                 pix_col_step=pix_col_step, pix_row_step=pix_row_step,
-                weight_reuse=weight_reuse)
+                weight_reuse=weight_reuse,
+                int2_weights=weight_reuse and data_type == TYPE.INT2)
             uram_length = taps                            # itr_add = Kh*Kw*CT
 
         if weight_reuse:
@@ -9998,7 +10159,7 @@ class UnifiedEngine:
             output_uram_start_addr,  # uram_wb_addr
             URAM_WRITE_SRC.URAM_WRITE_BACK.value,
             UE_MODE.CONV2D,
-            data_type,
+            0 if data_type == TYPE.FLOAT16 else data_type,
             act_uram_start_addr,  # uram_a_start_addr = pix_base0
             0,  # uram_b_start_addr (bank Z holds weights or TQ4 codebook)
             uram_length,  # uram_length -> URAM_ROW_SIZE -> add_itr
@@ -10017,9 +10178,9 @@ class UnifiedEngine:
         """Emit one MAXPOOL (mode 0x3) descriptor + program its geometry registers.
 
         Python twin of ``ue_maxpool2d()`` in andromeda.c. Per-channel running max
-        over the window: read ``formats.a`` and write one 64-lane line in
-        ``formats.output`` per pooled pixel. Pooling never folds across
-        channel tiles — for C_in > 64 issue one op per 64-channel tile.
+        over the window: read ``formats.a`` and write one UE_VECTOR_SIZE-lane line
+        in ``formats.output`` per pooled pixel. Pooling never folds across
+        channel tiles — for C_in > UE_VECTOR_SIZE issue one op per channel tile.
 
         The padded map (halo pre-filled with -inf in ``formats.a`` when pad > 0) must be
         in URAM_A at ``act_sram_start_addr``.
@@ -10089,7 +10250,7 @@ class UnifiedEngine:
                               (ignored for TYPE.FLOAT16)
           - BIAS_DRAM_ADDR:    :func:`conv2d_pack_bias_stream` bytes (optional)
         Output: out_h*out_w*oc_count scalars in formats.output, pixel-major with oc
-        innermost, padded to a whole 128-byte line
+        innermost, padded to a whole UE_ROW_BYTES-byte line
         (:func:`conv2d_unpack_result` reorders to (OC, out_h, out_w)).
 
         Geometry registers are per-launch (see
@@ -10121,11 +10282,11 @@ class UnifiedEngine:
         assert act_uram_addr + map_lines <= wb_uram_addr, (
             f"padded map ({map_lines} lines @ {act_uram_addr:#x}) overlaps writeback base {wb_uram_addr:#x}"
         )
-        assert wb_uram_addr + result_lines <= 4096, "writeback runs past the 4096-line URAM bank"
+        assert wb_uram_addr + result_lines <= URAM_ROWS, f"writeback runs past the {URAM_ROWS}-line URAM bank"
 
         self.accelerator_memory_to_sram(
             accelerator_dram_address=ACT_DRAM_ADDR,
-            sram_address=act_uram_addr << 7,
+            sram_address=act_uram_addr * UE_ROW_BYTES,
             element_size=map_lines * UE_VECTOR_SIZE)
         if data_type != TYPE.FLOAT16:
             self.accelerator_memory_to_scale_sram(
@@ -10141,8 +10302,8 @@ class UnifiedEngine:
             gelu_enable, silu_enable, False, relu_enable, False, 0.0, float("inf"), formats=formats)
 
         self.start_queue_for_conv2d_operation(
-            act_sram_start_addr=act_uram_addr << 7,
-            output_sram_wb_addr=wb_uram_addr << 7,
+            act_sram_start_addr=act_uram_addr * UE_ROW_BYTES,
+            output_sram_wb_addr=wb_uram_addr * UE_ROW_BYTES,
             weights_dram_addr=WEIGHTS_DRAM_ADDR,
             kernel_w=kernel_w, kernel_h=kernel_h, ct=ct, oc_count=oc_count,
             out_w=out_w, out_h=out_h, w_pad=w_pad, stride_s=stride_s,
@@ -10151,7 +10312,7 @@ class UnifiedEngine:
             dilation=dilation, formats=formats, weight_reuse=weight_reuse)
 
         self.sram_to_accelerator_memory(
-            sram_address=wb_uram_addr << 7,
+            sram_address=wb_uram_addr * UE_ROW_BYTES,
             accelerator_dram_address=OUTPUT_DRAM_ADDR,
             element_size=result_lines * UE_VECTOR_SIZE)
 
@@ -10171,7 +10332,7 @@ class UnifiedEngine:
         None uses the default rule in :func:`conv_strategy`. ``weight`` is float; data_type=TYPE.IF8 / IF4
         quantizes it here (native and naive; wino needs bf16). Takes conv2d_core's geometry and
         ACT_DRAM_ADDR (conv2d_pack_activation_map layout), writes OUTPUT_DRAM_ADDR as [out_h][out_w][oc rounded
-        up to 64] bf16. ``band`` = (row0, row1, col0, col1) of output pixels for this engine; ``params_ue`` uploads
+        up to UE_VECTOR_SIZE] bf16. ``band`` = (row0, row1, col0, col1) of output pixels for this engine; ``params_ue`` uploads
         the weights (the primary engine when emitting on a worker); pass the same ``cache`` dict to every engine's
         call to upload them once. Raises ValueError if the strategy cannot run the conv. Returns the conv's FLOPs.
         """
@@ -10312,14 +10473,14 @@ class UnifiedEngine:
         self.loop_start(loop_cnt=n_tiles)
         self.accelerator_memory_to_sram(
             accelerator_dram_address=0,
-            sram_address=act_uram_addr << 7,
+            sram_address=act_uram_addr * UE_ROW_BYTES,
             element_size=0,
             memcpy_length_bytes=act_bytes,
             general_reg_src=act_reg,
         )
         self.start_queue_for_conv2d_operation(
-            act_sram_start_addr=act_uram_addr << 7,
-            output_sram_wb_addr=wb_uram_addr << 7,
+            act_sram_start_addr=act_uram_addr * UE_ROW_BYTES,
+            output_sram_wb_addr=wb_uram_addr * UE_ROW_BYTES,
             weights_dram_addr=weights_dram_addr,
             kernel_w=kernel_w, kernel_h=kernel_h, ct=ct, oc_count=oc_count,
             out_w=out_w, out_h=out_h, w_pad=w_pad, stride_s=stride_s,
@@ -10328,7 +10489,7 @@ class UnifiedEngine:
             dilation=dilation, gather=gather, c_in=c_in, formats=formats,
             weight_reuse=weight_reuse)
         self.sram_to_accelerator_memory(
-            sram_address=wb_uram_addr << 7,
+            sram_address=wb_uram_addr * UE_ROW_BYTES,
             accelerator_dram_address=0,
             element_size=0,
             memcpy_length_bytes=out_bytes,
@@ -10379,8 +10540,8 @@ class UnifiedEngine:
         overlap-clamped edge pixels.
         """
         formats = self._resolve_tensor_formats(formats)
-        assert data_type in (TYPE.FLOAT16, TYPE.IF4, TYPE.IF8), \
-            f"layer driver supports FLOAT16/IF4/IF8 weights, got {data_type}"
+        assert data_type in (TYPE.FLOAT16, TYPE.INT2, TYPE.IF4, TYPE.IF8), \
+            f"layer driver supports FLOAT16/INT2/IF4/IF8 weights, got {data_type}"
         C, H, W = x.shape
         OC, wc_c, kernel_h, kernel_w = w_codes.shape
         assert wc_c == C, f"weight C_in {wc_c} != activation C {C}"
@@ -10400,7 +10561,7 @@ class UnifiedEngine:
         # ``gather=True/False`` forces it.
         patch_taps = kernel_h * kernel_w * C
         chunks = (patch_taps + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE
-        can_gather = C <= 255 and patch_taps <= 256
+        can_gather = C <= 255 and patch_taps <= 4 * UE_VECTOR_SIZE
         gather_producer_cycles = kernel_h * kernel_w * ((C + 3) // 4)
         gather_cycles_per_pixel = max(gather_producer_cycles, OC * chunks)
         channel_cycles_per_pixel = OC * taps
@@ -10409,7 +10570,7 @@ class UnifiedEngine:
         if use_gather and not can_gather:
             raise ValueError(
                 f"gather=True unsupported here: need C<=255 (got {C}) and "
-                f"Kh*Kw*C<=256 (got {patch_taps})")
+                f"Kh*Kw*C<={4 * UE_VECTOR_SIZE} (got {patch_taps})")
         native_weights = data_type == TYPE.FLOAT16
         scales_per_oc = chunks if use_gather else taps
         if native_weights and (block_scales is not None or
@@ -10440,7 +10601,8 @@ class UnifiedEngine:
             pad=pad, pad_h=pad_h, dilation=dilation,
             gather=use_gather, bias_enabled=bias is not None,
             wb_uram_addr=wb_uram_addr,
-            weight_block_limit=4096 if native_weights else SCALE_BRAM_ELEMENTS)
+            weight_block_limit=min(SCALE_BRAM_ELEMENTS, URAM_BANK_BYTES //
+                (UE_ROW_BYTES if native_weights else ue_weight_bytes(UE_VECTOR_SIZE, data_type))))
         n_chunks = -(-OC // oc_chunk)
         assert OC % oc_chunk == 0, (
             "planner must choose a divisor of OC so every descriptor and "
@@ -10570,7 +10732,7 @@ class UnifiedEngine:
             win_h = (rows - 1) * stride_s + kernel
             return (kernel * kernel * rows * out_w <= 0xFFF
                     and win_h * w_pad <= wb_uram_addr
-                    and wb_uram_addr + rows * out_w <= 4096
+                    and wb_uram_addr + rows * out_w <= URAM_ROWS
                     and rows * out_w <= 0xFFFF)
 
         rows_per = 1
@@ -10593,8 +10755,8 @@ class UnifiedEngine:
 
         win_h = (rh - 1) * stride_s + kernel
         win_lines = win_h * w_pad
-        act_bytes = win_lines * 128
-        out_bytes = rh * out_w * 128
+        act_bytes = win_lines * UE_ROW_BYTES
+        out_bytes = rh * out_w * UE_ROW_BYTES
         # Stage all (channel tile, row chunk) maps contiguously; ONE bulk DMA.
         slots = []
         for c0 in range(0, C, UE_VECTOR_SIZE):
@@ -10634,11 +10796,11 @@ class UnifiedEngine:
             element_size=0, memcpy_length_bytes=act_bytes, general_reg_src=act_reg)
         self.start_queue_for_maxpool2d_operation(
             act_sram_start_addr=0x00000,
-            output_sram_wb_addr=wb_uram_addr << 7,
+            output_sram_wb_addr=wb_uram_addr * UE_ROW_BYTES,
             kernel_w=kernel, kernel_h=kernel,
             out_w=out_w, out_h=rh, w_pad=w_pad, stride_s=stride_s, formats=formats)
         self.sram_to_accelerator_memory(
-            sram_address=wb_uram_addr << 7,
+            sram_address=wb_uram_addr * UE_ROW_BYTES,
             accelerator_dram_address=0,
             element_size=0, memcpy_length_bytes=out_bytes, general_reg_src=out_reg)
         self.generate_instruction_add_imm(src_reg_idx=act_reg, immediate_value=act_bytes >> 3)
@@ -10702,19 +10864,19 @@ class UnifiedEngine:
         # receives the previous stage's interior writeback.
         bufs = []
         act0 = conv2d_pack_activation_map(x.to(torch.bfloat16), pad, pad_value=neg_inf)
-        b0 = self.allocate_params_dram(lines * 128)
+        b0 = self.allocate_params_dram(lines * UE_ROW_BYTES)
         self.dma_write(DMA_DEVICE_H2C, b0, act0, act0.numel() * 2)
         bufs.append(b0)
         halo = torch.full((lines, UE_VECTOR_SIZE), neg_inf, dtype=torch.bfloat16)
         for _ in range(1, chain):
-            b = self.allocate_params_dram(lines * 128)
+            b = self.allocate_params_dram(lines * UE_ROW_BYTES)
             self.dma_write(DMA_DEVICE_H2C, b, halo, halo.numel() * 2)
             bufs.append(b)
-        OUT = self.allocate_tensor_dram(out_h * out_w * 128)
+        OUT = self.allocate_tensor_dram(out_h * out_w * UE_ROW_BYTES)
 
-        row_bytes = out_w * 128                   # one output row of URAM lines
-        pad_row_bytes = w_pad * 128               # one padded-map row
-        interior = (pad * w_pad + pad) * 128      # byte offset of pixel (pad, pad)
+        row_bytes = out_w * UE_ROW_BYTES                   # one output row of URAM lines
+        pad_row_bytes = w_pad * UE_ROW_BYTES               # one padded-map row
+        interior = (pad * w_pad + pad) * UE_ROW_BYTES      # byte offset of pixel (pad, pad)
 
         self.start_capture()
         for i in range(chain):
@@ -10722,7 +10884,7 @@ class UnifiedEngine:
                 accelerator_dram_address=bufs[i], sram_address=0x00000,
                 element_size=lines * UE_VECTOR_SIZE)
             self.start_queue_for_maxpool2d_operation(
-                act_sram_start_addr=0x00000, output_sram_wb_addr=wb_uram_addr << 7,
+                act_sram_start_addr=0x00000, output_sram_wb_addr=wb_uram_addr * UE_ROW_BYTES,
                 kernel_w=kernel, kernel_h=kernel,
                 out_w=out_w, out_h=out_h, w_pad=w_pad, stride_s=stride_s)
             if i + 1 < chain:
@@ -10735,7 +10897,7 @@ class UnifiedEngine:
                 if (row_bytes <= UE_STRIDE_CHUNK_MAX_BYTES
                         and pad_row_bytes <= UE_STRIDE_JUMP_MAX_BYTES):
                     self.sram_to_accelerator_memory(
-                        sram_address=wb_uram_addr << 7,
+                        sram_address=wb_uram_addr * UE_ROW_BYTES,
                         accelerator_dram_address=bufs[i + 1] + interior,
                         element_size=out_h * out_w * UE_VECTOR_SIZE,
                         stride_bytes_per_chunk=row_bytes,
@@ -10743,13 +10905,13 @@ class UnifiedEngine:
                 else:
                     for r in range(out_h):
                         self.sram_to_accelerator_memory(
-                            sram_address=(wb_uram_addr << 7) + r * row_bytes,
+                            sram_address=(wb_uram_addr * UE_ROW_BYTES) + r * row_bytes,
                             accelerator_dram_address=bufs[i + 1] + interior + r * pad_row_bytes,
                             element_size=0,
                             memcpy_length_bytes=row_bytes)
             else:
                 self.sram_to_accelerator_memory(
-                    sram_address=wb_uram_addr << 7,
+                    sram_address=wb_uram_addr * UE_ROW_BYTES,
                     accelerator_dram_address=OUT,
                     element_size=out_h * out_w * UE_VECTOR_SIZE)
         self.stop_capture()
@@ -10808,7 +10970,7 @@ class UnifiedEngine:
             self.dma_write(DMA_DEVICE_H2C, WTS, w_stream, w_stream.numel())
             SCL = self.allocate_params_dram(scale_stream.numel() * 2)
             self.dma_write(DMA_DEVICE_H2C, SCL, scale_stream, scale_stream.numel() * 2)
-            OUT = self.allocate_tensor_dram(result_lines * 128)
+            OUT = self.allocate_tensor_dram(result_lines * UE_ROW_BYTES)
             sub_bufs.append((a, b, ACT, WTS, SCL, OUT))
 
         self.start_capture()
@@ -10894,11 +11056,11 @@ class UnifiedEngine:
         # faulting — assert the budget explicitly.
         A_CHUNK, A_SQUARE = 0, slot_lines
         B_COPY, B_SUM, B_SQ = 0, slot_lines, 2 * slot_lines
-        assert 2 * slot_lines <= 4096 and 3 * slot_lines <= 4096, (
-            f"run_group_norm: slot_lines={slot_lines} overruns a 4096-line URAM bank "
+        assert 2 * slot_lines <= URAM_ROWS and 3 * slot_lines <= URAM_ROWS, (
+            f"run_group_norm: slot_lines={slot_lines} overruns a {URAM_ROWS}-line URAM bank "
             f"(URAM_A needs 2x, URAM_B needs 3x); lower GROUP_NORM_SLOT_LINES")
         a_sram = lambda ln: ln * line_bytes
-        b_sram = lambda ln: 0x80000 + ln * line_bytes
+        b_sram = lambda ln: URAM_B_BASE + ln * line_bytes
 
         # ---- pass 1: per-channel sum / sumsq ----
         n_chunks = n_full + (1 if tail else 0)
@@ -11033,7 +11195,7 @@ class UnifiedEngine:
         bf16 input (including inf/NaN) is reproduced bit-exactly.
 
         STRIDE FIELD LIMIT: a vertical chunk is one input row
-        (``in_w * ct * 128`` bytes). The descriptor now carries 17 bits, so the
+        (``in_w * ct * UE_ROW_BYTES`` bytes). The descriptor now carries 17 bits, so the
         65536-byte 512-channel 64x64 chunk remains on the strided path.
         Larger chunks or 21-bit jump overflows unroll into one contiguous write
         per chunk; only the instruction count grows.
@@ -11074,8 +11236,8 @@ class UnifiedEngine:
         act_map = conv2d_pack_activation_map(x.to(torch.bfloat16), 0)
         IN = self.allocate_params_dram(act_map.numel() * 2)
         self.dma_write(DMA_DEVICE_H2C, IN, act_map, act_map.numel() * 2)
-        TMP = self.allocate_tensor_dram(2 * H * W * ct * 128)
-        OUT = self.allocate_tensor_dram(out_h * out_w * ct * 128)
+        TMP = self.allocate_tensor_dram(2 * H * W * ct * UE_ROW_BYTES)
+        OUT = self.allocate_tensor_dram(out_h * out_w * ct * UE_ROW_BYTES)
         src_of = {'in': IN, 'tmp': TMP}
 
         self.start_capture()
@@ -11240,7 +11402,7 @@ class UnifiedEngine:
 
         # Both operands must be resident simultaneously in opposite banks, so a
         # round is capped by the SMALLER of the two banks' budgets.
-        max_lines = min(URAM_NEAR_FULL_SIZE // line_bytes, 4096)
+        max_lines = min(URAM_NEAR_FULL_SIZE // line_bytes, URAM_ROWS)
         round_lines = max_lines
 
         xs = conv2d_pack_activation_map(x.to(torch.bfloat16), 0)
@@ -11261,9 +11423,9 @@ class UnifiedEngine:
                 accelerator_dram_address=XB + off, sram_address=0x00000,
                 element_size=0, memcpy_length_bytes=nbytes)
             self.accelerator_memory_to_sram(
-                accelerator_dram_address=YB + off, sram_address=0x80000,
+                accelerator_dram_address=YB + off, sram_address=URAM_B_BASE,
                 element_size=0, memcpy_length_bytes=nbytes)
-            self.eltwise_add_core(0x00000, 0x80000, 0x00000, take * UE_VECTOR_SIZE)
+            self.eltwise_add_core(0x00000, URAM_B_BASE, 0x00000, take * UE_VECTOR_SIZE)
             self.sram_to_accelerator_memory(
                 sram_address=0x00000, accelerator_dram_address=OUT + off,
                 element_size=0, memcpy_length_bytes=nbytes)
@@ -11349,12 +11511,12 @@ class UnifiedEngine:
             general_reg_src=pair_reg)
         self.start_queue_for_maxpool2d_operation(
             act_sram_start_addr=0x00000,
-            output_sram_wb_addr=0x80000,
+            output_sram_wb_addr=URAM_B_BASE,
             kernel_w=2, kernel_h=1,
             out_w=round_lines, out_h=1,
             w_pad=2 * round_lines, stride_s=2)
         self.sram_to_accelerator_memory(
-            sram_address=0x80000, accelerator_dram_address=0,
+            sram_address=URAM_B_BASE, accelerator_dram_address=0,
             element_size=0, memcpy_length_bytes=out_bytes,
             general_reg_src=out_reg)
         self.generate_instruction_add_imm(
@@ -11449,12 +11611,12 @@ class UnifiedEngine:
             general_reg_src=pair_reg)
         self.start_queue_for_maxpool2d_operation(
             act_sram_start_addr=0x00000,
-            output_sram_wb_addr=0x80000,
+            output_sram_wb_addr=URAM_B_BASE,
             kernel_w=2, kernel_h=1,
             out_w=round_lines, out_h=1,
             w_pad=2 * round_lines, stride_s=2)
         self.sram_to_accelerator_memory(
-            sram_address=0x80000, accelerator_dram_address=XP,
+            sram_address=URAM_B_BASE, accelerator_dram_address=XP,
             element_size=0, memcpy_length_bytes=chunk_bytes)
 
         # Read only the x lines back out of the same [x,0] map, then
@@ -11466,19 +11628,19 @@ class UnifiedEngine:
             stride_bytes_per_chunk=line_bytes,
             stride_jump_bytes=2 * line_bytes,
             general_reg_src=pair_reg)
-        self.eltwise_sub_core(0x00000, 0x80000, 0x00000, elements)
+        self.eltwise_sub_core(0x00000, URAM_B_BASE, 0x00000, elements)
         self.sram_to_accelerator_memory(
             sram_address=0x00000, accelerator_dram_address=XN,
             element_size=0, memcpy_length_bytes=chunk_bytes)
 
         # w = exp(xn - xp), always in (0, 1] for finite inputs.
-        self.eltwise_sub_core(0x00000, 0x80000, 0x00000, elements)
+        self.eltwise_sub_core(0x00000, URAM_B_BASE, 0x00000, elements)
         self.exp_core(0x00000, 0x00000, elements)
         self.sram_to_accelerator_memory(
             sram_address=0x00000, accelerator_dram_address=WQ,
             element_size=0, memcpy_length_bytes=chunk_bytes)
         self.accelerator_memory_to_sram(
-            accelerator_dram_address=WQ, sram_address=0x80000,
+            accelerator_dram_address=WQ, sram_address=URAM_B_BASE,
             element_size=0, memcpy_length_bytes=chunk_bytes)
 
         # Horner without a constant-fill pass:
@@ -11486,21 +11648,21 @@ class UnifiedEngine:
         self.broadcast_mul(float(coeffs[-1]), 0x00000, 0x00000, elements)
         self.broadcast_add(float(coeffs[-2]), 0x00000, 0x00000, elements)
         for coeff in reversed(coeffs[:-2]):
-            self.eltwise_mul_core(0x00000, 0x80000, 0x00000, elements)
+            self.eltwise_mul_core(0x00000, URAM_B_BASE, 0x00000, elements)
             self.broadcast_add(float(coeff), 0x00000, 0x00000, elements)
 
         # q = w*p. Keep p in A, write q to B, then preserve q over the
         # positive-branch multiply.
-        self.eltwise_mul_core(0x00000, 0x80000, 0x80000, elements)
+        self.eltwise_mul_core(0x00000, URAM_B_BASE, URAM_B_BASE, elements)
         self.sram_to_accelerator_memory(
-            sram_address=0x80000, accelerator_dram_address=WQ,
+            sram_address=URAM_B_BASE, accelerator_dram_address=WQ,
             element_size=0, memcpy_length_bytes=chunk_bytes)
 
         # pos = xp*p; XP is dead after this load, so reuse its scratch buffer.
         self.accelerator_memory_to_sram(
-            accelerator_dram_address=XP, sram_address=0x80000,
+            accelerator_dram_address=XP, sram_address=URAM_B_BASE,
             element_size=0, memcpy_length_bytes=chunk_bytes)
-        self.eltwise_mul_core(0x00000, 0x80000, 0x00000, elements)
+        self.eltwise_mul_core(0x00000, URAM_B_BASE, 0x00000, elements)
         self.sram_to_accelerator_memory(
             sram_address=0x00000, accelerator_dram_address=XP,
             element_size=0, memcpy_length_bytes=chunk_bytes)
@@ -11510,13 +11672,13 @@ class UnifiedEngine:
             accelerator_dram_address=XN, sram_address=0x00000,
             element_size=0, memcpy_length_bytes=chunk_bytes)
         self.accelerator_memory_to_sram(
-            accelerator_dram_address=WQ, sram_address=0x80000,
+            accelerator_dram_address=WQ, sram_address=URAM_B_BASE,
             element_size=0, memcpy_length_bytes=chunk_bytes)
-        self.eltwise_mul_core(0x00000, 0x80000, 0x00000, elements)
+        self.eltwise_mul_core(0x00000, URAM_B_BASE, 0x00000, elements)
         self.accelerator_memory_to_sram(
-            accelerator_dram_address=XP, sram_address=0x80000,
+            accelerator_dram_address=XP, sram_address=URAM_B_BASE,
             element_size=0, memcpy_length_bytes=chunk_bytes)
-        self.eltwise_add_core(0x00000, 0x80000, 0x00000, elements)
+        self.eltwise_add_core(0x00000, URAM_B_BASE, 0x00000, elements)
         self.sram_to_accelerator_memory(
             sram_address=0x00000, accelerator_dram_address=0,
             element_size=0, memcpy_length_bytes=chunk_bytes,
@@ -11829,21 +11991,21 @@ class UnifiedEngine:
         assert act_uram_addr + map_lines <= wb_uram_addr, (
             f"padded map ({map_lines} lines @ {act_uram_addr:#x}) overlaps writeback base {wb_uram_addr:#x}"
         )
-        assert wb_uram_addr + out_h * out_w <= 4096, "writeback runs past the 4096-line URAM bank"
+        assert wb_uram_addr + out_h * out_w <= URAM_ROWS, f"writeback runs past the {URAM_ROWS}-line URAM bank"
 
         self.accelerator_memory_to_sram(
             accelerator_dram_address=ACT_DRAM_ADDR,
-            sram_address=act_uram_addr << 7,
+            sram_address=act_uram_addr * UE_ROW_BYTES,
             element_size=map_lines * UE_VECTOR_SIZE)
 
         self.start_queue_for_maxpool2d_operation(
-            act_sram_start_addr=act_uram_addr << 7,
-            output_sram_wb_addr=wb_uram_addr << 7,
+            act_sram_start_addr=act_uram_addr * UE_ROW_BYTES,
+            output_sram_wb_addr=wb_uram_addr * UE_ROW_BYTES,
             kernel_w=kernel_w, kernel_h=kernel_h,
             out_w=out_w, out_h=out_h, w_pad=w_pad, stride_s=stride_s, formats=formats)
 
         self.sram_to_accelerator_memory(
-            sram_address=wb_uram_addr << 7,
+            sram_address=wb_uram_addr * UE_ROW_BYTES,
             accelerator_dram_address=OUTPUT_DRAM_ADDR,
             element_size=out_h * out_w * UE_VECTOR_SIZE)
 
@@ -12129,7 +12291,7 @@ class UnifiedEngine:
                 result = f"UE_MEMCPY_TO_DRAM"
                 result += f"\n    uram_src_addr: {uram_a_start_addr}"
                 result += f"\n    dram_dst_addr: {_u32(dram_addr):#010X}"
-                result += f"\n    memcpy_length: {uram_length} uram rows ({uram_length * 64 * 2} bytes)"
+                result += f"\n    memcpy_length: {uram_length} uram rows ({uram_length * UE_ROW_BYTES} bytes)"
                 result += f"\n    memcpy_type: {memcpy_type_str}"
                 result += f"\n    uram_bram_wb_start: {uram_bram_wb_start}"
                 if stride_en:
@@ -12451,7 +12613,7 @@ class UnifiedEngine:
         alignment NOP, which keeps the JZ at a fixed buffer index for in-place patching. When
         ``cond_reg == 0`` at run time the engine jumps over the block; otherwise it falls through.
 
-        Mirrors the existing startup sub-64 skip pattern (a forward absolute conditional jump before
+        Mirrors the startup partial-vector skip pattern (a forward absolute conditional jump before
         the resident loop body); the only twist is a runtime-sized skipped block, handled by patching
         the target after the fact instead of hard-coding the instruction offset.
         """
@@ -13318,6 +13480,17 @@ class UnifiedEngine:
         always uses ``|scale|`` as the effective multiplier.
         """
         formats = self._resolve_tensor_formats(formats)
+        if data_type == TYPE.INT2:
+            from quant_lib import quantize_int2
+            if tuple(weight.shape) != (N, K):
+                raise ValueError(f"Weight shape must match ({N}, {K})")
+            ue_weight_bytes(N * K, data_type)
+            packed, scales = quantize_int2(weight, block_size=UE_VECTOR_SIZE, formats=formats)
+            matrix_addr = self.allocate_params_dram(len(packed) + len(scales))
+            scale_addr = matrix_addr + len(packed)
+            self.dma_write(self.h2c_device, matrix_addr, packed, len(packed))
+            self.dma_write(self.h2c_device, scale_addr, scales, len(scales))
+            return matrix_addr, scale_addr
         assert data_type in (TYPE.IF4, TYPE.IF8), \
             f"data_type={data_type} must be one of TYPE.IF4, TYPE.IF8"
         if N % UE_VECTOR_SIZE != 0:
@@ -13457,6 +13630,12 @@ class UnifiedEngine:
         False selects the FP path (snap to NVFP4 / FP8 E4M3FN grid).
         """
         formats = self._resolve_tensor_formats(formats)
+        if data_type == TYPE.INT2:
+            from quant_lib import quantize_int2, dequantize_int2
+            ue_weight_bytes(weight.numel(), data_type)
+            packed, scales = quantize_int2(weight, block_size=UE_VECTOR_SIZE, formats=formats)
+            return dequantize_int2(packed, scales, *weight.shape,
+                                  block_size=UE_VECTOR_SIZE, formats=formats).to(weight.device)
         assert data_type in (TYPE.IF4, TYPE.IF8), \
             f"data_type={data_type} must be one of TYPE.IF4, TYPE.IF8"
         assert weight.dim() == 2, "Weight must be 2D"
@@ -13692,9 +13871,9 @@ def check_isa_jumps(
 # pixel-major/oc-innermost result order of the dot-style writeback.
 # ---------------------------------------------------------------------------
 
-# Output: [out_h][out_w][oc rounded up to 64] bf16. Thresholds in conv_strategy are from conv_strategy_bench.
+# Output: [out_h][out_w][oc rounded up to UE_VECTOR_SIZE] bf16. Thresholds are from conv_strategy_bench.
 CONV_STRATEGIES = ("native", "naive", "wino")
-_CONV_SRAM_BANK, _CONV_STAGE, _CONV_WB_LINES = 0x80000, 4000 * 128, 0x300
+_CONV_WB_LINES = 0x300
 
 
 def _up(n, m):
@@ -13716,7 +13895,7 @@ class ConvGeom:
         self.c_in, self.H, self.W, self.kh, self.kw, self.s, self.d, self.oc = (
             c_in, in_h, in_w, kernel_h, kernel_w, stride_s, dilation, oc_count)
         self.pw, self.ph = pad, pad if pad_h is None else pad_h
-        self.Ci, self.Co = _up(c_in, 64), _up(oc_count, 64)
+        self.Ci, self.Co = _up(c_in, UE_VECTOR_SIZE), _up(oc_count, UE_VECTOR_SIZE)
         self.Hout = (in_h + 2 * self.ph - dilation * (kernel_h - 1) - 1) // stride_s + 1
         self.Wout = (in_w + 2 * self.pw - dilation * (kernel_w - 1) - 1) // stride_s + 1
         self.wino, self.wino_why = None, None
@@ -13740,8 +13919,8 @@ class ConvGeom:
 
 
 def _conv_wino_chunk(tw, ci, co):
-    return next((t for t in range(tw, 0, -1) if 18 * _up(t * co * 2, 128) <= _CONV_SRAM_BANK
-                 and 12 * _up((t + 1) * ci * 2, 128) <= _CONV_SRAM_BANK), None)
+    return next((t for t in range(tw, 0, -1) if 18 * _up(t * co * 2, UE_ROW_BYTES) <= URAM_BANK_BYTES
+                 and 12 * _up((t + 1) * ci * 2, UE_ROW_BYTES) <= URAM_BANK_BYTES), None)
 
 
 def _conv_native_mode(g, dt=None):
@@ -13749,16 +13928,17 @@ def _conv_native_mode(g, dt=None):
     if g.kh > 15 or g.kw > 15:
         return f"kernel {g.kh}x{g.kw} > 15"
     q = dt in (TYPE.IF8, TYPE.IF4)
-    limit, bpb = (SCALE_BRAM_ELEMENTS, 64 if dt == TYPE.IF8 else 32) if q else (4096, 128)
-    ct, chunks = g.Ci // 64, -(-g.kh * g.kw * g.c_in // 64)
-    gather = (not q and g.c_in <= 255 and g.kh * g.kw * g.c_in <= 256
+    limit, bpb = ((SCALE_BRAM_ELEMENTS, ue_weight_bytes(UE_VECTOR_SIZE, dt))
+                  if q else (URAM_ROWS, UE_ROW_BYTES))
+    ct, chunks = g.Ci // UE_VECTOR_SIZE, -(-g.kh * g.kw * g.c_in // UE_VECTOR_SIZE)
+    gather = (not q and g.c_in <= 255 and g.kh * g.kw * g.c_in <= 4 * UE_VECTOR_SIZE
               and max(g.kh * g.kw * ((g.c_in + 3) // 4), g.Co * chunks) < g.Co * g.kh * g.kw * ct)
     if g.d * ((g.kw - 1) * g.d + 1) * ct > 0xFFF:
         return "row-stride register > 4095"
     blocks = chunks if gather else g.kh * g.kw * ct
-    # oc chunk: whole 64-lane groups or 32 / 16; other widths scattered into HWC came back wrong on the board
+    # OC chunks use whole vector groups or supported partial strips (64 / 32 / 16).
     for n in range(min(g.Co, limit // blocks), 0, -1):
-        if g.Co % n or not (n % 64 == 0 or n in (32, 16)) or n * blocks * bpb > 512 * 1024:
+        if g.Co % n or not (n % UE_VECTOR_SIZE == 0 or n in (64, 32, 16)) or n * blocks * bpb > URAM_BANK_BYTES:
             continue
         try:
             occ = plan_conv2d_layer_tiles(
@@ -13773,9 +13953,9 @@ def _conv_native_mode(g, dt=None):
 
 
 def _conv_naive_c(g):
-    """im2col pixel channels: 32 when Cin <= 32 and the kernel has an even tap count (no padded K tail), else Cin
-    padded to 64 -- a 3-channel 16x16 patch embed is K = 8192 instead of 16384."""
-    return 32 if g.c_in <= 32 and g.kh * g.kw % 2 == 0 else g.Ci
+    """Use half-vector pixels for small-C, even-tap kernels, keeping im2col K vector aligned."""
+    half = UE_VECTOR_SIZE // 2
+    return half if g.c_in <= half and g.kh * g.kw % 2 == 0 else g.Ci
 
 
 def _conv_why(g, strategy, data_type):
@@ -13786,7 +13966,7 @@ def _conv_why(g, strategy, data_type):
         m = _conv_native_mode(g, data_type)
         return m if isinstance(m, str) else None
     if strategy == "naive":
-        kmax = SCALE_BRAM_ELEMENTS if q else 16320
+        kmax = SCALE_BRAM_ELEMENTS if q else (min(4095, URAM_NEAR_FULL_ADDR) // 16) * UE_VECTOR_SIZE
         return f"K > {kmax}" if g.kh * g.kw * _conv_naive_c(g) > kmax else None
     if strategy == "wino":
         if q:
@@ -13823,7 +14003,7 @@ def conv_strategy(g, data_type=None, strategy=None):
 def _conv_upload(ue, data):
     if isinstance(data, torch.Tensor):
         data = tensor_le_bytes(data.to(torch.bfloat16).contiguous())
-    addr = ue.allocate_params_dram(_up(len(data), 128), align_bytes=128)
+    addr = ue.allocate_params_dram(_up(len(data), UE_ROW_BYTES), align_bytes=UE_ROW_BYTES)
     for off in range(0, len(data), 1 << 20):
         n = min(1 << 20, len(data) - off)
         ue.dma_write(DMA_DEVICE_H2C, addr + off, data[off:off + n], n)
@@ -13831,9 +14011,9 @@ def _conv_upload(ue, data):
 
 
 def _conv_quantize(w2d, dt):
-    """[rows, 64*k] float -> (codes bytes, scales bytes) with quant_lib's MixMSE IF8 / IF4."""
+    """Vector-aligned float rows -> (codes bytes, scales bytes), one MixMSE scale per vector."""
     import quant_lib
-    return (quant_lib.quantize_if8 if dt == TYPE.IF8 else quant_lib.quantize_if4)(w2d, block_size=64, int_variant=None)
+    return (quant_lib.quantize_if8 if dt == TYPE.IF8 else quant_lib.quantize_if4)(w2d, block_size=UE_VECTOR_SIZE, int_variant=None)
 
 
 def _conv_prepare(ue, g, strategy, weight, bias, dt=None):
@@ -13848,13 +14028,13 @@ def _conv_prepare(ue, g, strategy, weight, bias, dt=None):
         src = torch.zeros(g.Co, g.c_in if gather else g.Ci, g.kh, g.kw)
         src[:g.oc, :g.c_in] = w
         scales = None
-        if q:                                                      # one 64-lane block per [oc][ky][kx][ct]
-            rows = src.view(g.Co, ct, 64, g.kh, g.kw).permute(0, 3, 4, 1, 2).reshape(-1, 64)
+        if q:                                                      # one vector block per [oc][ky][kx][ct]
+            rows = src.view(g.Co, ct, UE_VECTOR_SIZE, g.kh, g.kw).permute(0, 3, 4, 1, 2).reshape(-1, UE_VECTOR_SIZE)
             data, sc = _conv_quantize(rows, dt)
             codes = torch.frombuffer(bytearray(data), dtype=torch.uint8)
             if dt == TYPE.IF4:                                     # low nibble first
                 codes = torch.stack((codes & 0xF, codes >> 4), -1)
-            src = (codes.reshape(g.Co, g.kh, g.kw, ct, 64).permute(0, 3, 4, 1, 2).reshape(g.Co, g.Ci, g.kh, g.kw))
+            src = (codes.reshape(g.Co, g.kh, g.kw, ct, UE_VECTOR_SIZE).permute(0, 3, 4, 1, 2).reshape(g.Co, g.Ci, g.kh, g.kw))
             scales = tensor_from_le_bytes(sc, torch.bfloat16).view(g.Co, g.kh * g.kw * ct)
         pack = conv2d_pack_weight_stream_gather if gather else conv2d_pack_weight_stream
         P.update(gather=gather, ct=ct, occ=occ, chunks=[
@@ -13887,14 +14067,15 @@ def _conv_prepare(ue, g, strategy, weight, bias, dt=None):
                 else:
                     U = torch.einsum("ik,ock->oci", G, piece[:, :, 0])
                     us.append([_conv_upload(ue, sg(q) * U[:, :, q]) for q in range(4)])
-        P.update(us=us, b=_conv_upload(ue, b), i64=_conv_upload(ue, torch.eye(64)))
+        P.update(us=us, b=_conv_upload(ue, b), identity=_conv_upload(ue, torch.eye(UE_VECTOR_SIZE)))
     return P
 
 
 def _conv_scopy(e, src, dst, count, chunk, src_jump=0, dst_jump=0):
     src_jump, dst_jump = (0 if src_jump == chunk else src_jump), (0 if dst_jump == chunk else dst_jump)
-    for i0 in range(0, count, max(1, _CONV_STAGE // chunk)):
-        n = min(max(1, _CONV_STAGE // chunk), count - i0)
+    stage_bytes = min(4000, URAM_NEAR_FULL_ADDR) * UE_ROW_BYTES
+    for i0 in range(0, count, max(1, stage_bytes // chunk)):
+        n = min(max(1, stage_bytes // chunk), count - i0)
         e.accelerator_memory_to_sram(src + i0 * (src_jump or chunk), 0, n * chunk // 2,
                                      stride_bytes_per_chunk=chunk if src_jump else 0, stride_jump_bytes=src_jump)
         e.sram_to_accelerator_memory(0, dst + i0 * (dst_jump or chunk), n * chunk // 2,
@@ -13908,9 +14089,9 @@ def _conv_emit_native(e, P, g, X, Y, band, act, scratch, scratch_bytes, gM):
         c_in=g.c_in if gather else g.Ci, oc_count=occ, in_h=(rb - ra - 1) * s + (g.kh - 1) * d + 1,
         in_w=(cb - ca - 1) * s + (g.kw - 1) * d + 1, kernel_h=g.kh, kernel_w=g.kw, stride_s=s, pad=0, pad_h=0,
         dilation=d, gather=gather, bias_enabled=True,
-        weight_block_limit=4096 if P["dt"] == TYPE.FLOAT16 else SCALE_BRAM_ELEMENTS, wb_uram_addr=_CONV_WB_LINES)
+        weight_block_limit=URAM_ROWS if P["dt"] == TYPE.FLOAT16 else SCALE_BRAM_ELEMENTS, wb_uram_addr=_CONV_WB_LINES)
     mode, la, lb = _conv_fused_lalu(act == "relu", act == "silu", act == "gelu")
-    wb, ob = _CONV_WB_LINES << 7, occ * 2
+    wb, ob = _CONV_WB_LINES * UE_ROW_BYTES, occ * 2
     for oc0, w_addr, b_addr, s_addr in P["chunks"]:
         for start, stop, *_ in conv2d_tile_geometry_groups(tiles):
             if s_addr is not None:
@@ -13936,11 +14117,11 @@ def _conv_emit_native(e, P, g, X, Y, band, act, scratch, scratch_bytes, gM):
                     e.sram_to_accelerator_memory(wb, dst(0), th * tw * ob // 2, stride_bytes_per_chunk=tw * ob,
                                                  stride_jump_bytes=Y.pitch)
                 else:
-                    if th > 1 and (tw * ob) % 128:                     # rows off SRAM lines: bounce via DRAM
-                        e.sram_to_accelerator_memory(wb, scratch, _up(th * tw * ob, 128) // 2)
+                    if th > 1 and (tw * ob) % UE_ROW_BYTES:                     # rows off SRAM lines: bounce via DRAM
+                        e.sram_to_accelerator_memory(wb, scratch, _up(th * tw * ob, UE_ROW_BYTES) // 2)
                     for r in range(th):
                         src = wb + r * tw * ob
-                        if th > 1 and (tw * ob) % 128:
+                        if th > 1 and (tw * ob) % UE_ROW_BYTES:
                             e.accelerator_memory_to_sram(scratch + r * tw * ob, 0, tw * ob // 2)
                             src = 0
                         e.sram_to_accelerator_memory(src, dst(r), tw * ob // 2, stride_bytes_per_chunk=ob,
@@ -13951,12 +14132,12 @@ def _conv_emit_naive(e, P, g, X, Y, band, act, scratch, scratch_bytes, gM):
     ra, rb, ca, cb = band
     nc, K, s, d, cd = cb - ca, P["K"], g.s, g.d, P["cd"]
     pointwise = g.kh == g.kw == 1 and s == 1
-    if cd != g.Ci:                                                    # band rows -> 32-channel pixels in scratch
+    if cd != g.Ci:                                                    # band rows -> half-vector pixels in scratch
         y0, y1 = ra * s - g.ph, (rb - 1) * s + (g.kh - 1) * d - g.ph + 1
         npx = (y1 - y0) * X.Wp
         _conv_scopy(e, X.pix(y0, -g.pw), scratch, npx, cd * 2, src_jump=X.pb)
         X = _ConvMap(0, g.W, cd, 0, g.pw, scratch - y0 * X.Wp * cd * 2)
-        used = _up(npx * cd * 2, 128)
+        used = _up(npx * cd * 2, UE_ROW_BYTES)
         scratch, scratch_bytes = scratch + used, scratch_bytes - used
     xc = min(nc, max(1, scratch_bytes // (K * 2)))                    # columns per im2col row that fit scratch
     multi = xc == nc and ca == 0 and cb == g.Wout and (not pointwise or g.ph == g.pw == 0)
@@ -14002,9 +14183,9 @@ def _conv_emit_wino(e, P, g, X, Y, band, act, scratch, scratch_bytes, gM):
     tg = max(1, min(tb - ta, scratch_bytes // (npl * twe * (Ci + Co) * 2)))
     D = [scratch + p * tg * twe * Ci * 2 for p in range(npl)]
     Mx = [scratch + npl * tg * twe * Ci * 2 + p * tg * twe * Co * 2 for p in range(npl)]
-    A0, B0 = 0, _CONV_SRAM_BANK
+    A0, B0 = 0, URAM_B_BASE
     add, sub = e.eltwise_add_core, e.eltwise_sub_core
-    sz, Po = _up((twc + 1) * X.pb, 128), _up(twc * Co * 2, 128)
+    sz, Po = _up((twc + 1) * X.pb, UE_ROW_BYTES), _up(twc * Co * 2, UE_ROW_BYTES)
     chunks = [(c0, min(twc, xb - c0)) for c0 in range(xa, xb, twc)]
     col0 = lambda c0, par, b, gb: gs * (2 * c0 + par + 3 * b) + gb - g.pw
     load = lambda iy, c0, par, b, gb, dst, ne: e.accelerator_memory_to_sram(
@@ -14085,9 +14266,9 @@ def _conv_emit_wino(e, P, g, X, Y, band, act, scratch, scratch_bytes, gM):
                             e.sram_to_accelerator_memory(Ys(k), Mx[k] + off * Co * 2, nel)
                 if act:
                     for yp in Mx[:nout]:
-                        e.generate_instruction_add_set(gM, nt * Co // 64)
-                        e.activation_core(M=nt * Co // 64, N=64, A_DRAM_ADDR=yp, OUTPUT_DRAM_ADDR=yp,
-                                          IDENTITY_DRAM_ADDR=P["i64"], activation="clamp" if act == "relu" else act,
+                        e.generate_instruction_add_set(gM, nt * Co // UE_VECTOR_SIZE)
+                        e.activation_core(M=nt * Co // UE_VECTOR_SIZE, N=UE_VECTOR_SIZE, A_DRAM_ADDR=yp, OUTPUT_DRAM_ADDR=yp,
+                                          IDENTITY_DRAM_ADDR=P["identity"], activation="clamp" if act == "relu" else act,
                                           gpr_M_reg=gM)
                 for k in range(nout):                                   # scatter valid outputs only
                     i, j = (k // 2, k % 2) if dim == 2 else (0, k)
@@ -14104,8 +14285,8 @@ def conv2d_pack_activation_map(x: torch.Tensor, pad: int, pad_value: float = 0.0
                                pad_h: Optional[int] = None) -> torch.Tensor:
     """Pack a (C, H, W) tensor into the padded channels-in-lanes URAM map.
 
-    Returns a ((H+2p_h)*(W+2p)*CT, 64) bf16 tensor, one row per URAM line:
-    line((r, c), ct) holds channels [ct*64, ct*64+64) of pixel (r, c), ct
+    Returns a ((H+2p_h)*(W+2p)*CT, UE_VECTOR_SIZE) bf16 tensor, one row per URAM line:
+    line((r, c), ct) holds channels [ct*N, (ct+1)*N) of pixel (r, c), N=UE_VECTOR_SIZE, ct
     inner. The halo ring (and any unused lanes past C) is filled with
     ``pad_value``: 0.0 for conv (matches torch's zero padding), -inf for
     max-pool (0xFF80 never wins the compare). ``pad_h`` overrides the H-axis
@@ -14168,7 +14349,7 @@ def conv2d_tiled_dram_layout(tiles, ct: int, oc_chunk: int):
     Returns ``(groups, activation_bytes, output_bytes_per_oc_chunk)``.  Each
     group extends :func:`conv2d_tile_geometry_groups` with
     ``(act_offset, act_bytes_per_tile, out_offset, out_bytes_per_tile,
-    result_lines_per_tile)``.  All sizes and offsets are whole 1024-bit lines,
+    result_lines_per_tile)``.  All sizes and offsets are whole UE_ROW_BYTES lines,
     hence also satisfy the allocator's 64-byte address alignment.
     """
     assert ct > 0 and oc_chunk > 0
@@ -14178,17 +14359,17 @@ def conv2d_tiled_dram_layout(tiles, ct: int, oc_chunk: int):
     for start, stop, th, tw, win_h, win_w in \
             conv2d_tile_geometry_groups(tiles):
         count = stop - start
-        act_bytes = win_h * win_w * ct * 128
+        act_bytes = win_h * win_w * ct * UE_ROW_BYTES
         result_lines = \
             (th * tw * oc_chunk + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE
-        out_bytes = result_lines * 128
+        out_bytes = result_lines * UE_ROW_BYTES
         layout.append((
             start, stop, th, tw, win_h, win_w,
             act_offset, act_bytes, out_offset, out_bytes, result_lines))
         act_offset += count * act_bytes
         out_offset += count * out_bytes
     assert act_offset > 0 and out_offset > 0
-    assert act_offset % 128 == 0 and out_offset % 128 == 0
+    assert act_offset % UE_ROW_BYTES == 0 and out_offset % UE_ROW_BYTES == 0
     return layout, act_offset, out_offset
 
 
@@ -14240,16 +14421,39 @@ def conv2d_pack_activation_tiles(x: torch.Tensor, tiles, pad: int,
     return torch.cat(packed_groups, dim=0).contiguous()
 
 
+def _conv2d_weight_codes(w_codes: torch.Tensor, data_type: TYPE) -> torch.Tensor:
+    """Normalize raw hardware codes without admitting the reserved INT2 code."""
+    ue_weight_bytes(UE_VECTOR_SIZE, data_type)
+    if data_type == TYPE.INT2:
+        valid = (w_codes == -1) | (w_codes == 0) | (w_codes == 1) | (w_codes == 3)
+        if not bool(valid.all()):
+            raise ValueError("INT2 convolution weights must be -1, 0, +1 (or raw code 3 for -1)")
+    return w_codes.to(torch.int16) & ((1 << ue_weight_bits(data_type)) - 1)
+
+
+def _conv2d_pack_weight_blocks(blocks: torch.Tensor, data_type: TYPE) -> torch.Tensor:
+    """Pack consecutive lanes least-significant code first within each byte."""
+    if data_type == TYPE.FLOAT16:
+        return blocks.contiguous().view(torch.uint8).reshape(-1)
+    bits = ue_weight_bits(data_type)
+    codes_per_byte = 8 // bits
+    packed = blocks[:, 0::codes_per_byte].clone()
+    for offset in range(1, codes_per_byte):
+        packed |= blocks[:, offset::codes_per_byte] << (offset * bits)
+    return packed.to(torch.uint8).reshape(-1)
+
+
 def conv2d_pack_weight_stream(w_codes: torch.Tensor, out_h: int, out_w: int,
                               data_type: TYPE, *, weight_format=StorageFormat.BF16) -> torch.Tensor:
     """Pack (OC, C, KH, KW) native weights or codes into convolution bytes.
 
     Block order matches the walker (ct inner -> kx -> ky -> oc, replayed once
     per output pixel): for every pixel, for every oc, taps in (ky, kx, ct)
-    order, each block = 64 lanes (channels ct*64..ct*64+63; lanes past C are
-    zero codes). IF4/TQ4: 32 bytes/block, lane 2j in the LOW nibble of byte j;
-    IF8: 64 bytes/block. FLOAT16: 128 bytes/block in weight_format storage,
-    without quantization or scales. Codes are raw hardware codes (e.g. two's-complement
+    order, each block = UE_VECTOR_SIZE lanes (lanes past C are zero codes).
+    With 128 lanes INT2/IF4/IF8 blocks occupy 32/64/128 bytes respectively;
+    FLOAT16 stores UE_ROW_BYTES bytes in weight_format without quantization.
+    TQ4 uses the IF4 packing. Codes are packed low lane first and are raw
+    hardware codes (e.g. two's-complement
     INT4/INT8 when the block scale is negative, FP4/FP8/TQ4 indices otherwise).
 
     Returns a flat uint8 tensor of out_h*out_w * OC * taps * bytes_per_block.
@@ -14261,20 +14465,14 @@ def conv2d_pack_weight_stream(w_codes: torch.Tensor, out_h: int, out_w: int,
     assert w_codes.dim() == 4, f"expected (OC, C, KH, KW), got shape {tuple(w_codes.shape)}"
     OC, C, KH, KW = w_codes.shape
     ct = (C + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE
-    mask = 0xFF if data_type == TYPE.IF8 else 0xF
     codes = (w_codes.to(as_storage_format(weight_format).dtype).contiguous().view(torch.int16)
-             if data_type == TYPE.FLOAT16 else w_codes.to(torch.int16) & mask)
+             if data_type == TYPE.FLOAT16 else _conv2d_weight_codes(w_codes, data_type))
     padded = torch.zeros(OC, ct * UE_VECTOR_SIZE, KH, KW, dtype=torch.int16)
     padded[:, :C] = codes
-    # (OC, ct, 64, KH, KW) -> (OC, KH, KW, ct, 64): blocks in [oc][ky][kx][ct] order
+    # (OC, ct, N, KH, KW) -> (OC, KH, KW, ct, N): blocks in [oc][ky][kx][ct] order
     blocks = padded.view(OC, ct, UE_VECTOR_SIZE, KH, KW).permute(0, 3, 4, 1, 2) \
                    .reshape(-1, UE_VECTOR_SIZE)
-    if data_type == TYPE.FLOAT16:
-        per_pixel = blocks.contiguous().view(torch.uint8).reshape(-1)
-    elif data_type == TYPE.IF8:
-        per_pixel = blocks.to(torch.uint8).reshape(-1)
-    else:  # IF4 / TQ4: two 4-bit codes per byte, even lane in the low nibble
-        per_pixel = (blocks[:, 0::2] | (blocks[:, 1::2] << 4)).to(torch.uint8).reshape(-1)
+    per_pixel = _conv2d_pack_weight_blocks(blocks, data_type)
     return per_pixel.repeat(out_h * out_w).contiguous()
 
 
@@ -14313,33 +14511,26 @@ def conv2d_pack_weight_stream_gather(w_codes: torch.Tensor, out_h: int, out_w: i
     """Pack (OC, C, KH, KW) codes into the GATHER-mode X-stream (UE_CONV_CTRL[31]).
 
     Gather mode computes conv as a plain dot: each output pixel's whole im2col
-    patch (Kh*Kw*C taps) is chunked into ``chunks = ceil(Kh*Kw*C/64)`` blocks of
-    64 taps, and the bf20 ladder sums the per-chunk dots. Block layout is
+    patch (Kh*Kw*C taps) is chunked into ``chunks = ceil(Kh*Kw*C/N)`` blocks of
+    N=UE_VECTOR_SIZE taps, and the bf20 ladder sums the per-chunk dots. Block layout is
     ``[pixel][oc][chunk]`` (repeated per output pixel, tail-zero-padded); within
-    a chunk the 64 taps run in walker order ``[ky][kx][ch]`` (ch innermost),
-    tap t = ky*(KW*C)+kx*C+ch. IF4/TQ4: 32 bytes/block (tap 2j low nibble of
-    byte j); IF8: 64 bytes/block; FLOAT16: 128 bytes/block in weight_format
-    storage, without quantization or scales. Contrast :func:`conv2d_pack_weight_stream`
-    (channels mode: block = 64 channels of one (ky,kx), Kh*Kw*CT blocks/oc).
+    a chunk the N taps run in walker order ``[ky][kx][ch]`` (ch innermost),
+    tap t = ky*(KW*C)+kx*C+ch. Weight bytes use the same low-lane-first format
+    as :func:`conv2d_pack_weight_stream` (channels mode: block = N channels
+    of one (ky,kx), Kh*Kw*CT blocks/oc).
     """
     assert w_codes.dim() == 4, f"expected (OC, C, KH, KW), got shape {tuple(w_codes.shape)}"
     OC, C, KH, KW = w_codes.shape
     taps = KH * KW * C
     chunks = (taps + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE
-    mask = 0xFF if data_type == TYPE.IF8 else 0xF
     codes = (w_codes.to(as_storage_format(weight_format).dtype).contiguous().view(torch.int16)
-             if data_type == TYPE.FLOAT16 else w_codes.to(torch.int16) & mask)
+             if data_type == TYPE.FLOAT16 else _conv2d_weight_codes(w_codes, data_type))
     # (OC, C, KH, KW) -> (OC, KH, KW, C) -> (OC, taps) in [ky][kx][ch] order.
     taps_arr = codes.permute(0, 2, 3, 1).reshape(OC, taps)
     padded = torch.zeros(OC, chunks * UE_VECTOR_SIZE, dtype=torch.int16)
     padded[:, :taps] = taps_arr
-    blocks = padded.reshape(OC * chunks, UE_VECTOR_SIZE)  # [oc][chunk], 64 codes each
-    if data_type == TYPE.FLOAT16:
-        per_pixel = blocks.contiguous().view(torch.uint8).reshape(-1)
-    elif data_type == TYPE.IF8:
-        per_pixel = blocks.to(torch.uint8).reshape(-1)
-    else:
-        per_pixel = (blocks[:, 0::2] | (blocks[:, 1::2] << 4)).to(torch.uint8).reshape(-1)
+    blocks = padded.reshape(OC * chunks, UE_VECTOR_SIZE)  # [oc][chunk], N codes each
+    per_pixel = _conv2d_pack_weight_blocks(blocks, data_type)
     return per_pixel.repeat(out_h * out_w).contiguous()
 
 
@@ -14376,17 +14567,17 @@ def conv2d_pack_bias_stream(bias: torch.Tensor, out_h: int, out_w: int,
 
 
 def conv2d_unpack_result(flat: torch.Tensor, out_h: int, out_w: int, oc_count: int) -> torch.Tensor:
-    """Reorder the conv writeback (pixel-major, oc innermost, 64 scalars/line)
+    """Reorder the conv writeback (pixel-major, oc innermost, UE_VECTOR_SIZE scalars/line)
     into a (OC, out_h, out_w) tensor matching torch.nn.functional.conv2d[0].
 
     The trailing permute is a TEST-ONLY convenience: the hardware writeback is
     already channels-in-lanes (``addr(oy,ox,oc) = ((oy*out_w+ox)*OC+oc)*2``),
     i.e. exactly what :func:`conv2d_pack_activation_map` emits. When
-    ``OC % 64 == 0`` the raw output buffer is BYTE-IDENTICAL to the next conv's
+    ``OC % UE_VECTOR_SIZE == 0`` the raw output buffer is BYTE-IDENTICAL to the next conv's
     activation map, so a chained layer reads it in place — no repack, no host
-    reorder. When ``OC % 64 != 0`` the conv packs scalars densely (no per-pixel
-    lane padding), so a pixel's channels straddle 64-lane lines and the buffer
-    must be repacked (or OC padded to a multiple of 64). See
+    reorder. When ``OC % UE_VECTOR_SIZE != 0`` the conv packs scalars densely (no per-pixel
+    lane padding), so a pixel's channels straddle vector rows and the buffer
+    must be repacked (or OC padded to a multiple of UE_VECTOR_SIZE). See
     ``Vivado/doc/convolution_architecture.md`` §10.
     """
     n = out_h * out_w * oc_count
@@ -14524,7 +14715,7 @@ def plan_conv2d_layer_tiles(*, c_in: int, oc_count: int, in_h: int, in_w: int,
         f"kernel {kernel_h}x{kernel_w} exceeds the 4-bit geometry fields"
     assert stride_s > 0 and dilation > 0, "stride and dilation must be positive"
     assert pad >= 0 and (pad_h is None or pad_h >= 0), "padding must be non-negative"
-    assert 0 <= act_uram_addr < wb_uram_addr < 4096, \
+    assert 0 <= act_uram_addr < wb_uram_addr < URAM_ROWS, \
         f"invalid URAM split act={act_uram_addr:#x}, wb={wb_uram_addr:#x}"
     if pad_h is None:
         pad_h = pad
@@ -14560,7 +14751,7 @@ def plan_conv2d_layer_tiles(*, c_in: int, oc_count: int, in_h: int, in_w: int,
                      if gather else (n_oc * taps <= weight_block_limit))
                 and (not bias_enabled or n_oc <= BIAS_BRAM_ELEMENTS)
                 and win_h * win_w * ct <= wb_uram_addr - act_uram_addr
-                and wb_uram_addr + result_lines <= 4096
+                and wb_uram_addr + result_lines <= URAM_ROWS
                 and results <= 0xFFFF)
 
     # Keep one ``oc_count`` and result-slot layout across every OC block in the
@@ -14767,7 +14958,9 @@ def plan_group_norm(c: int, h: int, w: int, num_groups: int = 32):
     assert c >= 1 and h >= 1 and w >= 1
     assert c % num_groups == 0, f"C={c} not divisible by num_groups={num_groups}"
     ct = (c + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE
-    slots = max(1, GROUP_NORM_SLOT_LINES // ct)
+    slot_budget = min(GROUP_NORM_SLOT_LINES, URAM_ROWS // 3)
+    assert ct <= slot_budget, "one pixel exceeds the GroupNorm SRAM slot budget"
+    slots = max(1, slot_budget // ct)
     pixels = h * w
     slots = min(slots, pixels)
     slot_lines = slots * ct

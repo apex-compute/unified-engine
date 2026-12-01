@@ -29,6 +29,7 @@ for search_path in (ROOT, YOLO_HELPERS):
         sys.path.insert(0, str(search_path))
 
 import user_dma_core as udc
+from models.engine_geometry import validate_64_lane_artifact
 import yolov5_precompiled as shared
 
 
@@ -522,6 +523,7 @@ def validate_hardware(payload: dict) -> None:
     hardware = payload.get("hardware")
     if not isinstance(hardware, dict):
         raise RuntimeError("DPDFNet artifact has no hardware image")
+    validate_64_lane_artifact(hardware, model="DPDFNet")
     if not hardware.get("full_graph") or not hardware.get("one_halt") \
             or not hardware.get("stateful"):
         raise RuntimeError("DPDFNet artifact is not a stateful whole graph")

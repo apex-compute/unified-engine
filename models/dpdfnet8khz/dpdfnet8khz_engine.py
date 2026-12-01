@@ -12,6 +12,8 @@ import threading
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from models.engine_geometry import fixed_64_lane_driver
+fixed_64_lane_driver(model='DPDFNet8K')
 from user_dma_core import UnifiedEngine, dma_copy_into, dma_payload
 
 

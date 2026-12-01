@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 UE_HW_INFO_ADDR = 0x000000A0
 MAX_FREQUENCY_MHZ_Q8 = 0xFFFFF
+LEGACY_VECTOR_SIZE = 64
+INT2_VECTOR_SIZE = 128
 
 
 @dataclass(frozen=True)
@@ -50,7 +52,7 @@ def decode_hardware_info(raw_value: int) -> HardwareInfo:
     core_count = (raw >> 21) & 0x1F
     if core_count == 0:
         raise RuntimeError(f"Invalid HW_INFO core count 0 in 0x{raw:08x}")
-    vector_size = 128 if raw & (1 << 20) else 64
+    vector_size = INT2_VECTOR_SIZE if raw & (1 << 20) else LEGACY_VECTOR_SIZE
     frequency_mhz_q8 = raw & MAX_FREQUENCY_MHZ_Q8
     frequency_mhz = frequency_mhz_q8 / 256.0
     frequency_hz = frequency_mhz * 1_000_000.0
@@ -70,3 +72,97 @@ def decode_hardware_info(raw_value: int) -> HardwareInfo:
         frequency_mhz=frequency_mhz,
         frequency_hz=frequency_hz,
     )
+
+
+def _user_device(device: str, base_addr: int | None) -> tuple[str, int]:
+    """Resolve the same user BAR and default base as set_dma_device, without it."""
+    import os
+    import re
+
+    if not re.fullmatch(r"[A-Za-z0-9_]+", device):
+        raise ValueError(f"Invalid DMA device name: {device!r}")
+    if device in ("efinix", "efinix_m2"):
+        dma = os.environ.get("EFINIX_DMA_DEVICE")
+        if dma is not None:
+            if not re.fullmatch(r"pcie_dma[0-9]+", dma):
+                raise ValueError(f"Invalid EFINIX_DMA_DEVICE: {dma!r}")
+        else:
+            defaults = {"efinix": "0000:02:00.0", "efinix_m2": "0000:81:00.0"}
+            bdf = os.environ.get("EFINIX_PCIE_BDF", defaults[device])
+            root = "/sys/class/edma"
+            for entry in os.listdir(root) if os.path.isdir(root) else ():
+                if re.fullmatch(r"pcie_dma[0-9]+_user", entry):
+                    path = os.path.realpath(os.path.join(root, entry, "device"))
+                    if os.path.basename(path) == bdf:
+                        dma = entry.removesuffix("_user")
+                        break
+            if dma is None:
+                raise RuntimeError(f"No pcie_dma device is mapped to Efinix PCIe BDF {bdf}")
+        path, default_base = f"/dev/{dma}_user", 0
+    else:
+        path, default_base = f"/dev/{device}_user", 0x02000000
+    base = default_base if base_addr is None else int(base_addr)
+    if base < 0 or base % 4:
+        raise ValueError("AXI-Lite base must be nonnegative and 4-byte aligned")
+    return path, base
+
+
+def probe_hardware_info(device: str = "xdma0", base_addr: int | None = None) -> HardwareInfo:
+    """Read HW_INFO using only the standard library, before host ABI import.
+
+    Hold the normal board lease for the read. Execution later reads HW_INFO
+    again under its own lease, rejecting a board reprogrammed between phases.
+    """
+    import contextlib
+    import os
+    import struct
+    import sys
+    if __package__:
+        from . import pcie_lock
+    else:
+        import pcie_lock
+
+    path, base = _user_device(device, base_addr)
+    lock_fd = None
+    try:
+        if not pcie_lock.disabled() and pcie_lock.inherited_holder(device) is None:
+            # Keep --json/--vector-size stdout machine-readable while waiting.
+            with contextlib.redirect_stdout(sys.stderr):
+                lock_fd = pcie_lock.acquire(device)
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            raw = os.pread(fd, 4, base + UE_HW_INFO_ADDR)
+        finally:
+            os.close(fd)
+        if len(raw) != 4:
+            raise OSError(f"Short read from {path} HW_INFO: expected 4 bytes, got {len(raw)}")
+        # The user BAR follows the driver's native-endian register ABI.
+        return decode_hardware_info(struct.unpack("=I", raw)[0])
+    finally:
+        if lock_fd is not None:
+            pcie_lock.release(device, lock_fd)
+
+
+def main(argv=None) -> int:
+    """Read-only geometry query shared by CI and the hardware test runner."""
+    import argparse
+    from dataclasses import asdict
+    import json
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dev", default="xdma0")
+    parser.add_argument("--base-addr", type=lambda value: int(value, 0))
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true")
+    output.add_argument("--vector-size", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        info = probe_hardware_info(args.dev, args.base_addr)
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.error(str(error))
+    print(json.dumps(asdict(info)) if args.json else info.vector_size if args.vector_size else format_hardware_info(info))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -21,6 +21,7 @@ from typing import Sequence
 import torch
 
 import user_dma_core
+from models.engine_geometry import validate_64_lane_artifact
 import yolov5_winograd
 import yolo_attention
 import yolo_channel_ops
@@ -984,6 +985,7 @@ def validate_precompiled_hardware(payload: dict,
     hardware = payload.get("hardware") if hardware is None else hardware
     if not isinstance(hardware, dict):
         raise RuntimeError("YOLO artifact is missing its whole-graph image")
+    validate_64_lane_artifact(hardware, model="YOLOv5")
     expected_keys = {
         "abi", "geometry_abi", "input_base", "input_bytes", "model_base",
         "model_limit", "tensor_base", "tensor_limit", "program_address",

@@ -97,11 +97,13 @@ def main(argv=None, *, pinned_variant: str = "s",
         args.backend = "cpu-quantized"
     if args.trace_tail is not None and args.backend != "hardware":
         parser.error("--trace-tail requires --backend hardware")
-    if args.backend == "hardware":
+    if args.backend == "hardware" and not args.list_resolutions:
         # Bound the host work used to pack the single input and unpack the
         # bundled final output. Preserve smaller user settings.
         _cap_hardware_host_threads()
-
+        clock, hw_info, detected_clock = configure_hardware_runtime(
+            device=args.device, dev=args.dev,
+            cycle_override_ns=args.cycle)
     profile, config, resource_dir = load_yolov5_config(
         args.variant, config_path)
     if args.bin is None:
@@ -145,9 +147,6 @@ def main(argv=None, *, pinned_variant: str = "s",
         args.image, tuple(selected_payload["model"]["input_shape"][1:]))
 
     if args.backend == "hardware":
-        clock, hw_info, detected_clock = configure_hardware_runtime(
-            device=args.device, dev=args.dev,
-            cycle_override_ns=args.cycle)
         print(f"FPGA profile: {args.device}, {detected_clock:.4f} ns, "
               f"AXI={hw_info.axi_data_width_bits} bits")
         if args.cycle is not None:

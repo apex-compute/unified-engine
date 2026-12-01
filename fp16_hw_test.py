@@ -71,7 +71,7 @@ class FP16Suite:
         self.check("conversion_all_finite", x, output, engine, exact=True)
 
     def elementwise(self):
-        for shape in ((1, 64), (3, 192), (2, 4160)):
+        for shape in ((1, udc.UE_VECTOR_SIZE), (3, 3 * udc.UE_VECTOR_SIZE), (2, 65 * udc.UE_VECTOR_SIZE)):
             a, b = self.random(*shape), self.random(*shape)
             for mode, scalar in ((udc.UE_MODE.ELTWISE_ADD, None),
                                  (udc.UE_MODE.ELTWISE_MUL, None),
@@ -131,7 +131,7 @@ class FP16Suite:
         q, k, v = self.random(batch, dim), self.random(seq, dim), self.random(seq, dim)
         bias = self.random(batch, seq, scale=0.125)
         qa, ka, va, ba = (self.stage(engine, t) for t in (q, k, v, bias))
-        identity = self.stage(engine, torch.eye(64, dtype=torch.float16))
+        identity = self.stage(engine, torch.eye(udc.UE_VECTOR_SIZE, dtype=torch.float16))
         scratch = engine.allocate_tensor_dram((dim * seq + seq * seq + batch * dim) * 2)
         scale_bits = udc.StorageFormat.FP16.encode_scalar(1 / math.sqrt(dim))
         reference = storage_attention_reference_fp64(
@@ -157,7 +157,7 @@ class FP16Suite:
                    reference, output, engine)
 
     def maxpool(self):
-        for channels in (3, 64, 65):
+        for channels in (3, udc.UE_VECTOR_SIZE, udc.UE_VECTOR_SIZE + 1):
             engine = udc.UnifiedEngine()
             # Negative-only values expose a zero halo accidentally winning max.
             x = -(self.random(channels, 7, 9).abs() + 0.125).half()
@@ -166,26 +166,28 @@ class FP16Suite:
             self.check("maxpool_negative_halo", ref, output, engine, exact=True)
 
     def padding(self):
+        lanes = udc.UE_VECTOR_SIZE
+        valid = lanes // 2 + 1
         for selection, word in ((udc.WB_PADDING_ZERO, 0), (udc.WB_PADDING_NEG_INF, 0xFC00)):
             engine = udc.UnifiedEngine()
-            a = torch.zeros(64, dtype=torch.float16)
+            a = torch.zeros(lanes, dtype=torch.float16)
             a[0] = 1
-            b = torch.arange(64).half().reshape(64, 1).expand(64, 64).contiguous()
+            b = torch.arange(lanes).half().reshape(lanes, 1).expand(lanes, lanes).contiguous()
             aa, bb = self.stage(engine, a), self.stage(engine, b)
             def emit(dst):
-                engine.accelerator_memory_to_sram(aa, 0, 64)
-                engine.accelerator_memory_to_sram(bb, 0x80000, 4096)
+                engine.accelerator_memory_to_sram(aa, 0, lanes)
+                engine.accelerator_memory_to_sram(bb, udc.URAM_B_BASE, lanes * lanes)
                 engine.ue_op_descriptor(
                     mode=udc.UE_MODE.BF16_DOT_PRODUCT, max_clear_en=1,
                     uram_a_start_addr=0, uram_b_start_addr=0,
                     uram_wb_addr=128, uram_length=1, stride_z=1,
-                    output_size=33, dma_length=33 * 64, wb_padding_select=selection,
+                    output_size=valid, dma_length=valid * lanes, wb_padding_select=selection,
                     formats=self.formats)
-                engine.sram_to_accelerator_memory(0x4000, dst, 64)
-            output = self.execute(engine, emit, (64,))
-            assert torch.equal(output[:33], torch.arange(33).half())
-            assert torch.equal(output[33:].view(torch.uint16), torch.full((31,), word, dtype=torch.uint16))
-            self.record(f"fp16_writeback_padding_{selection}", "33 valid + 31 padded lanes")
+                engine.sram_to_accelerator_memory(128 * udc.UE_ROW_BYTES, dst, lanes)
+            output = self.execute(engine, emit, (lanes,))
+            assert torch.equal(output[:valid], torch.arange(valid).half())
+            assert torch.equal(output[valid:].view(torch.uint16), torch.full((lanes - valid,), word, dtype=torch.uint16))
+            self.record(f"fp16_writeback_padding_{selection}", f"{valid} valid + {lanes - valid} padded lanes")
 
     def convolution(self):
         # Small exact integer/fraction case: 3 input channels, non-multiple
@@ -206,16 +208,18 @@ class FP16Suite:
                 kernel_h=3, kernel_w=3, stride_s=1, pad=1, oc_count=oc,
                 data_type=udc.TYPE.IF4, BIAS_DRAM_ADDR=ba, relu_enable=relu,
                 formats=self.formats),
-                (((oc * h * w + 63) // 64) * 64,))
+                (((oc * h * w + udc.UE_VECTOR_SIZE - 1) // udc.UE_VECTOR_SIZE) * udc.UE_VECTOR_SIZE,))
             output = udc.conv2d_unpack_result(output, h, w, oc)
             ref = F.conv2d(x.double().unsqueeze(0), codes.double() * 0.5,
                            bias.double(), padding=1)[0]
             self.check(f"conv_padding_bias_relu{int(relu)}", ref.relu() if relu else ref,
                        output, engine, exact=True)
 
-    def quantized(self, kind, integer=False, k=128):
+    def quantized(self, kind, integer=False, k=None):
         engine = udc.UnifiedEngine()
-        n, blocks = 64, k // 64
+        lanes = udc.UE_VECTOR_SIZE
+        k = 2 * lanes if k is None else k
+        n, blocks = lanes, k // lanes
         count = n * k
         if kind == udc.TYPE.IF8:
             indices = torch.arange(count) % (256 if integer else 254)
@@ -242,7 +246,7 @@ class FP16Suite:
                 values = table[codes.long()].double()
             packed = codes[::2] | (codes[1::2] << 4)
         scales = (torch.arange(n * blocks).remainder(3).float() + 1).mul(0.25).to(self.formats.scale.dtype)
-        values = values.reshape(-1, 64) * scales.double().reshape(-1, 1)
+        values = values.reshape(-1, lanes) * scales.double().reshape(-1, 1)
         stored_scales = -scales if integer else scales
         packed_addr, scale_addr = self.stage(engine, packed), self.stage(engine, stored_scales)
 
@@ -250,8 +254,8 @@ class FP16Suite:
             if kind == udc.TYPE.TQ4:
                 engine.load_tq4_codebook(codebook)
             engine.start_queue_for_bf16_dequantize_operation(
-                packed_addr, scale_addr, kind, 0x80100, count, formats=self.formats)
-            engine.sram_to_accelerator_memory(0x80100, dst, count)
+                packed_addr, scale_addr, kind, (udc.URAM_B_BASE + 2 * udc.UE_ROW_BYTES), count, formats=self.formats)
+            engine.sram_to_accelerator_memory((udc.URAM_B_BASE + 2 * udc.UE_ROW_BYTES), dst, count)
 
         output = self.execute(engine, dequant, (n, k))
         label = kind.name.lower() + ("_int" if integer else "_fp")
@@ -259,9 +263,9 @@ class FP16Suite:
         # BF16 midpoints even though the product is exact in BF19/FP16.
         self.check(label + "_dequant", values.reshape(n, k).to(self.formats.output.dtype),
                    output, engine, exact=True)
-        # One-hot probes across the 64-lane boundary exercise the actual
+        # One-hot probes across the compute-row boundary exercise the actual
         # streaming quantized DOT path without hiding a scale/codebook error.
-        for pos in (0, 63, k - 1):
+        for pos in (0, lanes - 1, k - 1):
             a = torch.zeros(k, dtype=self.formats.a.dtype)
             a[pos] = 1
             aa = self.stage(engine, a)
@@ -272,8 +276,8 @@ class FP16Suite:
                 engine.accelerator_memory_to_sram(aa, 0, k)
                 engine.accelerator_memory_to_scale_sram(scale_addr, n * blocks)
                 engine.start_queue_for_dot_product_operation(
-                    1, 0, 0, 0x80100, k, n, packed_addr, data_type=kind, formats=self.formats)
-                engine.sram_to_accelerator_memory(0x80100, dst, n)
+                    1, 0, 0, (udc.URAM_B_BASE + 2 * udc.UE_ROW_BYTES), k, n, packed_addr, data_type=kind, formats=self.formats)
+                engine.sram_to_accelerator_memory((udc.URAM_B_BASE + 2 * udc.UE_ROW_BYTES), dst, n)
 
             engine.clear_capture_buffer()
             output = self.execute(engine, dot, (n,))
@@ -282,21 +286,22 @@ class FP16Suite:
                        output, engine, exact=True)
 
     def quantize_fp4(self, blocks=16, *, page_cross=False):
-        """Quantize complete 64-lane blocks, up to the 1,024-scale QBRAM limit.
+        """Quantize complete compute rows, up to the 1,024-scale QBRAM limit.
 
         No input or packed-output padding is needed for these complete blocks.
         The page-crossing case also checks a following URAM copy so a premature
         scale-transfer completion cannot hide behind the final HALT.
         """
+        lanes = udc.UE_VECTOR_SIZE
         assert 0 < blocks <= udc.QBRAM_ELEMENTS
         name = "fp4_quantize" if blocks == 16 and not page_cross else f"fp4_quantize_{blocks}blocks"
         if page_cross:
             name += "_page_cross"
         engine = udc.UnifiedEngine()
         table = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6])
-        codes = torch.arange(blocks * 64).remainder(16).to(torch.uint8)
+        codes = torch.arange(blocks * lanes).remainder(16).to(torch.uint8)
         expected_scales = torch.tensor([0.25, 0.5, 1.0, 2.0]).to(self.formats.output.dtype)[torch.arange(blocks) % 4]
-        x = (table[codes.long()].reshape(-1, 64) * expected_scales[:, None]).flatten().to(self.formats.a.dtype)
+        x = (table[codes.long()].reshape(-1, lanes) * expected_scales[:, None]).flatten().to(self.formats.a.dtype)
         source = self.stage(engine, x)
         output_addr = engine.allocate_tensor_dram(x.numel() // 2)
         # QBRAM writes whole AXI beats; reserve any tail but validate only the
@@ -314,13 +319,13 @@ class FP16Suite:
                 engine, torch.full((x.numel() // 2,), 0xA5, dtype=torch.uint8))
         engine.start_capture()
         engine.accelerator_memory_to_sram(source, 0, x.numel())
-        engine.start_queue_for_quantize_operation(0, 0x80000, udc.TYPE.IF4, x.numel(),
+        engine.start_queue_for_quantize_operation(0, udc.URAM_B_BASE, udc.TYPE.IF4, x.numel(),
                                                   formats=self.formats)
-        engine.sram_to_accelerator_memory(0x80000, output_addr, x.numel() // 4)
+        engine.sram_to_accelerator_memory(udc.URAM_B_BASE, output_addr, x.numel() // 4)
         engine.ue_memcpy_to_dram(udc.MEMCPY_TYPE.SCALE_BRAM, 0, 0, scales_addr,
                                  scale_read_bytes)
         if page_cross:
-            engine.sram_to_accelerator_memory(0x80000, trailing_addr, x.numel() // 4)
+            engine.sram_to_accelerator_memory(udc.URAM_B_BASE, trailing_addr, x.numel() // 4)
         engine.stop_capture()
         engine.generate_instruction_halt()
         program = engine.get_program_dram_addr()
@@ -336,7 +341,7 @@ class FP16Suite:
         actual_codes = torch.stack((packed & 15, packed >> 4), -1).flatten()
         actual_scales = engine.dma_from_accelerator_memory(scales_addr, expected_scales.shape,
                                                              dtype=self.formats.output.dtype)
-        restored = (table[actual_codes.long()].reshape(-1, 64) * actual_scales[:, None]).flatten().to(self.formats.a.dtype)
+        restored = (table[actual_codes.long()].reshape(-1, lanes) * actual_scales[:, None]).flatten().to(self.formats.a.dtype)
         if not torch.equal(expected_scales, actual_scales) or not torch.equal(x, restored):
             # Keep both exact checks below. Capture the payload before the first
             # assertion so a scale failure cannot hide the packed-code evidence.
@@ -349,13 +354,13 @@ class FP16Suite:
             print("  packed FP4 first 64 bytes: " + " ".join(f"{byte:02x}" for byte in packed[:64].tolist()))
             # Compare decoded levels so the two zero encodings are equivalent.
             level_mismatch = table[actual_codes.long()] != table[codes.long()]
-            print(f"  decoded-level mismatches per 64-lane block: "
-                  f"{level_mismatch.reshape(-1, 64).sum(dim=1).tolist()}")
+            print(f"  decoded-level mismatches per {lanes}-lane block: "
+                  f"{level_mismatch.reshape(-1, lanes).sum(dim=1).tolist()}")
             mismatches = (x != restored).nonzero().flatten()
             print(f"  reconstructed mismatches: {mismatches.numel()}/{x.numel()}")
             expected_words, actual_words = x.view(torch.uint16), restored.view(torch.uint16)
             for position in mismatches[:16].tolist():
-                print(f"  lane {position} (block {position // 64}): "
+                print(f"  lane {position} (block {position // lanes}): "
                       f"packed=0x{int(packed[position // 2]):02x}, "
                       f"code expected={int(codes[position]):x} actual={int(actual_codes[position]):x}, "
                       f"value expected={float(x[position]):g}/0x{int(expected_words[position]):04x} "
@@ -372,19 +377,20 @@ class FP16Suite:
 def run_fp16_suite(*, extended, record):
     print("FP16 STORAGE OPERATOR SUITE: BF19 arithmetic; independent FP64 references.")
     print("BF16 model caches, full model inference and BF16 reference sweeps are NOT exercised.")
+    lanes = udc.UE_VECTOR_SIZE
     suite = FP16Suite(record)
     reset_engine = udc.UnifiedEngine()
     reset_engine.software_reset(run_dram_self_test=False)
     suite.conversion()
     suite.elementwise()
     for dynamic in (False, True):
-        for k in ((64, 128, 1024, 8192) if extended else (64, 128)):
+        for k in ((lanes, 2 * lanes, 1024, 8192) if extended else (lanes, 2 * lanes)):
             for bias in (False, True):
-                suite.matmul(3, k, 64, dynamic=dynamic, bias=bias)
-            suite.matmul(3, k, 64, dynamic=dynamic, bias=True, activation="softmax")
+                suite.matmul(3, k, lanes, dynamic=dynamic, bias=bias)
+            suite.matmul(3, k, lanes, dynamic=dynamic, bias=True, activation="softmax")
         for activation in ("gelu", "silu", "sigmoid", "clamp", "log"):
-            suite.matmul(3, 128, 64, dynamic=dynamic, bias=True, activation=activation)
-        for seq, dim in (((64, 64), (128, 128), (64, 1024)) if extended else ((64, 64),)):
+            suite.matmul(3, 2 * lanes, lanes, dynamic=dynamic, bias=True, activation=activation)
+        for seq, dim in (((lanes, lanes), (2 * lanes, 2 * lanes), (lanes, 1024)) if extended else ((lanes, lanes),)):
             suite.attention(3, seq, dim, dynamic)
     suite.maxpool()
     suite.padding()

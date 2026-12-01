@@ -31,8 +31,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from models.engine_geometry import fixed_64_lane_driver
+user_dma_core = fixed_64_lane_driver(model='YOLOv5')
 import quant_lib
-import user_dma_core
 
 # Audited upstream master snapshot. Official n/s checkpoint assets remain v7.0;
 # the supported inference operators and YAML graphs are unchanged at this pin.

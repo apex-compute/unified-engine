@@ -59,7 +59,8 @@ import numpy as np
 import torch
 import time
 # pcie_utils imports (run from andromeda/pcie_utils or with PYTHONPATH)
-import user_dma_core
+from models.engine_geometry import fixed_64_lane_driver
+user_dma_core = fixed_64_lane_driver(model='Gemma3')
 from user_dma_core import DMA_DEVICE_H2C, DRAM_INSTRUCTION_ADDR, INSTRUCTION_SIZE_BYTES, TYPE, UE_FMAX_CONTEXT_SIZE, UE_MODE, UE_VECTOR_SIZE, UE_ARGMAX_INDEX, URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS, set_dma_device, ue_35bit_addr_shifter, calculate_snr
 from user_dma_core import UnifiedEngine
 

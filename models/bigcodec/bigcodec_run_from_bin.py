@@ -98,6 +98,10 @@ def main():
     torch.set_num_threads(1)
     if args.cpu_core is not None:
         os.sched_setaffinity(0, {args.cpu_core})
+    clock, info, detected_clock = configure_hardware_runtime(
+        device=args.device, dev=args.dev, cycle_override_ns=None)
+    if info.axi_data_width_bits != 256:
+        parser.error('BigCodec bin requires an AXI256 FPGA')
     began = time.perf_counter()
     bin_sha256 = sha256_file(args.bin)
     payload = load_artifact(args.bin)
@@ -111,10 +115,6 @@ def main():
         parser.error(f"This bin accepts {payload['hardware']['compiled_samples']} padded samples; "
                      f"input needs {len(padded)}. Compile with bigcodec_compile.py --input {args.input}")
     preprocess_s = time.perf_counter() - preprocessing
-    clock, info, detected_clock = configure_hardware_runtime(
-        device=args.device, dev=args.dev, cycle_override_ns=None)
-    if info.axi_data_width_bits != 256:
-        parser.error('BigCodec bin requires an AXI256 FPGA')
     try:
         capacity = validate_dram_capacity(payload['hardware'], info.dram_size_gb)
     except ValueError as error:
