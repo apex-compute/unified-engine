@@ -74,6 +74,15 @@ def run_int2_case(k):
 
 
 def run_int2_tests(tests):
+    import user_dma_core as core
+    if core._current_device_name() in ("efinix", "efinix_m2"):
+        expected_bank_bytes = 512 * 1024
+        if core.URAM_ROWS != 2048 or core.URAM_BANK_BYTES != expected_bank_bytes:
+            raise RuntimeError(
+                "Efinix INT2 requires 2048 activation rows per bank "
+                f"(got rows={core.URAM_ROWS}, bank_bytes={core.URAM_BANK_BYTES})"
+            )
+        print("Activation RAM: 2048 rows/bank, 512 KiB/bank, 1 MiB total")
     n = tests.UE_VECTOR_SIZE
     for k in (n, 2 * n, 4 * n):
         run_int2_case(k)

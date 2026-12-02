@@ -37,6 +37,7 @@ if __package__:
     from .storage_format import (
         StorageFormat, TensorFormats, UE_TENSOR_FORMATS_ADDR, as_storage_format,
     )
+    from . import engine_config
     from .engine_config import (UE_VECTOR_SIZE, UE_VECTOR_SHIFT, UE_ROW_BYTES,
                                 UE_ROW_BYTE_SHIFT, URAM_ROWS, URAM_BANK_BYTES,
                                 URAM_B_BASE)
@@ -53,6 +54,7 @@ else:  # Direct execution from pcie_utils/.
     from storage_format import (
         StorageFormat, TensorFormats, UE_TENSOR_FORMATS_ADDR, as_storage_format,
     )
+    import engine_config
     from engine_config import (UE_VECTOR_SIZE, UE_VECTOR_SHIFT, UE_ROW_BYTES,
                                UE_ROW_BYTE_SHIFT, URAM_ROWS, URAM_BANK_BYTES,
                                URAM_B_BASE)
@@ -750,6 +752,8 @@ def set_dma_device(device_name: str, base_addr: Optional[int] = None) -> None:
     if old_identity != (DMA_DEVICE_USER, UE_0_BASE_ADDR):
         CLOCK_CYCLE_TIME_NS = None
     _DMA_DEVICE_NAME = device_name
+    _configure_uram_geometry(
+        2048 if device_name in ("efinix", "efinix_m2") and UE_VECTOR_SIZE == 128 else 4096)
     # Claim the board before anything touches it (see ONE PROCESS PER BOARD).
     claim_dma_device()
     for _mod in list(_sys.modules.values()):
@@ -889,6 +893,50 @@ URAM_NEAR_FULL_ELEMENTS = URAM_NEAR_FULL_ADDR * UE_VECTOR_SIZE
 URAM_FULL_ELEMENTS = URAM_ROWS * UE_VECTOR_SIZE
 
 
+def _configure_uram_geometry(rows: int) -> None:
+    """Apply board-specific activation-RAM capacity and refresh imported globals."""
+    global URAM_ROWS, URAM_BANK_BYTES, URAM_B_BASE
+    global URAM_HALFWAY_ADDR, URAM_END_ADDR, URAM_HALF_WAY_SIZE, URAM_0XF00_SIZE
+    global URAM_NEAR_FULL_ADDR, URAM_NEAR_FULL_SIZE
+    global URAM_HALF_ELEMENTS, URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS
+
+    names = (
+        "URAM_ROWS", "URAM_BANK_BYTES", "URAM_B_BASE", "URAM_HALFWAY_ADDR",
+        "URAM_END_ADDR", "URAM_HALF_WAY_SIZE", "URAM_0XF00_SIZE",
+        "URAM_NEAR_FULL_ADDR", "URAM_NEAR_FULL_SIZE", "URAM_HALF_ELEMENTS",
+        "URAM_NEAR_FULL_ELEMENTS", "URAM_FULL_ELEMENTS",
+    )
+    old_values = {name: globals()[name] for name in names}
+
+    engine_config.configure_uram_rows(rows)
+    URAM_ROWS = engine_config.URAM_ROWS
+    URAM_BANK_BYTES = engine_config.URAM_BANK_BYTES
+    URAM_B_BASE = engine_config.URAM_B_BASE
+    URAM_HALFWAY_ADDR = rows // 2
+    URAM_END_ADDR = rows - 1
+    URAM_HALF_WAY_SIZE = URAM_HALFWAY_ADDR * UE_ROW_BYTES
+    URAM_0XF00_SIZE = (rows * 15 // 16) * UE_ROW_BYTES
+    URAM_NEAR_FULL_ADDR = URAM_END_ADDR
+    URAM_NEAR_FULL_SIZE = URAM_NEAR_FULL_ADDR * UE_ROW_BYTES
+    URAM_HALF_ELEMENTS = URAM_HALFWAY_ADDR * UE_VECTOR_SIZE
+    URAM_NEAR_FULL_ELEMENTS = URAM_NEAR_FULL_ADDR * UE_VECTOR_SIZE
+    URAM_FULL_ELEMENTS = rows * UE_VECTOR_SIZE
+
+    new_values = {name: globals()[name] for name in names}
+    for module in list(sys.modules.values()):
+        namespace = getattr(module, "__dict__", None)
+        if namespace is None:
+            continue
+        for name in names:
+            if namespace.get(name) == old_values[name]:
+                namespace[name] = new_values[name]
+
+    engine_cls = globals().get("UnifiedEngine")
+    if engine_cls is not None:
+        engine_cls.ELTWISE_DYN_CHUNK_LOG2 = URAM_NEAR_FULL_ELEMENTS.bit_length() - 1
+        engine_cls.ELTWISE_DYN_CHUNK_ELEMS = 1 << engine_cls.ELTWISE_DYN_CHUNK_LOG2
+        engine_cls.ELTWISE_DYN_CHUNK_ROWS = engine_cls.ELTWISE_DYN_CHUNK_ELEMS // UE_VECTOR_SIZE
+        engine_cls.ELTWISE_DYN_CHUNK_BYTES = engine_cls.ELTWISE_DYN_CHUNK_ELEMS * 2
 # Mode definitions
 class UE_MODE(IntEnum):
     DOT_PRODUCT = 0
@@ -1756,7 +1804,7 @@ class UnifiedEngine:
         print(f"{DMA_DEVICE_USER} register access...")
         hw_version = self.get_hardware_version()
         print(f"HW version via user device: 0x{hw_version & 0xFFFFFFFF:08x}")
-        assert hw_version == 0x90065df7, f"HW version mismatch: got 0x{hw_version & 0xFFFFFFFF:08x}, expected 0x90065df7. Please update FPGA with update_90065df7.bin from the repo root using ./update_fpga.sh (released images: https://github.com/apex-compute/unified-engine/releases)"
+        assert hw_version == 0x1257ad85, f"HW version mismatch: got 0x{hw_version & 0xFFFFFFFF:08x}, expected 0x1257ad85. Please update FPGA with update_1257ad85.bin from the repo root using ./update_fpga.sh (released images: https://github.com/apex-compute/unified-engine/releases)"
         if getattr(self, "conv_geometry_mode", CONV_GEOMETRY_LIVE_CSR) == CONV_GEOMETRY_QUEUE_CONFIG:
             # Convolution images have independent build stamps from the legacy
             # release. Explicit queue-CONFIG selection opts into that contract;

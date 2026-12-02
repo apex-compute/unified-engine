@@ -6632,7 +6632,8 @@ def matmat_wide_k_test() -> None:
     covers legacy and dynamic writeback independently.
 
     The 64-lane, 4096-row cases remain K=8128/8192/16320. With 128 lanes
-    they become K=16256/16384/32640. Derive the boundaries from physical capacity.
+    they become K=16256/16384/32640. Derive them from physical capacity
+    so the smaller Efinix SRAM uses the corresponding legal boundaries.
     Restore both RNG streams afterwards to preserve later test inputs.
     """
     import user_dma_core

@@ -27,3 +27,13 @@ UE_ROW_BYTE_SHIFT = UE_VECTOR_SHIFT + 1
 URAM_ROWS = 4096
 URAM_BANK_BYTES = URAM_ROWS * UE_ROW_BYTES
 URAM_B_BASE = URAM_BANK_BYTES
+
+
+def configure_uram_rows(rows: int) -> None:
+    """Configure the physical row count of each activation-RAM bank."""
+    global URAM_ROWS, URAM_BANK_BYTES, URAM_B_BASE
+    if rows not in (2048, 4096):
+        raise ValueError(f"Unsupported activation-RAM depth: {rows} rows")
+    URAM_ROWS = rows
+    URAM_BANK_BYTES = rows * UE_ROW_BYTES
+    URAM_B_BASE = URAM_BANK_BYTES
