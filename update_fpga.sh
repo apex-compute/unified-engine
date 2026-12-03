@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # update_fpga.sh - one-command FPGA flash update, no PC reboot or power cycle.
 #
-# Called with no arguments it picks up the update_*.bin next to this script and
-# runs every step:
+# Called with no arguments it picks up the update image next to this script and
+# runs every step. The repo holds update_<hash>.bin (64 lanes) and may hold
+# update_<hash>_int2.bin, the 128-lane (INT2) image of the same commit: the
+# default is the one that matches the image the FPGA runs now, so an update
+# never changes a board between the two. To change it, name the image.
 #
 #   0. python3 update_flash.py --is-current <bin>    skip everything if the FPGA
 #                                                    already runs that image
@@ -35,7 +38,8 @@ usage: ./update_fpga.sh [options] [update_<hash>.bin]
 
 With no options: check the version, and if the FPGA is out of date program +
 verify the flash, ICAPE2 warm boot, PCIe rescan (sudo), then confirm the
-running version. The bin defaults to the newest update_*.bin in the repo root.
+running version. The bin defaults to the repo root's update_<hash>.bin, or to
+update_<hash>_int2.bin when the FPGA runs an INT2 (128-lane) image.
 
   --bin PATH      update image to flash (same as the positional argument)
   --check         report device ID, flash status and version, then exit
@@ -94,10 +98,10 @@ fi
 
 # --- full update --------------------------------------------------------------
 if [ -z "$BIN" ]; then
-    BIN="$(ls -t update_*.bin 2>/dev/null | head -n1)"
+    BIN="$(python3 update_flash.py --default-bin --dev "$DEV" || true)"
 fi
 if [ -z "$BIN" ]; then
-    echo "ERROR: no update_*.bin found in $SCRIPT_DIR and none given" >&2
+    echo "ERROR: no update image for the running build (update_<hash>.bin, or update_<hash>_int2.bin on an INT2 device) found in $SCRIPT_DIR and none given" >&2
     usage >&2
     exit 1
 fi

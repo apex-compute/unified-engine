@@ -481,8 +481,14 @@ def confirm_new_image(bitfile_path):
     if expected is None:
         return None
     device7 = (device_hash >> 4) & 0xFFFFFFF
+    if device7 == expected and device_is_int2() != bin_is_int2(bitfile_path):
+        # Both images of a commit carry the same hash; only the lane count differs.
+        print(f"WARNING: device runs 0x{device7:07x} as the "
+              f"{build_name(device_is_int2())} build, the flashed image is the "
+              f"{build_name(bin_is_int2(bitfile_path))} build.")
+        return False
     if device7 == expected:
-        print(f"Device is now running 0x{expected:07x}.")
+        print(f"Device is now running 0x{expected:07x} ({build_name(bin_is_int2(bitfile_path))} build).")
         return True
     print(f"WARNING: device hash 0x{device7:07x} does not match "
           f"flashed image 0x{expected:07x}.")
@@ -502,12 +508,52 @@ def read_device_hash():
     return data
 
 
-def find_repo_bin_hash():
-    """Find update_<hash>.bin in the repo and return (short_hash, bin_path)."""
+HW_INFO_ADDR = 0x020000A0
+INT2_BIN_SUFFIX = "_int2.bin"
+
+
+def device_is_int2():
+    """True when the running image is a 128-lane (INT2) build: HW_INFO bit 20.
+
+    An unreadable device (no node, link down: all zeros or all ones) counts as
+    the standard 64-lane build."""
+    try:
+        fd = os.open(DMA_DEVICE_USER, os.O_RDONLY)
+        try:
+            data = os.pread(fd, 4, HW_INFO_ADDR - AXI_LITE_TRANSLATION_OFFSET)
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+    if len(data) != 4:
+        return False
+    hw_info = struct.unpack('I', data)[0]
+    if hw_info in (0, 0xFFFFFFFF):
+        return False
+    return bool((hw_info >> 20) & 1)
+
+
+def bin_is_int2(bitfile_path):
+    """True for update_<hash>_int2.bin, the 128-lane (INT2) image."""
+    return os.path.basename(bitfile_path).endswith(INT2_BIN_SUFFIX)
+
+
+def build_name(int2):
+    return "INT2 (128-lane)" if int2 else "64-lane"
+
+
+def find_repo_bin_hash(int2=False):
+    """Find the repo's update image and return (short_hash, bin_path).
+
+    The repo root holds update_<hash>.bin (64 lanes) and may hold
+    update_<hash>_int2.bin, the 128-lane (INT2) image of the same commit.
+    int2 selects which of the two is returned."""
     import glob
     script_dir = os.path.dirname(os.path.abspath(__file__))
     pattern = os.path.join(script_dir, "update_*.bin")
-    matches = [m for m in glob.glob(pattern) if os.path.basename(m).startswith("update_") and m.endswith(".bin")]
+    matches = [m for m in glob.glob(pattern)
+               if os.path.basename(m).startswith("update_")
+               and os.path.basename(m).endswith(INT2_BIN_SUFFIX) == bool(int2)]
     if not matches:
         return None, None
     # Use the most recently modified .bin if multiple exist
@@ -520,10 +566,13 @@ def find_repo_bin_hash():
 
 
 def check_update_required(device_hash):
-    """Compare device hash against the update_*.bin file in the repo. Print update recommendation."""
-    repo_hash, bin_path = find_repo_bin_hash()
+    """Compare device hash against the repo's update image for the running
+    build (64 lanes or INT2). Print update recommendation."""
+    int2 = device_is_int2()
+    repo_hash, bin_path = find_repo_bin_hash(int2)
     if repo_hash is None:
-        print("No update_*.bin file found in repo. Cannot check for updates.")
+        kind = "update_<hash>_int2.bin (the device runs an INT2 image)" if int2 else "update_*.bin"
+        print(f"No {kind} file found in repo. Cannot check for updates.")
         return
 
     repo_hash_int = int(repo_hash, 16)
@@ -566,12 +615,25 @@ if __name__ == "__main__":
     parser.add_argument("--is-current", metavar="BINFILE",
                         help="quiet version check: exit 0 if the FPGA already "
                              "runs update_<hash>.bin, 1 if it needs the update")
+    parser.add_argument("--default-bin", action="store_true",
+                        help="print the repo's update image for the running "
+                             "build (update_<hash>_int2.bin on an INT2 device, "
+                             "update_<hash>.bin otherwise); exit 1 if none")
     parser.add_argument("--check-warmboot", action="store_true",
                         help="probe for the icap_warmboot block; exit 0 if "
                              f"present, {EXIT_NO_WARMBOOT} if the running image predates it")
     args = parser.parse_args()
 
     DMA_DEVICE_USER = f"/dev/{args.dev}_user"
+    if args.default_bin:
+        # Machine-readable: the path is the only output.
+        if args.bitfile:
+            parser.error("--default-bin takes no bitfile argument")
+        _, default_bin = find_repo_bin_hash(device_is_int2())
+        if default_bin is None:
+            sys.exit(1)
+        print(default_bin)
+        sys.exit(0)
     print(f"Using FPGA device: {DMA_DEVICE_USER}\n")
 
     if args.check:
@@ -602,6 +664,12 @@ if __name__ == "__main__":
         if expected is None:
             sys.exit(1)
         device7 = (user_read32(DEVICE_HASH_ADDR) >> 4) & 0xFFFFFFF
+        # update_<hash>.bin and update_<hash>_int2.bin carry the same hash, so
+        # the build (64 lanes or INT2) must match too.
+        if device7 == expected and device_is_int2() != bin_is_int2(args.is_current):
+            print(f"Device runs 0x{device7:07x} as the {build_name(device_is_int2())} build, "
+                  f"image is the {build_name(bin_is_int2(args.is_current))} build - update required.")
+            sys.exit(1)
         if device7 == expected:
             print(f"Device already runs 0x{expected:07x} - up to date.")
             sys.exit(0)
