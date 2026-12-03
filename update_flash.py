@@ -481,8 +481,14 @@ def confirm_new_image(bitfile_path):
     if expected is None:
         return None
     device7 = (device_hash >> 4) & 0xFFFFFFF
+    if device7 == expected and device_is_int2() != bin_is_int2(bitfile_path):
+        # Both images of a commit carry the same hash; only the lane count differs.
+        print(f"WARNING: device runs 0x{device7:07x} as the "
+              f"{build_name(device_is_int2())} build, the flashed image is the "
+              f"{build_name(bin_is_int2(bitfile_path))} build.")
+        return False
     if device7 == expected:
-        print(f"Device is now running 0x{expected:07x}.")
+        print(f"Device is now running 0x{expected:07x} ({build_name(bin_is_int2(bitfile_path))} build).")
         return True
     print(f"WARNING: device hash 0x{device7:07x} does not match "
           f"flashed image 0x{expected:07x}.")
@@ -525,6 +531,15 @@ def device_is_int2():
     if hw_info in (0, 0xFFFFFFFF):
         return False
     return bool((hw_info >> 20) & 1)
+
+
+def bin_is_int2(bitfile_path):
+    """True for update_<hash>_int2.bin, the 128-lane (INT2) image."""
+    return os.path.basename(bitfile_path).endswith(INT2_BIN_SUFFIX)
+
+
+def build_name(int2):
+    return "INT2 (128-lane)" if int2 else "64-lane"
 
 
 def find_repo_bin_hash(int2=False):
@@ -649,6 +664,12 @@ if __name__ == "__main__":
         if expected is None:
             sys.exit(1)
         device7 = (user_read32(DEVICE_HASH_ADDR) >> 4) & 0xFFFFFFF
+        # update_<hash>.bin and update_<hash>_int2.bin carry the same hash, so
+        # the build (64 lanes or INT2) must match too.
+        if device7 == expected and device_is_int2() != bin_is_int2(args.is_current):
+            print(f"Device runs 0x{device7:07x} as the {build_name(device_is_int2())} build, "
+                  f"image is the {build_name(bin_is_int2(args.is_current))} build - update required.")
+            sys.exit(1)
         if device7 == expected:
             print(f"Device already runs 0x{expected:07x} - up to date.")
             sys.exit(0)
