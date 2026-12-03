@@ -85,12 +85,17 @@ from alpamayo2_edge_cpu_reference import (  # host oracle + weight loading; no h
     AIP, EXP, LM, PROJ, STAT_KEYS, VIS, Alpamayo2EdgeRef, KVCache, cos_sim, resolve_model_dir, snr_db, synthetic_inputs,
 )
 
-with open(os.path.join(_HERE, "alpamayo2_edge_config.json")) as _f:
+# A2E_CONFIG: a variant of this model (models/alpamini) runs this file's emitters on its own config.
+with open(os.environ.get("A2E_CONFIG") or os.path.join(_HERE, "alpamayo2_edge_config.json")) as _f:
     CFG = json.load(_f)
 
 V = CFG["vision"]
 VH, VN, VD, VDP = V["hidden_size"], V["num_heads"], V["head_dim"], V["head_dim_padded"]
 VI, VIP, VDEPTH, PATCH_DIM = V["intermediate_size"], V["intermediate_size_padded"], V["num_layers"], V["patch_dim"]
+# o_proj's input width: a matmul needs K in whole 64-lane blocks. 16 heads x 72 = 1152 already is;
+# a tower pruned to 12 heads (864) pads to 896 with zero weight columns over lanes nothing writes
+# (the same trick as the MLP's 4304 -> 4352).
+VOW = -(-VN * VD // 64) * 64
 C = CFG["connector"]
 PJ_IN, PJ_HID, PJ_OUT, MERGE2 = C["input_size"], C["hidden_size"], C["output_size"], C["pixel_shuffle_scale_factor"] ** 2
 T, X = CFG["lm"], CFG["action_expert"]
@@ -187,7 +192,7 @@ def _pad_seq(n):
 ATTN = ("scale", "score", "pv")     # what "attn" stands for
 # The vision MLP runs as VMLP fc1 / fc2 pairs over a quarter of the hidden lanes each: a matmul
 # with a wide input loses throughput (--probe, one fc2 of 720 rows: K 4352 88% of peak, 4 x 1088 95%).
-VMLP = 4
+VMLP = next(p for p in (4, 5, 6, 3, 2, 1) if VIP % (p * 64) == 0)       # 4352 -> 4 x 1088; 3200 -> 5 x 640
 
 
 class Eng:
@@ -442,8 +447,8 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
 
         # Strassen layers: the 7 weight combinations replace the plain weight unless some image has a
         # row count the level cannot split (those rows then run the plain matmul).
-        Lv = {"o": st_level(VN * VD, VH) if "v.o" in ST_OPS else 0, "fc2": st_level(VIP, VH) if "v.fc2" in ST_OPS else 0}
-        self.v_st = [(max(gh * gw for gh, gw in shapes), K, VH, Lv[op]) for op, K in (("o", VN * VD), ("fc2", VIP)) if Lv[op]]
+        Lv = {"o": st_level(VOW, VH) if "v.o" in ST_OPS else 0, "fc2": st_level(VIP, VH) if "v.fc2" in ST_OPS else 0}
+        self.v_st = [(max(gh * gw for gh, gw in shapes), K, VH, Lv[op]) for op, K in (("o", VOW), ("fc2", VIP)) if Lv[op]]
         self.pj_level = st_level(PJ_HID, PJ_OUT) if "pj.fc2" in ST_OPS else 0
         if self.pj_level:                           # the projector shares the vision scratch (one "SV" set per engine)
             self.v_st.append((PJ_ST_ROWS, PJ_HID, PJ_OUT, self.pj_level))
@@ -460,6 +465,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
             # V has no bias on the device: softmax rows sum to 1, so P.(V + b_v) = P.V + b_v, and
             # b_v goes through o_proj as a constant -> part of the o_proj bias.
             o_b = w[a + "out_proj.bias"] + w[a + "out_proj.weight"] @ w[a + "v_proj.bias"]
+            w_o = cols(w[a + "out_proj.weight"], VOW)
             Lo, Lf = (Lv["o"], Lv["fc2"]) if st_on(li) else (0, 0)
             parts = 1 if Lf else VMLP                   # Strassen takes fc2 whole
             self.vw["layers"].append({
@@ -467,19 +473,27 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
                 "q": st(w[a + "q_proj.weight"] * q_scale), "q_b": st(w[a + "q_proj.bias"] * q_scale),
                 "k": st(w[a + "k_proj.weight"]), "k_b": st(w[a + "k_proj.bias"]),
                 "v": st(w[a + "v_proj.weight"]),
-                "o": st(w[a + "out_proj.weight"]) if plain("o") or not Lo else None, "o_b": st(o_b),
-                "st_o": self._st_node(w[a + "out_proj.weight"], o_b, Lo, "SV"),
+                "o": st(w_o) if plain("o") or not Lo else None, "o_b": st(o_b),
+                "st_o": self._st_node(w_o, o_b, Lo, "SV"),
                 "st_fc2": self._st_node(cols(w[p + "mlp.fc2.weight"], VIP), w[p + "mlp.fc2.bias"], Lf, "SV"),
                 "ln2_w": st(w[p + "layer_norm2.weight"]), "ln2_b": st(w[p + "layer_norm2.bias"]),
                 "fc1": st(rows(w[p + "mlp.fc1.weight"], VIP)), "fc1_b": st(rows(w[p + "mlp.fc1.bias"], VIP)),
                 "fc2": split(cols(w[p + "mlp.fc2.weight"], VIP), parts) if plain("fc2") or not Lf else None, "fc2_b": st(w[p + "mlp.fc2.bias"]),
                 "mlp_parts": parts,
             })
+            if p + "adapter.adapter_down.weight" in w:      # a parallel adapter on the block (alpamini): see _encoder_steps
+                d = p + "adapter.adapter_"
+                assert w[d + "down.weight"].shape[0] % UE_VECTOR_SIZE == 0, "adapter rank must be whole 64-lane blocks"
+                self.vw["layers"][-1]["ad"] = {
+                    "rank": w[d + "down.weight"].shape[0],
+                    "ln_w": st(w[d + "norm.weight"]), "ln_b": st(w[d + "norm.bias"]),
+                    "down": st(w[d + "down.weight"]), "down_b": st(w[d + "down.bias"]),
+                    "up": st(w[d + "up.weight"]), "up_b": st(w[d + "up.bias"])}
         # Learned 16x16 position grid, resized per shape on the host (a constant of the shape).
         for gh, gw in shapes:
             pos = ref.vision_pos_embed(torch.tensor([[1, gh, gw]])).float().cpu()
             self.vw["pos"][(gh, gw)] = st(rows(pos, _pad_seq(gh * gw)))
-        note = "".join(f", Strassen level {L} on {'o_proj' if K == VN * VD else 'fc2' if K == VIP else 'projector fc2'}" for _, K, _, L in self.v_st)
+        note = "".join(f", Strassen level {L} on {'o_proj' if K == VOW else 'fc2' if K == VIP else 'projector fc2'}" for _, K, _, L in self.v_st)
         print(f"vision weights stored (bf16{note}): params DRAM {self.get_params_dram_usage() / 2**20:.0f} MB")
 
     # ---------------------------------------------------------------- vision: tensors
@@ -508,7 +522,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
         for name in ("Q", "K", "Q_HM", "K_HM"):
             self._palloc(name, NM * VN * VDP)
         self._palloc("VV_T", VN * VD * NM)              # V^T of every head: [VN*72, N], head h = rows [72h, 72h + 72)
-        self._palloc("ATTN", NM * VN * VD)
+        self._palloc("ATTN", NM * VOW)                  # [N, VOW]: lanes past VN*72 stay zero
         self._palloc("ATTN_SCRATCH", NM * NM + NM * VDP)
         self._st_scratch("SV", self.v_st)
         self.mask = {}
@@ -630,12 +644,12 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
                 last = h == VN - 1
                 add(f"{L}.attn_h{h}", lambda h=h: self._attention_head(
                     E, n, N, b["Q_HM"] + h * head_bytes, b["K_HM"] + h * head_bytes, b["VV_T"] + h * VD * N * BPE,
-                    self.mask[key], b["ATTN"] + h * VD * BPE, out_row_stride=VN * VD),
-                    b["ATTN"] if last else None, (n, VN * VD) if last else None)
-            o_mm = lambda rows, a, o, la=la: self._mm(E, rows, VN * VD, VH, a, la["o"], o, la["o_b"])
+                    self.mask[key], b["ATTN"] + h * VD * BPE, out_row_stride=VOW),
+                    b["ATTN"] if last else None, (n, VOW) if last else None)
+            o_mm = lambda rows, a, o, la=la: self._mm(E, rows, VOW, VH, a, la["o"], o, la["o_b"])
             fc2_mm = lambda rows, a, o, la=la: self._mm(E, rows, VIP, VH, a, la["fc2"][0], o, la["fc2_b"])
             if la["st_o"]:
-                o_mm = lambda rows, a, o, la=la, f=o_mm: self._st_rows(E, rows, VN * VD, VH, a, la["st_o"], o, f)
+                o_mm = lambda rows, a, o, la=la, f=o_mm: self._st_rows(E, rows, VOW, VH, a, la["st_o"], o, f)
             if la["st_fc2"]:
                 fc2_mm = lambda rows, a, o, la=la, f=fc2_mm: self._st_rows(E, rows, VIP, VH, a, la["st_fc2"], o, f)
             add(f"{L}.o_proj", lambda f=o_mm: f(n, b["ATTN"], b["O_PROJ"]), b["O_PROJ"], (n, VH))
@@ -664,8 +678,24 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
 
             add(f"{L}.fc1", fc1, b["MLP"], (n, KP))
             add(f"{L}.fc2", fc2, b["MLP_OUT"], (n, VH))
-            add(f"{L}.out", lambda h_out=h_out: eltwise_add_core_dram(
-                ue, size=n * VH, A_DRAM_ADDR=b["RESID"], B_DRAM_ADDR=b["MLP_OUT"], OUTPUT_DRAM_ADDR=h_out),
+            ad, tail = la.get("ad"), b["MLP_OUT"]
+            if ad:
+                # Parallel adapter: block output += up(gelu(down(LayerNorm(block input)))). The buffers
+                # are the ones the block is done with: NORM (norm, then the sum), MLP (the rank-wide
+                # hidden rows), O_PROJ (the adapter's output).
+                add(f"{L}.ad_norm", lambda h_in=h_in, ad=ad: ue.layer_norm_core_dram(
+                    M=n, N=VH, A_DRAM_ADDR=h_in, OUTPUT_DRAM_ADDR=b["NORM"],
+                    GAMMA_DRAM_ADDR=ad["ln_w"], BETA_DRAM_ADDR=ad["ln_b"]), b["NORM"], (n, VH))
+                add(f"{L}.ad_down", lambda ad=ad: self._mm(E, n, VH, ad["rank"], b["NORM"], ad["down"], b["MLP"],
+                                                         ad["down_b"], gelu=True), b["MLP"], (n, ad["rank"]))
+                add(f"{L}.ad_up", lambda ad=ad: self._mm(E, n, ad["rank"], VH, b["MLP"], ad["up"], b["O_PROJ"], ad["up_b"]),
+                    b["O_PROJ"], (n, VH))
+                add(f"{L}.ad_add", lambda: eltwise_add_core_dram(
+                    ue, size=n * VH, A_DRAM_ADDR=b["MLP_OUT"], B_DRAM_ADDR=b["O_PROJ"], OUTPUT_DRAM_ADDR=b["NORM"]),
+                    b["NORM"], (n, VH))
+                tail = b["NORM"]
+            add(f"{L}.out", lambda h_out=h_out, tail=tail: eltwise_add_core_dram(
+                ue, size=n * VH, A_DRAM_ADDR=b["RESID"], B_DRAM_ADDR=tail, OUTPUT_DRAM_ADDR=h_out),
                 h_out, (n, VH))
         final = b["IO_A"] if VDEPTH % 2 == 0 else b["IO_B"]
         add("post_norm", lambda: ue.layer_norm_core_dram(
@@ -701,7 +731,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
             return "perm"
         if tail.startswith("attn"):
             return "attn"
-        return "elt" if tail == "out" else "mm"
+        return "elt" if tail in ("out", "ad_add") else "mm"
 
     def _emit_image(self, E, i, only=None):
         """only (profiling): emit just the ops of one kind -- "io" | "norm" | "mm" | "perm" | "attn" | "elt"."""
@@ -1412,8 +1442,9 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
 
     # ---------------------------------------------------------------- LM: compile
 
-    def lm_compile(self, image_runs, max_new):
-        """image_runs: [(prompt row, first image-embed row, count)] of the image placeholders."""
+    def lm_compile(self, image_runs, max_new, decode=True):
+        """image_runs: [(prompt row, first image-embed row, count)] of the image placeholders.
+        decode=False: no token-by-token decode programs (alpamini's one-shot reasoning pass)."""
         b, S, CAP = self.buf, self.S, self.KV_CAP
         t0 = time.time()
 
@@ -1449,16 +1480,18 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
             self._round(body)
         self._compile("build_vt", build_vt, parallel=True)
 
-        ops, x = self._stack_ops("D", 1, LH, self.lw["layers"], b["ROPE_CUR"], self.CUR, CAP, b["MASK_DEC"])
-        ops.append(("D.norm", ("row",), lambda E, r0, n, c0, cn, x=x: E.ue.rms_norm_core_dram(
-            M=1, N=LH, A_DRAM_ADDR=x, OUTPUT_DRAM_ADDR=b["HID"], GAMMA_DRAM_ADDR=self.lw["norm"], gpr_M_reg=E.r_M),
-            b["HID"], (1, LH)))
-        ops.append(("D.head", ("mm", VOCAB), lambda E, r0, n, c0, cn: self._mmw(
-            E, 1, LH, cn, b["HID"], self._wshard(self.lw["head"], LH, c0), b["LOGITS"] + c0 * BPE), b["LOGITS"], (1, VOCAB)))
-        self._compile("decode", lambda ops=ops: self._emit_ops(ops, 1, "cols"), parallel=True)
-        self.stage_ops = {"decode": (ops, 1)}
+        self.stage_ops = {}
+        if decode:
+            ops, x = self._stack_ops("D", 1, LH, self.lw["layers"], b["ROPE_CUR"], self.CUR, CAP, b["MASK_DEC"])
+            ops.append(("D.norm", ("row",), lambda E, r0, n, c0, cn, x=x: E.ue.rms_norm_core_dram(
+                M=1, N=LH, A_DRAM_ADDR=x, OUTPUT_DRAM_ADDR=b["HID"], GAMMA_DRAM_ADDR=self.lw["norm"], gpr_M_reg=E.r_M),
+                b["HID"], (1, LH)))
+            ops.append(("D.head", ("mm", VOCAB), lambda E, r0, n, c0, cn: self._mmw(
+                E, 1, LH, cn, b["HID"], self._wshard(self.lw["head"], LH, c0), b["LOGITS"] + c0 * BPE), b["LOGITS"], (1, VOCAB)))
+            self._compile("decode", lambda ops=ops: self._emit_ops(ops, 1, "cols"), parallel=True)
+            self.stage_ops["decode"] = (ops, 1)
 
-        for slot in range(self.P, self.P + 1 + max_new):      # CUR slot -> the token's real slot, by KV head
+        for slot in range(self.P, self.P + 1 + max_new) if decode else ():      # CUR slot -> the token's real slot, by KV head
             def append(slot=slot):
                 def body(E):
                     self._prime_rows(E, 1)
