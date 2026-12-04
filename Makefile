@@ -32,7 +32,7 @@ run: user_dma_core
 	sudo ./user_dma_core
 
 rescan:
-	./rescan_xilinx.sh
+	fpga/rescan_xilinx.sh
 
 # Program FPGA with bit file
 # Usage: make program FPGA_TARGET=<target> [BITFILE=<path_to_bit_file>]
@@ -45,24 +45,24 @@ program:
 		echo "Error: Bit file not found: $(BITFILE)"; \
 		exit 1; \
 	fi
-	@$(LOCK_ALL) bash -c 'set -o pipefail; vivado -mode batch -nolog -nojournal -source program_fpga.tcl -tclargs $(BITFILE) $(TARGET) 2>&1 | grep -v "^#" && ./rescan_xilinx.sh'
+	@$(LOCK_ALL) bash -c 'set -o pipefail; vivado -mode batch -nolog -nojournal -source fpga/program_fpga.tcl -tclargs $(BITFILE) $(TARGET) 2>&1 | grep -v "^#" && fpga/rescan_xilinx.sh'
 
 # Optional BITFILE= for program_flash: custom bitstream path (default from Vivado build)
 program_flash:
-	@$(LOCK_ALL) bash -c 'set -o pipefail; vivado -mode batch -source program_flash.tcl -tclargs $(TARGET) $(if $(BITFILE),BITFILE=$(BITFILE),) 2>&1 | grep -v "^#"'
+	@$(LOCK_ALL) bash -c 'set -o pipefail; vivado -mode batch -source fpga/program_flash.tcl -tclargs $(TARGET) $(if $(BITFILE),BITFILE=$(BITFILE),) 2>&1 | grep -v "^#"'
 
-# Reboot the FPGA from its configuration flash over JTAG (boot_from_flash.tcl
+# Reboot the FPGA from its configuration flash over JTAG (fpga/boot_from_flash.tcl
 # picks the device by TARGET's part), then rescan PCIe. Sources Vivado's
 # settings64.sh first when vivado is not on PATH (override VIVADO_SETTINGS=).
 VIVADO_SETTINGS ?= /opt/tools/Xilinx/Vivado/2024.2/settings64.sh
 reboot_from_flash:
-	@$(LOCK_ALL) bash -c 'set -o pipefail; if ! command -v vivado >/dev/null; then [ -r "$(VIVADO_SETTINGS)" ] || { echo "Error: vivado not on PATH and $(VIVADO_SETTINGS) not found; pass VIVADO_SETTINGS=<path to settings64.sh>"; exit 1; }; source "$(VIVADO_SETTINGS)"; fi; vivado -mode batch -nolog -nojournal -source boot_from_flash.tcl -tclargs $(TARGET) 2>&1 | grep -v "^#" && ./rescan_xilinx.sh'
+	@$(LOCK_ALL) bash -c 'set -o pipefail; if ! command -v vivado >/dev/null; then [ -r "$(VIVADO_SETTINGS)" ] || { echo "Error: vivado not on PATH and $(VIVADO_SETTINGS) not found; pass VIVADO_SETTINGS=<path to settings64.sh>"; exit 1; }; source "$(VIVADO_SETTINGS)"; fi; vivado -mode batch -nolog -nojournal -source fpga/boot_from_flash.tcl -tclargs $(TARGET) 2>&1 | grep -v "^#" && fpga/rescan_xilinx.sh'
 
 # Read-only by default. PROGRAM=1 permanently burns the AES key and flashes BIN.
 # Extra selectors/options: PROVISION_ARGS='--target <serial> --dna <hex> --boot'
 .PHONY: kintex7_efuse_flash
 kintex7_efuse_flash:
-	@$(LOCK_ALL) python3 ./provision_kintex7.py "$(BINFILE)" $(if $(NKY_FILE),--key "$(NKY_FILE)",) $(if $(filter 1,$(PROGRAM)),--program,--check) $(PROVISION_ARGS)
+	@$(LOCK_ALL) python3 fpga/provision_kintex7.py "$(BINFILE)" $(if $(NKY_FILE),--key "$(NKY_FILE)",) $(if $(filter 1,$(PROGRAM)),--program,--check) $(PROVISION_ARGS)
 
 # Download artifact from GH Actions, extract bitstream from XSA, program FPGA
 # Usage: make program_with_artifact GITHUB_RUN_ID=123456789 [TARGET=alveo]

@@ -5,13 +5,15 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
-import provision_kintex7 as provision
-
-
 ROOT = Path(__file__).resolve().parents[1]
+FPGA = ROOT / "fpga"
+sys.path.insert(0, str(FPGA))
+
+import provision_kintex7 as provision  # noqa: E402
 
 
 def image(ctl=0x80000040, payload_words=4):
@@ -52,7 +54,7 @@ class Inputs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "encrypted.bin"
             path.write_bytes(image())
-            result = subprocess.run(["python3", str(ROOT / "provision_kintex7.py"), str(path),
+            result = subprocess.run(["python3", str(FPGA / "provision_kintex7.py"), str(path),
                                      "--program", "--vivado", "/nonexistent/vivado"],
                                     capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
@@ -162,7 +164,7 @@ class HardwareFlow(unittest.TestCase):
             (path / "mock.tcl").write_text(MOCK)
             (path / "image.bin").write_bytes(image())
             (path / "key.nky").write_text("synthetic fixture")
-            env = dict(os.environ, SCENARIO=scenario, BACKEND=str(ROOT / "provision_kintex7.tcl"),
+            env = dict(os.environ, SCENARIO=scenario, BACKEND=str(FPGA / "provision_kintex7.tcl"),
                        K7_MODE=mode, K7_TARGET="", K7_DEVICE="", K7_DNA="", K7_SERVER="localhost:3121", K7_BOOT="0")
             env.update({f"K7_{key}": value for key, value in options.items()})
             result = subprocess.run(["tclsh", "mock.tcl"], cwd=path, env=env,
