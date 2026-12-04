@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="black-logo-with-text.png" alt="Apex Compute" width="300">
+  <img src="docs/black-logo-with-text.png" alt="Apex Compute" width="300">
 </p>
 
 <p align="center">
@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <a href="#"><img src="board_pic.jpg" alt="FPGA Board" width="500"></a><br>
+  <a href="#"><img src="docs/board_pic.jpg" alt="FPGA Board" width="500"></a><br>
   <a href="https://buy.stripe.com/14AeV66zxdxD1Fz6b1ds402">&#128722; Purchase FPGA Board with Unified Engine IP Block for $79</a><br>
   Includes ongoing hardware design updates so you always have the latest architecture.
 </p>
@@ -285,20 +285,20 @@ python3 models/gemma3/gemma3_test.py --prompt "your prompt"
 The hardware image this code expects is the `update_<hash>.bin` in the repo root; tagged releases and their images are on the [Releases page](https://github.com/apex-compute/unified-engine/releases). At startup the software reads the FPGA version register and checks it against that hash (the `assert hw_version == 0x<hash>` in `user_dma_core.py`, stamped by each sync from andromeda); on a mismatch it stops and tells you which bin to flash.
 
 ```
-./update_fpga.sh
+./fpga/update_fpga.sh
 ```
 
-One command does the whole update, no PC reboot or power cycle. With no arguments it picks up the `update_<hash>.bin` in the repo root (or `update_<hash>_int2.bin`, the 128-lane INT2 image of the same commit, when the FPGA already runs an INT2 image), checks the running version first and exits immediately if the FPGA is already up to date; otherwise it programs and verifies the flash, warm-boots the FPGA from the new image (ICAPE2 IPROG) via `update_flash.py`, hot-rescans the PCIe bus (`./rescan_xilinx.sh`, which asks for sudo — the one step that needs root), then reads the FPGA version back and prints `UPDATE SUCCESSFUL` when it matches the bin.
+One command does the whole update, no PC reboot or power cycle. With no arguments it picks up the `update_<hash>.bin` in the repo root (or `update_<hash>_int2.bin`, the 128-lane INT2 image of the same commit, when the FPGA already runs an INT2 image), checks the running version first and exits immediately if the FPGA is already up to date; otherwise it programs and verifies the flash, warm-boots the FPGA from the new image (ICAPE2 IPROG) via `fpga/update_flash.py`, hot-rescans the PCIe bus (`fpga/rescan_xilinx.sh`, which asks for sudo — the one step that needs root), then reads the FPGA version back and prints `UPDATE SUCCESSFUL` when it matches the bin.
 
 If the image currently running predates the warm-boot block, the flash is still written but there is nothing to warm boot into: the script says so, tells you to cold reboot once, and stops before the PCIe rescan (exit code 3). After that one cold boot every update is reboot-free.
 
 Options:
 
 ```
-./update_fpga.sh --bin update_<hash>.bin     # explicit image (or pass it positionally)
-./update_fpga.sh --check                     # device ID + running FPGA hash vs the repo bin
-./update_fpga.sh --boot                      # no reflash: warm boot from flash, rescan
-./update_fpga.sh --force                     # reflash even if already up to date
+./fpga/update_fpga.sh --bin update_<hash>.bin     # explicit image (or pass it positionally)
+./fpga/update_fpga.sh --check                     # device ID + running FPGA hash vs the repo bin
+./fpga/update_fpga.sh --boot                      # no reflash: warm boot from flash, rescan
+./fpga/update_fpga.sh --force                     # reflash even if already up to date
 ```
 
 ### Files synced from andromeda
@@ -309,27 +309,27 @@ You can still fix a synced file here. The overnight andromeda CI back-syncs such
 
 ### Kintex-7 encrypted BIN + eFUSE provisioning over JTAG
 
-[`provision_kintex7.py`](provision_kintex7.py) handles the unified-engine
+[`fpga/provision_kintex7.py`](fpga/provision_kintex7.py) handles the unified-engine
 **XC7K480T + MT28GU512 BPI-x16, 64 MiB** board. Source Vivado's
 `settings64.sh` first; Python 3.8+ and Vivado Hardware Manager are required.
 It works independently of the PCIe/XDMA device numbering.
 
 ```bash
 # Inventory all cables and devices; no programming.
-python3 provision_kintex7.py --list
+python3 fpga/provision_kintex7.py --list
 
 # Read-only preflight (also the default without --check).
-python3 provision_kintex7.py encrypted.bin --key /secure/andromeda_wrapper.nky --check
+python3 fpga/provision_kintex7.py encrypted.bin --key /secure/andromeda_wrapper.nky --check
 
 # Permanently burn the key, protect it, then erase/program/verify BPI flash.
-python3 provision_kintex7.py encrypted.bin --key /secure/andromeda_wrapper.nky --program
+python3 fpga/provision_kintex7.py encrypted.bin --key /secure/andromeda_wrapper.nky --program
 
 # Optional: pin the cable/device/DNA printed by --list or --check, and boot.
-python3 provision_kintex7.py encrypted.bin --key /secure/andromeda_wrapper.nky \
+python3 fpga/provision_kintex7.py encrypted.bin --key /secure/andromeda_wrapper.nky \
   --target CABLE_SERIAL --device xc7k480t_0 --dna DEVICE_DNA --program --boot
 
 # Subsequent updates: use an image encrypted for the already-fused key.
-python3 provision_kintex7.py encrypted.bin --flash-only --boot
+python3 fpga/provision_kintex7.py encrypted.bin --flash-only --boot
 
 # Make equivalent: omit PROGRAM=1 for the read-only check.
 make kintex7_efuse_flash BINFILE=encrypted.bin NKY_FILE=/secure/andromeda_wrapper.nky PROGRAM=1
@@ -464,7 +464,7 @@ All benchmarks were collected on RTL running on a Kintex UltraScale+ FPGA in rea
 
 ### Benchmark Datasheet
 
-<a href="benchmark_datasheet.pdf">📄 Download Benchmark Datasheet (PDF)</a>
+<a href="docs/benchmark_datasheet.pdf">📄 Download Benchmark Datasheet (PDF)</a>
 
 | Specification | Value |
 |---|---|
@@ -563,12 +563,12 @@ def memory_efficient_attention(q, k, v, attn_bias=None):
 ```
 
 <p align="center">
-  <img src="graph_bias_False.png" alt="Flash attention benchmark (bias off)" width="80%"><br>
+  <img src="docs/graph_bias_False.png" alt="Flash attention benchmark (bias off)" width="80%"><br>
   <em>Flash attention benchmark — bias off</em>
 </p>
 
 <p align="center">
-  <img src="graph_bias_True.png" alt="Flash attention benchmark (bias on)" width="80%"><br>
+  <img src="docs/graph_bias_True.png" alt="Flash attention benchmark (bias on)" width="80%"><br>
   <em>Flash attention benchmark — bias on</em>
 </p>
 
@@ -608,6 +608,6 @@ The example below demonstrates splitting a 256×2048 @ 2048×1024 matrix multipl
 Because the two partitions have unequal workloads, the smaller partition finishes before the larger one. A hardware **synchronization flag** is used to hold the faster engine until both are complete before proceeding to the next stage. The trace visualization below shows this synchronization in action — the idle gap on Engine 1 is where it waits for Engine 0 to finish.
 
 <p align="center">
-  <img src="trace_vis.png" alt="Trace buffer visualization of tensor-parallel matrix multiplication with synchronization" width="90%"><br>
+  <img src="docs/trace_vis.png" alt="Trace buffer visualization of tensor-parallel matrix multiplication with synchronization" width="90%"><br>
   <em>Trace buffer visualization — 256×2048 @ 2048×1024 split across two engines with hardware synchronization</em>
 </p>

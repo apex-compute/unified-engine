@@ -11,7 +11,7 @@ are imported from user_hw_test, which is import-safe: its suite runs only under
 `if __name__ == "__main__"`.
 
 Usage:
-    python multi_engine_hw_test.py [--dev xdma0] [--device kintex7]
+    python tests/multi_engine_hw_test.py [--dev xdma0] [--device kintex7]
 """
 
 import argparse
@@ -20,6 +20,11 @@ import math
 import os
 import sys
 import time
+
+# This script lives in tests/; the hardware library is in the repo root.
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
 import torch
 

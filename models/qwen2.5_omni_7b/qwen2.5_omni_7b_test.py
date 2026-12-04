@@ -100,7 +100,7 @@ def _silence_talker_token_id_warnings() -> None:
 _silence_talker_token_id_warnings()
 
 import user_dma_core
-from program_heartbeat import board_precheck
+from models.program_heartbeat import board_precheck
 from multi_engine_shard import (MultiEngineScheduler, dram_interleaved,
                                 require_multicore_dram, tiled_window_bases)
 from user_dma_core import UnifiedEngine, set_dma_device

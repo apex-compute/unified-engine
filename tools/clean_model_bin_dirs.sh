@@ -5,13 +5,14 @@
 # its program image by default (--run-from-bin replays it).
 #
 # Usage:
-#   ./clean_model_bin_dirs.sh           # delete
-#   ./clean_model_bin_dirs.sh --dry-run # list what would be deleted
+#   ./tools/clean_model_bin_dirs.sh           # delete
+#   ./tools/clean_model_bin_dirs.sh --dry-run # list what would be deleted
 
 set -uo pipefail
 
+# This script lives in tools/; the model dirs are under the repo root.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
+cd "$SCRIPT_DIR/.."
 
 DRY_RUN=0
 [[ "${1:-}" == "--dry-run" ]] && DRY_RUN=1

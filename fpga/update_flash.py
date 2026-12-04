@@ -454,7 +454,7 @@ def rescan_after_warm_boot():
         return True
     except Exception as e:
         print(f"PCIe rescan failed ({e}).")
-        print("Rescan manually: ./rescan_xilinx.sh")
+        print("Rescan manually: fpga/rescan_xilinx.sh")
         return False
 
 
@@ -549,8 +549,9 @@ def find_repo_bin_hash(int2=False):
     update_<hash>_int2.bin, the 128-lane (INT2) image of the same commit.
     int2 selects which of the two is returned."""
     import glob
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    pattern = os.path.join(script_dir, "update_*.bin")
+    # This script lives in fpga/; the images are in the repo root.
+    repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    pattern = os.path.join(repo_dir, "update_*.bin")
     matches = [m for m in glob.glob(pattern)
                if os.path.basename(m).startswith("update_")
                and os.path.basename(m).endswith(INT2_BIN_SUFFIX) == bool(int2)]
@@ -696,7 +697,7 @@ if __name__ == "__main__":
             sys.exit(1)
         if args.no_rescan:
             print("IPROG triggered. Rescan the PCIe bus after ~8s "
-                  "(./rescan_xilinx.sh), then check with --verify-image / --check.")
+                  "(fpga/rescan_xilinx.sh), then check with --verify-image / --check.")
             sys.exit(0)
         rescan_after_warm_boot()
         read_device_hash()
@@ -739,7 +740,7 @@ if __name__ == "__main__":
 
     if args.no_rescan:
         print("IPROG triggered. Rescan the PCIe bus after ~8s "
-              "(./rescan_xilinx.sh), then check with --verify-image.")
+              "(fpga/rescan_xilinx.sh), then check with --verify-image.")
     else:
         rescan_after_warm_boot()
         confirm_new_image(args.bitfile)

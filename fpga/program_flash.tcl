@@ -19,7 +19,9 @@ puts "Target: $target"
 
 # Get script directory and set paths
 set SCRIPT_DIR [file dirname [file normalize [info script]]]
-set MCS_FILE [file join $SCRIPT_DIR "${target}.mcs"]
+# This script lives in fpga/; paths below are relative to the repo root.
+set REPO_DIR [file dirname $SCRIPT_DIR]
+set MCS_FILE [file join $REPO_DIR "${target}.mcs"]
 
 # Bitstream path: use BITFILE= if provided, else default path
 # Default: andromeda/Vivado/{TARGET}/{TARGET}.runs/impl_1/andromeda_wrapper.bit
@@ -27,7 +29,7 @@ if { $custom_bitfile != "" } {
     set BITSTREAM_FILE $custom_bitfile
     puts "Using custom bitfile: $BITSTREAM_FILE"
 } else {
-    set BITSTREAM_FILE [file join $SCRIPT_DIR ".." "Vivado" $target "${target}.runs" "impl_1" "andromeda_wrapper.bit"]
+    set BITSTREAM_FILE [file join $REPO_DIR ".." "Vivado" $target "${target}.runs" "impl_1" "andromeda_wrapper.bit"]
     set BITSTREAM_FILE [file normalize $BITSTREAM_FILE]
 }
 

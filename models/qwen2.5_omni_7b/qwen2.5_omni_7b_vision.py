@@ -36,7 +36,7 @@ import torch
 import torch.nn.functional as F
 
 import user_dma_core
-from program_heartbeat import program_heartbeat
+from models.program_heartbeat import program_heartbeat
 from user_dma_core import (
     DMA_DEVICE_C2H, DMA_DEVICE_H2C, INSTRUCTION_SIZE_BYTES, TYPE, UE_MODE, UE_VECTOR_SIZE,
     URAM_NEAR_FULL_ELEMENTS)

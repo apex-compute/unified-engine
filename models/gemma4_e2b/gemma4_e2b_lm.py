@@ -24,7 +24,7 @@ import torch
 import torch.nn.functional as F
 import multi_engine_shard as mes
 import user_dma_core
-from program_heartbeat import program_heartbeat
+from models.program_heartbeat import program_heartbeat
 from user_dma_core import (
     DMA_DEVICE_H2C, DRAM_INSTRUCTION_ADDR, TYPE, UE_FMAX_CONTEXT_SIZE,
     UE_VECTOR_SIZE, UE_ARGMAX_INDEX, URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS,

@@ -1,5 +1,4 @@
-# Simple TCL script to program FPGA with bit file
-# Usage: vivado -mode batch -nolog -nojournal -source program_fpga.tcl -tclargs <bit_file_path> [target_name]
+# Simple TCL script to boot FPGA from flash
 
 # Suppress comment output and command echoing
 set tcl_interactive 0
@@ -7,42 +6,25 @@ if {[info command set_echo] != ""} {
     set_echo off
 }
 
-# Expecting: <bit_file> [target_name]
-if {[llength $argv] < 1} {
-    puts "Error: Missing bit file argument"
-    puts "Usage: vivado -mode batch -nolog -nojournal -source program_fpga.tcl -tclargs <bit_file_path> [target_name]"
-    exit 1
-}
-
-set bit_file [lindex $argv 0]
-set target_name ""
-if {[llength $argv] >= 2} {
-    set target_name [lindex $argv 1]
-}
-
-# Check if bit file exists
-if {![file exists $bit_file]} {
-    puts "Error: Bit file not found: $bit_file"
-    exit 1
-}
+open_hw_manager
+connect_hw_server -allow_non_jtag
 
 # Map the Makefile TARGET to the Silicon Part string
+set target_name ""
+if {[llength $argv] >= 1} {
+    set target_name [lindex $argv 0]
+}
+
 set part_map(kintex7) "xc7k480t"
+set part_map(kintex7_closed_timing) "xc7k480t"
+set part_map(kintex7_systolic) "xc7k480t"
 set part_map(alveo) "xcu50_u55n"
 set part_map(rk) "xcku5p"
+set part_map(puzhi) "xcku5p"
 
-puts "Opening hardware manager..."
-open_hw_manager
-
-puts "Connecting to hardware server..."
-# Try to connect to existing server, if it fails, start server
-if {[catch {connect_hw_server -url localhost:3121}]} {
-    puts "Connection failed, starting hardware server..."
-    start_hw_server
-    connect_hw_server -url localhost:3121
-}
-puts "Connected to hardware server"
-
+# Enumerate devices on every hw_target (same approach as program_fpga.tcl).
+# A bare open_hw_target only attaches to the default target and misses devices
+# on other cables / scan chains.
 puts "Scanning all hardware targets for devices..."
 set all_hw_devices {}
 set device_to_target_map {}
@@ -53,13 +35,10 @@ foreach target $all_targets {
         puts "Warning: Could not open target $target: $err"
         continue
     }
-    
-    set devices [get_hw_devices]
-    foreach device $devices {
+    foreach device [get_hw_devices] {
         lappend all_hw_devices $device
         dict set device_to_target_map $device $target
     }
-    
     close_hw_target
 }
 
@@ -70,7 +49,7 @@ foreach device $all_hw_devices {
 }
 
 if {$device_count == 0} {
-    puts "Error: No hardware devices found"
+    puts "Error: No hardware devices found."
     disconnect_hw_server
     close_hw_manager
     exit 1
@@ -80,18 +59,21 @@ set selected_device ""
 set selected_target ""
 
 if {$device_count == 1} {
-    # Only one device, use it
     set selected_device [lindex $all_hw_devices 0]
     set selected_target [dict get $device_to_target_map $selected_device]
-    open_hw_target $selected_target
+    if {[catch {open_hw_target $selected_target} err]} {
+        puts "Error: Could not open hardware target $selected_target: $err"
+        disconnect_hw_server
+        close_hw_manager
+        exit 1
+    }
     current_hw_device $selected_device
     puts "Using device: $selected_device (only one device available)"
 } else {
-    # Multiple devices, try to find matching one if target_name is specified
     if {$target_name != "" && [info exists part_map($target_name)]} {
         set search_part $part_map($target_name)
         puts "Multiple devices found, searching for matching part: $search_part (TARGET=$target_name)..."
-        
+
         set found 0
         foreach device $all_hw_devices {
             set target [dict get $device_to_target_map $device]
@@ -107,20 +89,28 @@ if {$device_count == 1} {
             }
             close_hw_target
         }
-        
+
         if {!$found} {
-            # No match found, use the last device
             set selected_device [lindex $all_hw_devices end]
             set selected_target [dict get $device_to_target_map $selected_device]
-            open_hw_target $selected_target
+            if {[catch {open_hw_target $selected_target} err]} {
+                puts "Error: Could not open hardware target $selected_target: $err"
+                disconnect_hw_server
+                close_hw_manager
+                exit 1
+            }
             current_hw_device $selected_device
             puts "No matching device found, using last device: $selected_device"
         }
     } else {
-        # No target specified or target not in part_map, use the last device
         set selected_device [lindex $all_hw_devices end]
         set selected_target [dict get $device_to_target_map $selected_device]
-        open_hw_target $selected_target
+        if {[catch {open_hw_target $selected_target} err]} {
+            puts "Error: Could not open hardware target $selected_target: $err"
+            disconnect_hw_server
+            close_hw_manager
+            exit 1
+        }
         current_hw_device $selected_device
         if {$target_name != ""} {
             puts "TARGET '$target_name' not in part_map, using last device: $selected_device"
@@ -130,43 +120,17 @@ if {$device_count == 1} {
     }
 }
 
-# Print part info and expected target info
-set actual_part [get_property PART $selected_device]
-puts "Using device: $selected_device"
-puts "Actual part: $actual_part"
-
-if {$target_name != ""} {
-    puts "Expected TARGET: $target_name"
-    if {[info exists part_map($target_name)]} {
-        puts "Expected part for TARGET=$target_name: $part_map($target_name)"
-    } else {
-        puts "Note: TARGET '$target_name' is not in part_map"
-    }
-}
-
-# Program the found device
-puts "Setting bit file: $bit_file"
-set_property PROGRAM.FILE $bit_file [current_hw_device]
-
-puts "Programming device..."
-program_hw_devices [current_hw_device]
-
-if {$target_name != ""} {
-    puts "Programming $target_name successful!"
-} else {
-    puts "Programming successful!"
-}
+refresh_hw_device -update_hw_probes false $selected_device
+boot_hw_device $selected_device
 
 close_hw_target
 disconnect_hw_server
 close_hw_manager
 
-puts "Done!"
-
-# Clean up vivado journal and log files
-set script_dir [file dirname [file normalize [info script]]]
+# Clean up vivado journal and log files (Vivado writes them to the working
+# directory, the repo root when run through the Makefile)
 foreach pattern {vivado*.jou vivado*.log} {
-    foreach f [glob -nocomplain -directory $script_dir $pattern] {
+    foreach f [glob -nocomplain -directory [pwd] $pattern] {
         file delete -force $f
     }
 }

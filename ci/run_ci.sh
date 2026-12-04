@@ -7,30 +7,31 @@
 # corrupt/mask later results.
 #
 # Usage:
-#   ./run_ci.sh                   # full suite (stops on first failure)
-#   ./run_ci.sh --only gpt2 swin  # restrict the model round to these names
-#   ./run_ci.sh --pi05-first      # pi05 first, and the model round BEFORE the HW
+#   ./ci/run_ci.sh                   # full suite (stops on first failure)
+#   ./ci/run_ci.sh --only gpt2 swin  # restrict the model round to these names
+#   ./ci/run_ci.sh --pi05-first      # pi05 first, and the model round BEFORE the HW
 #                                  # op tests (used by the nightly full run)
-#   ./run_ci.sh --shuffle         # one round, models in a seeded random order
+#   ./ci/run_ci.sh --shuffle         # one round, models in a seeded random order
 #                                  # (seed = SHUFFLE_SEED env or today's YYYYMMDD),
 #                                  # every model run even after a failure; used by
 #                                  # the nightly full run
-#   ./run_ci.sh --shuffle-pass    # after the compile round, re-run every model
+#   ./ci/run_ci.sh --shuffle-pass    # after the compile round, re-run every model
 #                                  # FROM ITS CACHED BIN (--run-from-bin) in a seeded
 #                                  # random order
 #                                  # (seed = SHUFFLE_SEED env or today's YYYYMMDD),
 #                                  # not stopping on failure, with auto-triage that
 #                                  # classifies each failure as BIN-RELOAD /
 #                                  # CONTAMINATION (prev->model) / FLAKY
-#   ./run_ci.sh --engines N       # model round on N engines (1..board cores; 'max',
+#   ./ci/run_ci.sh --engines N       # model round on N engines (1..board cores; 'max',
 #                                  # the default, uses every core HW_INFO reports).
 #                                  # user_hw_test.py is not affected.
 # Flags combine in any order; --only must come last (it takes the remaining names).
 
 set -uo pipefail
 
+# This script lives in ci/; the suite runs from the repo root.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
+cd "$SCRIPT_DIR/.."
 
 # --pi05-first: hoist pi05 to the front of the model round AND run that round
 # BEFORE user_hw_test.py, so a night run gets its pi05 verdict in ~2 minutes
@@ -98,7 +99,7 @@ run_shuffle_pass() {
     echo
     echo "############################################################"
     echo "# $STEP/$STEP_TOTAL  model_auto_test.py — run-from-bin, shuffled order (seed $seed)"
-    echo "#       (reproduce with: SHUFFLE_SEED=$seed ./run_ci.sh --shuffle-pass)"
+    echo "#       (reproduce with: SHUFFLE_SEED=$seed ./ci/run_ci.sh --shuffle-pass)"
     echo "############################################################"
     cp -f model_auto_test_results.txt model_auto_test_results_pass1.txt 2>/dev/null || true
     python model_auto_test.py "${ONLY_ARGS[@]}" --engines "$ENGINES" --run-from-bin --shuffle-seed "$seed" --continue-on-fail --triage
