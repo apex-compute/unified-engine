@@ -3,12 +3,12 @@ CFLAGS = -Wall -O2 -g
 
 all: user_dma_core
 
-user_dma_core: user_dma_core.c
+user_dma_core: tools/user_dma_core.c
 	$(CC) $(CFLAGS) -o $@ $<
 
 # Compiled program images need no cleaning: every model script recompiles its
 # program by default and only replays the one on disk with --run-from-bin.
-# clean_model_bin_dirs.sh still drops whole model caches (weights included).
+# tools/clean_model_bin_dirs.sh still drops whole model caches (weights included).
 clean:
 	rm -f user_dma_core
 
@@ -155,7 +155,7 @@ _MT_NEW_MODELS := mobilesam locateanything_3b parakeet mobilenetv2_224 mobilenet
 model_test_new:
 	@for m in $(_MT_NEW_MODELS); do \
 		echo "--- Randomizing DRAM before $$m ---"; \
-		python randomize_dram.py; \
+		python tools/randomize_dram.py; \
 		echo "--- Running $$m ---"; \
 		python model_auto_test.py --only $$m; \
 	done

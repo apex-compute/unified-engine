@@ -16,7 +16,8 @@ import sys
 
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# This script lives in tools/; the hardware library is in the repo root.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import user_dma_core
 from user_dma_core import (
     DMA_DEVICE_H2C,

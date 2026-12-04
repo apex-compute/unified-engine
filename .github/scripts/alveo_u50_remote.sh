@@ -57,8 +57,8 @@ fi
 
 export DMA_DEV=xdma0          # p2: U50 on xdma0, kintex7 on xdma1
 
-echo "[alveo_u50] ./run_ci.sh ${RUN_CI_ARGS[*]}"
-./run_ci.sh "${RUN_CI_ARGS[@]}"
+echo "[alveo_u50] ./ci/run_ci.sh ${RUN_CI_ARGS[*]}"
+./ci/run_ci.sh "${RUN_CI_ARGS[@]}"
 RC=$?
 
 for f in model_auto_test_results.txt model_auto_test_results_pass1.txt \

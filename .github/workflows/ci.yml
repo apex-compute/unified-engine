@@ -159,7 +159,7 @@ jobs:
           [[ "$IN_BOARD" != alveo_u50 ]] && KINTEX7=true
           [[ "$IN_BOARD" != kintex7 ]] && ALVEO=true
           echo "[ci] board=$IN_BOARD engines=$IN_ENGINES scope: $SCOPE"
-          echo "[ci] ./run_ci.sh ${ARGS[*]}"
+          echo "[ci] ./ci/run_ci.sh ${ARGS[*]}"
           {
             echo "kintex7=$KINTEX7"
             echo "alveo_u50=$ALVEO"
@@ -202,7 +202,7 @@ jobs:
           # run_ci.log: the conv model verdicts (user_hw_test.py prints them, its
           # summary file has no pass/fail column) for the model table in the summary.
           set -o pipefail
-          ./run_ci.sh "${ARGS[@]}" 2>&1 | tee run_ci.log
+          ./ci/run_ci.sh "${ARGS[@]}" 2>&1 | tee run_ci.log
 
       - name: Collect the Alveo U50 leg
         if: ${{ always() && steps.cfg.outputs.alveo_u50 == 'true' }}
