@@ -14,8 +14,19 @@ those runs under ``pcie_lock.py all -- CMD``: it waits until every XDMA board
 them when it ends. No board run can start in between, and none is running when
 the bus goes away.
 
+KEEP THE BOARD UNDER TEST. ``all --keep BOARD --pidfile FILE`` drops every
+other board when CMD succeeds, but hands BOARD's lock to a detached holder
+process (its PID goes to FILE) without letting go of it, so nothing can slip
+onto the board between the rescan and the test. ``hold BOARD --pidfile FILE``
+takes one board the same way, without a rescan. Run the test with
+``UE_DEVICE_LOCK_HELD_<BOARD>=$(cat FILE)`` and it uses the held board; ``release
+FILE...`` ends the holders. A holder that is never released exits after
+``--max-hold`` seconds (default six hours).
+
 Usage:
-    python3 pcie_lock.py all [--wait SECONDS] -- CMD [ARG...]
+    python3 pcie_lock.py all [--wait SECONDS] [--keep BOARD --pidfile FILE] -- CMD [ARG...]
+    python3 pcie_lock.py hold [--wait SECONDS] --pidfile FILE BOARD
+    python3 pcie_lock.py release PIDFILE...
     python3 pcie_lock.py status
 
 A script that must always run under ``all`` locks itself (rescan_xilinx.sh):
@@ -39,6 +50,7 @@ import fcntl
 import getpass
 import glob
 import os
+import re
 import subprocess
 import sys
 import time
@@ -52,7 +64,8 @@ INHERIT_ENV_PREFIX = "UE_DEVICE_LOCK_HELD_"
 # that locks itself (rescan_xilinx.sh) knows it already runs under the lock.
 ALL_HOLDER_ENV = "PCIE_LOCK_ALL_HOLDER"
 WAIT_ENV = "UE_DEVICE_LOCK_WAIT"
-WAIT_SECONDS = 600.0      # 10 minutes
+WAIT_SECONDS = 3600.0     # 1 hour
+MAX_HOLD_SECONDS = 6 * 3600.0   # a detached holder nobody released
 POLL_SECONDS = 2.0
 REPORT_SECONDS = 60.0     # how often to say who we are waiting on
 
@@ -203,11 +216,14 @@ def boards() -> list[str]:
 
     The live nodes, plus every board that has a lock file: a board that has
     dropped off the bus has no node but may still have a run holding its lock.
+    Only ``xdma<N>`` lock files count: other tools' files that happen to start
+    with ``pcie_dev_xdma`` (``pcie_dev_xdmaciid7113.lock`` on vertigo) are no
+    board, and a rescan must not wait for them.
     """
     names = {os.path.basename(p)[:-len("_user")] for p in glob.glob("/dev/xdma*_user")}
     names |= {os.path.basename(p)[len("pcie_dev_"):-len(".lock")]
               for p in glob.glob(os.path.join(LOCK_DIR, "pcie_dev_xdma*.lock"))}
-    return sorted(names)
+    return sorted(n for n in names if re.fullmatch(r"xdma[0-9]+", n))
 
 
 def acquire_all(wait_seconds: Optional[float] = None) -> dict[str, int]:
@@ -234,6 +250,98 @@ def acquire_all(wait_seconds: Optional[float] = None) -> dict[str, int]:
     return held
 
 
+def detach(board: str, fd: int, pidfile: str,
+           max_hold: float = MAX_HOLD_SECONDS) -> int:
+    """Hand ``board``'s held lock ``fd`` to a detached process; return its PID.
+
+    The holder shares the open file description, so the flock never lapses on
+    the way. This process then closes its copy WITHOUT LOCK_UN, which would
+    release the lock for the holder too. The holder keeps the board until it is
+    killed (``release``) or ``max_hold`` seconds pass; it has no stdio, so an
+    ssh session that started it can end.
+    """
+    read_end, write_end = os.pipe()
+    child = os.fork()
+    if child == 0:
+        try:
+            os.close(read_end)
+            os.setsid()
+            if os.fork():
+                os._exit(0)          # the holder is not the caller's child
+            null = os.open(os.devnull, os.O_RDWR)
+            for std in (0, 1, 2):
+                os.dup2(null, std)
+            low, high = sorted((fd, write_end))
+            os.closerange(3, low)
+            os.closerange(low + 1, high)
+            os.closerange(high + 1, 4096)
+            me = os.getpid()
+            try:
+                os.ftruncate(fd, 0)
+                os.pwrite(fd, (f"pid={me} user={getpass.getuser()} "
+                               f"host={os.uname().nodename} cmd=pcie_lock.py "
+                               f"holding {board} for: {' '.join(sys.argv)}\n").encode(), 0)
+            except OSError:
+                pass
+            os.write(write_end, f"{me}\n".encode())
+            os.close(write_end)
+            time.sleep(max_hold)
+        finally:
+            os._exit(0)
+    os.close(write_end)
+    os.waitpid(child, 0)
+    data = os.read(read_end, 64)
+    os.close(read_end)
+    os.close(fd)                     # no LOCK_UN: the holder keeps the lock
+    if not data.strip():
+        raise RuntimeError(f"the holder for {board} did not start")
+    pid = int(data)
+    tmp = f"{pidfile}.tmp{os.getpid()}"
+    with open(tmp, "w") as out:
+        out.write(f"{pid}\n")
+    os.replace(tmp, pidfile)
+    return pid
+
+
+def release_holders(pidfiles: list[str]) -> int:
+    """End the holders named in ``pidfiles``; missing files are fine."""
+    for pidfile in pidfiles:
+        try:
+            with open(pidfile) as src:
+                pid = int(src.read().strip())
+        except (OSError, ValueError):
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as src:
+                ours = b"pcie_lock" in src.read()
+        except OSError:
+            ours = False             # already gone
+        if ours:
+            try:
+                os.kill(pid, 15)
+                print(f"[device-lock] released the board held by pid {pid}", flush=True)
+            except OSError:
+                pass
+        try:
+            os.unlink(pidfile)
+        except OSError:
+            pass
+    return 0
+
+
+def _keep(board: str, fd: Optional[int], pidfile: str, wait_seconds: Optional[float]) -> None:
+    """Detach a holder for ``board``: its fd from ``all``, or a fresh lock."""
+    if fd is None and inherited_holder(board) is not None:
+        print(f"[device-lock] {board} is held by an ancestor; not detaching a holder",
+              flush=True)
+        return
+    if fd is None:
+        fd = acquire(board, wait_seconds)
+    pid = detach(board, fd, pidfile)
+    print(f"[device-lock] holding {board} for the test (holder pid {pid}, {pidfile})",
+          flush=True)
+
+
 def _status() -> int:
     for board in boards():
         path = lock_path(board)
@@ -254,18 +362,43 @@ def _status() -> int:
 
 
 def main(argv: list[str]) -> int:
+    usage = __doc__.split("Usage:\n")[1].split("\n\n")[0]
     if argv[:1] == ["status"]:
         return _status()
-    if argv[:1] != ["all"]:
-        print(__doc__.split("\n\n")[3], file=sys.stderr)
+    if argv[:1] == ["release"]:
+        return release_holders(argv[1:])
+    if argv[:1] not in (["all"], ["hold"]):
+        print("Usage:\n" + usage, file=sys.stderr)
         return 2
-    argv = argv[1:]
+    mode, argv = argv[0], argv[1:]
     wait_seconds = None
-    if argv[:1] == ["--wait"] and len(argv) >= 2:
-        wait_seconds = float(argv[1])
+    keep = pidfile = None
+    while argv[:1] in (["--wait"], ["--keep"], ["--pidfile"]) and len(argv) >= 2:
+        if argv[0] == "--wait":
+            wait_seconds = float(argv[1])
+        elif argv[0] == "--keep":
+            keep = argv[1]
+        else:
+            pidfile = argv[1]
         argv = argv[2:]
-    if argv[:1] != ["--"] or len(argv) < 2:
-        print("usage: pcie_lock.py all [--wait SECONDS] -- CMD [ARG...]", file=sys.stderr)
+
+    if mode == "hold":
+        if len(argv) != 1 or not pidfile:
+            print("usage: pcie_lock.py hold [--wait SECONDS] --pidfile FILE BOARD",
+                  file=sys.stderr)
+            return 2
+        if disabled():
+            return 0
+        try:
+            _keep(argv[0], None, pidfile, wait_seconds)
+        except RuntimeError as error:
+            print(f"[device-lock] not holding {argv[0]}: {error}", file=sys.stderr)
+            return 75
+        return 0
+
+    if argv[:1] != ["--"] or len(argv) < 2 or bool(keep) != bool(pidfile):
+        print("usage: pcie_lock.py all [--wait SECONDS] [--keep BOARD --pidfile FILE] "
+              "-- CMD [ARG...]", file=sys.stderr)
         return 2
     command = argv[1:]
     if disabled():
@@ -280,8 +413,19 @@ def main(argv: list[str]) -> int:
           f"{names}", flush=True)
     os.environ[ALL_HOLDER_ENV] = str(os.getpid())
     try:
-        return subprocess.call(command)
+        rc = subprocess.call(command)
+        if rc == 0 and keep:
+            # The other boards are still held, so taking ``keep`` fresh (a board
+            # that had neither a node nor a lock file before the rescan) cannot
+            # race anything.
+            try:
+                _keep(keep, held.pop(keep, None), pidfile, wait_seconds)
+            except RuntimeError as error:
+                print(f"[device-lock] not holding {keep}: {error}", file=sys.stderr)
+                return 75
+        return rc
     finally:
+        os.environ.pop(ALL_HOLDER_ENV, None)
         for board, fd in held.items():
             release(board, fd)
 
