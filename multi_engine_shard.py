@@ -452,13 +452,17 @@ KU5P_MODEL_WINDOW_BYTES = 320 << 20  # 288 MiB for weights, 16 MiB each for ISA 
 KINTEX7_BOARD_CORES = 2                     # HW_INFO signature of the kintex7 images
 ALVEO_BOARD_CORES = 8                       # HW_INFO signature of the U50 image
 ALVEO_U55C_BOARD_CORES = 12                 # HW_INFO signature of the U55C image
+# (cores, GiB) of the reduced-engine U50 images (alveo_dual_core,
+# alveo_quad_core): same interleaved 8 GiB HBM as the 8-engine image.
+ALVEO_U50_REDUCED_PROFILES = {(2, 8), (4, 8)}
 
 
 def dram_interleaved() -> bool:
     """True when the board interleaves DRAM over all its memory controllers.
 
-    The U50, U55C and Kintex-7 (4 GiB) images interleave every address over
-    all controllers in hardware (#1441), so any contiguous range of a few
+    The U50 (8, 4 or 2 engines), U55C and Kintex-7 (4 GiB) images interleave
+    every address over all controllers in hardware (#1441), so any contiguous
+    range of a few
     granules already uses all of them and where an engine's data sits does not
     change its bandwidth. Their multi-core maps are therefore plain sequential
     windows. Only older Kintex-7 images reporting less than 4 GiB are not.
@@ -468,6 +472,8 @@ def dram_interleaved() -> bool:
         user_dma_core.configure_clock_from_hardware()
     cores = user_dma_core.ANDROMEDA_CORE_COUNT
     if cores in (ALVEO_BOARD_CORES, ALVEO_U55C_BOARD_CORES):
+        return True
+    if (cores, user_dma_core.AVAILABLE_DRAM_SIZE_GB) in ALVEO_U50_REDUCED_PROFILES:
         return True
     if cores == KINTEX7_BOARD_CORES:
         return user_dma_core.AVAILABLE_DRAM_SIZE_GB >= 4
@@ -556,6 +562,8 @@ def board_private_windows(num_engines: int,
                              images retain 256 MiB from DRAM_START_ADDR.
       8 cores   alveo U50    interleaved HBM: 512 MiB per core, one after
       12 cores  alveo U55C   another from 0.
+      4 / 2 cores + 8 GiB    alveo_quad_core / alveo_dual_core U50: same
+                             interleaved HBM map as the 8-core U50.
 
     Any other core count raises: a window map guessed for hardware nobody has
     measured is worse than no map at all.
@@ -599,7 +607,8 @@ def board_private_windows(num_engines: int,
             f"no multi-core DRAM map for a {cores}-core board (HW_INFO reports "
             f"{gib} GB). The maps here are per board: "
             f"{KINTEX7_BOARD_CORES} cores = kintex7, {ALVEO_BOARD_CORES} = "
-            f"Alveo U50, {ALVEO_U55C_BOARD_CORES} = Alveo U55C.")
+            f"Alveo U50, {ALVEO_U55C_BOARD_CORES} = Alveo U55C, 2 or 4 cores "
+            f"with 8 GB = reduced-engine Alveo U50.")
 
     _validate_windows(windows, gib, is_hbm=gib >= 4)
     _require_reserve_clear(windows, reserve, f"{cores}-core board")
@@ -691,7 +700,7 @@ def model_multicore_layout(num_engines: int, model_bytes: int = 2 << 30,
         dram_base = user_dma_core.DRAM_START_ADDR
         window_bytes = KU5P_MODEL_WINDOW_BYTES
     elif (cores, gib) not in {(KINTEX7_BOARD_CORES, 4), (ALVEO_BOARD_CORES, 8),
-                              (ALVEO_U55C_BOARD_CORES, 16)}:
+                              (ALVEO_U55C_BOARD_CORES, 16)} | ALVEO_U50_REDUCED_PROFILES:
         raise ValueError(f"no multi-core model map for {cores} cores / {gib} GiB")
     if not 1 <= num_engines <= cores:
         raise ValueError(f"num_engines must be 1..{cores}, got {num_engines}")
