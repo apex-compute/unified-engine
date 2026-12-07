@@ -5,6 +5,13 @@ model/program image when the backend is created, upload one packed input,
 start one resident program, and read one contiguous bundle of detection heads.
 Every intermediate tensor stays in accelerator DRAM and every graph primitive
 is emitted into the same HALT-terminated instruction stream.
+
+With ``engines > 1`` the same graph is emitted as one primary program plus
+N-1 worker programs (``whole_graph_engines``): each op's work items are split
+across the engines inside one master/worker round, worker programs and
+per-engine scratch live in the worker arena above the TENSOR arena, and the
+transport becomes one input, one primary kick plus N-1 worker starts, one
+readback. ``engines == 1`` emits the original program unchanged.
 """
 
 from __future__ import annotations
@@ -25,6 +32,7 @@ from models.engine_geometry import validate_64_lane_artifact
 import yolov5_winograd
 import yolo_attention
 import yolo_channel_ops
+import whole_graph_engines as wge
 
 
 PRECOMPILED_ABI = "andromeda-yolov5-whole-graph-v1"
@@ -255,6 +263,23 @@ class _WholeGraphEngine(user_dma_core.UnifiedEngine):
 
     def read_reg32(self, _address: int) -> int:
         return 0
+
+
+class _WorkerEmitter(_WholeGraphEngine):
+    """Offline worker engine: ``MultiEngineScheduler.finalize`` hands its
+    program here instead of DMAing it, so the compile stays device-free."""
+
+    def __init__(self, program_address: int):
+        super().__init__(program_address)
+        self.written_program = None
+        self.written_address = None
+
+    def write_captured_instructions_to_dram(self, start_addr: int = 0) -> int:
+        self.pad_capture_to_64b_boundary()
+        blob = b"".join(inst.get_bytes() for inst in self.capture_buffer)
+        self.written_program = blob
+        self.written_address = int(start_addr)
+        return len(blob)
 
 
 def _layout_for_conv(shape: Sequence[int]) -> _PackedMap:
@@ -622,7 +647,9 @@ def _scatter_conv_tile(engine: _WholeGraphEngine, destination: _PackedMap,
 
 
 def _emit_conv(engine: _WholeGraphEngine, plan: dict,
-               zero_address: int) -> None:
+               zero_address: int, select=None) -> None:
+    """``select(chunk_index, tile_index)`` keeps a subset of the work (one
+    engine's share); ``None`` emits everything in the original order."""
     operation = plan["operation"]
     source, destination = plan["source"], plan["destination"]
     stride, pad, dilation = (int(operation[key])
@@ -632,9 +659,13 @@ def _emit_conv(engine: _WholeGraphEngine, plan: dict,
     ct = (plan["convolution_c"] + user_dma_core.UE_VECTOR_SIZE - 1) \
         // user_dma_core.UE_VECTOR_SIZE
     taps = plan["kernel_h"] * plan["kernel_w"] * ct
-    for chunk in plan["chunks"]:
+    for chunk_index, chunk in enumerate(plan["chunks"]):
         oc0 = chunk["oc0"]
         for start, stop, th, tw, _win_h, win_w in plan["groups"]:
+            tiles = [plan["tiles"][index] for index in range(start, stop)
+                     if select is None or select(chunk_index, index)]
+            if not tiles:
+                continue
             if plan["use_gather"]:
                 scale_count = plan["oc_chunk"] * plan["gather_chunks"]
             else:
@@ -644,7 +675,7 @@ def _emit_conv(engine: _WholeGraphEngine, plan: dict,
             if chunk["bias_address"] is not None:
                 engine.accelerator_memory_to_bias_sram(
                     chunk["bias_address"], plan["oc_chunk"])
-            for tile in plan["tiles"][start:stop]:
+            for tile in tiles:
                 _stage_conv_window(engine, source, tile, pad, zero_address)
                 engine.start_queue_for_conv2d_operation(
                     act_sram_start_addr=0,
@@ -661,6 +692,45 @@ def _emit_conv(engine: _WholeGraphEngine, plan: dict,
                     weight_reuse=True)
                 _scatter_conv_tile(
                     engine, destination, tile, oc0, plan["oc_chunk"])
+
+
+def shard_conv(group, plan: dict, emit) -> None:
+    """Split one conv plan's (output-channel chunk x tile) work across engines.
+
+    ``emit(engine, engine_index, select)`` emits the share ``select(chunk,
+    tile)`` picks. Chunks that are whole 64-channel vectors write whole 128-byte
+    lines, so the flat chunk-major list is split (fat convs fall apart into
+    output-channel strips, wide ones into tile-row blocks, both weighted by tile
+    area). A narrower chunk (OC32) would share each line with its neighbour
+    chunk, so those plans are split by tile only and one engine writes every
+    chunk of a pixel. Weights stay shared; every engine reads the input map,
+    halo rows included, which the previous op's round already completed.
+    """
+    tiles = plan["tiles"]
+    count = len(tiles)
+    areas = [int(tile[2]) * int(tile[3]) for tile in tiles]
+    if plan["oc_chunk"] % user_dma_core.UE_VECTOR_SIZE == 0:
+        chunks = len(plan["chunks"])
+
+        def run(engine, engine_index, items):
+            lo, hi = items.start, items.stop
+            emit(engine, engine_index,
+                 lambda chunk, tile: lo <= chunk * count + tile < hi)
+        group.parallel(chunks * count, run, areas * chunks)
+        return
+
+    def run_tiles(engine, engine_index, items):
+        lo, hi = items.start, items.stop
+        emit(engine, engine_index, lambda _chunk, tile: lo <= tile < hi)
+    group.parallel(count, run_tiles, areas)
+
+
+def _shard_native_conv(group, plan: dict, zero_address: int) -> None:
+    if group.single:
+        _emit_conv(group.primary, plan, zero_address)
+        return
+    shard_conv(group, plan, lambda engine, _index, select: _emit_conv(
+        engine, plan, zero_address, select))
 
 
 def _maxpool_rows(operation: dict, source: _PackedMap):
@@ -691,15 +761,21 @@ def _maxpool_rows(operation: dict, source: _PackedMap):
 
 def _emit_maxpool(engine: _WholeGraphEngine, operation: dict,
                   source: _PackedMap, destination: _PackedMap,
-                  neg_inf_address: int) -> None:
+                  neg_inf_address: int, select=None) -> None:
+    """``select`` (a range over the channel-tile-major (tile, row block) items)
+    keeps one engine's share; ``None`` emits every item."""
     (kernel, stride, pad, w_pad, out_h, out_w,
      rows, starts) = _maxpool_rows(operation, source)
     if (out_h, out_w) != destination.logical_shape[1:]:
         raise RuntimeError(f"{operation['name']}: max-pool shape differs")
     window_h = (rows - 1) * stride + kernel
     window_bytes = window_h * w_pad * _LINE_BYTES
+    item = -1
     for channel_tile in range(source.channel_tiles):
         for output_y in starts:
+            item += 1
+            if select is not None and item not in select:
+                continue
             engine.accelerator_memory_to_sram(
                 neg_inf_address, 0, 0, memcpy_length_bytes=window_bytes)
             padded_y0 = output_y * stride
@@ -731,96 +807,212 @@ def _emit_maxpool(engine: _WholeGraphEngine, operation: dict,
                 jump=destination.channel_tiles * _LINE_BYTES)
 
 
-def _emit_upsample(engine: _WholeGraphEngine, source: _PackedMap,
-                   destination: _PackedMap, scratch_address: int) -> None:
+def _shard_maxpool(group, operation: dict, source: _PackedMap,
+                   destination: _PackedMap, neg_inf_address: int) -> None:
+    """Max-pool split by (channel tile, output row block). The last row block may
+    overlap its predecessor; both writers store identical values."""
+    if group.single:
+        _emit_maxpool(group.primary, operation, source, destination,
+                      neg_inf_address)
+        return
+    starts = _maxpool_rows(operation, source)[-1]
+    group.parallel(
+        source.channel_tiles * len(starts),
+        lambda engine, _index, items: _emit_maxpool(
+            engine, operation, source, destination, neg_inf_address, items))
+
+
+def _upsample_rounds(source: _PackedMap, destination: _PackedMap,
+                     scratch_address: int, engines: int = 1) -> list[tuple]:
+    """Every DMA round of the 2x upsample, in emission order:
+    ``(kind, src, dst, take, chunk, jump)``. Vertical rounds write the shared
+    scratch map that horizontal rounds read. With ``engines > 1`` rounds are
+    capped so each pass splits into at least ``engines`` rounds."""
     out_h, out_w, _ct, passes = user_dma_core.plan_nn_upsample_2x(
         source.height, source.width, source.physical_channels)
     if (out_h, out_w) != destination.logical_shape[1:]:
         raise RuntimeError("upsample planner/output shape differs")
     source_of = {"in": source.address, "tmp": scratch_address}
+    rounds = []
     for item in passes:
         src = source_of[item["src"]]
         dst = scratch_address if item["kind"] == "v" else destination.address
         chunk, jump = int(item["chunk_bytes"]), int(item["jump_bytes"])
         if chunk > user_dma_core.URAM_NEAR_FULL_SIZE:
             raise RuntimeError("upsample row exceeds the URAM staging budget")
-        round_bytes = (user_dma_core.URAM_NEAR_FULL_SIZE // chunk) * chunk
+        per_round = user_dma_core.URAM_NEAR_FULL_SIZE // chunk
+        if engines > 1:
+            per_round = max(1, min(per_round, -(-int(item["rows"]) // engines)))
+        round_bytes = per_round * chunk
         done_bytes = 0
         chunks_done = 0
         while done_bytes < item["total_bytes"]:
             take = min(round_bytes, item["total_bytes"] - done_bytes)
-            engine.accelerator_memory_to_sram(
-                src + done_bytes, 0, 0, memcpy_length_bytes=take)
-            base = dst + item["dst_off"] + chunks_done * jump
-            _copy_contiguous_or_strided_write(
-                engine, sram=0, destination=base, total=take,
-                chunk=chunk, jump=jump)
+            rounds.append((item["kind"], src + done_bytes,
+                           dst + item["dst_off"] + chunks_done * jump,
+                           take, chunk, jump))
             done_bytes += take
             chunks_done += take // chunk
+    return rounds
+
+
+def _emit_upsample(engine: _WholeGraphEngine, source: _PackedMap,
+                   destination: _PackedMap, scratch_address: int,
+                   select=None, rounds=None) -> None:
+    if rounds is None:
+        rounds = _upsample_rounds(source, destination, scratch_address)
+    for index, (_kind, src, base, take, chunk, jump) in enumerate(rounds):
+        if select is not None and index not in select:
+            continue
+        engine.accelerator_memory_to_sram(
+            src, 0, 0, memcpy_length_bytes=take)
+        _copy_contiguous_or_strided_write(
+            engine, sram=0, destination=base, total=take,
+            chunk=chunk, jump=jump)
+
+
+def _shard_upsample(group, source: _PackedMap, destination: _PackedMap,
+                    scratch_address: int) -> None:
+    """Vertical rounds (into the shared scratch map) in one round of the
+    rendezvous, horizontal rounds (out of it) in the next."""
+    if group.single:
+        _emit_upsample(group.primary, source, destination, scratch_address)
+        return
+    rounds = _upsample_rounds(source, destination, scratch_address,
+                              group.num_engines)
+    for kind in ("v", "h"):
+        indexes = [index for index, item in enumerate(rounds) if item[0] == kind]
+        group.parallel(
+            len(indexes),
+            lambda engine, _index, items, indexes=indexes: _emit_upsample(
+                engine, source, destination, scratch_address,
+                select={indexes[item] for item in items}, rounds=rounds),
+            [rounds[index][3] for index in indexes])
+
+
+def _add_round_lines(left: _PackedMap, engines: int = 1) -> int:
+    round_lines = min(user_dma_core.URAM_NEAR_FULL_SIZE // _LINE_BYTES, 4096)
+    if engines > 1:
+        total_lines = left.size_bytes // _LINE_BYTES
+        round_lines = max(1, min(round_lines, -(-total_lines // engines)))
+    return round_lines
 
 
 def _emit_add(engine: _WholeGraphEngine, left: _PackedMap,
-              right: _PackedMap, destination: _PackedMap) -> None:
+              right: _PackedMap, destination: _PackedMap,
+              select=None, round_lines: int | None = None) -> None:
     if (left.physical_channels != right.physical_channels
             or left.logical_shape != right.logical_shape
             or left.channel_map != right.channel_map):
         raise RuntimeError("residual add operands use different packed layouts")
     total_lines = left.size_bytes // _LINE_BYTES
-    round_lines = min(user_dma_core.URAM_NEAR_FULL_SIZE // _LINE_BYTES, 4096)
+    if round_lines is None:
+        round_lines = _add_round_lines(left)
     done = 0
+    index = 0
     while done < total_lines:
         take = min(round_lines, total_lines - done)
-        offset = done * _LINE_BYTES
-        size = take * _LINE_BYTES
-        engine.accelerator_memory_to_sram(
-            left.address + offset, 0, 0, memcpy_length_bytes=size)
-        engine.accelerator_memory_to_sram(
-            right.address + offset, 0x80000, 0, memcpy_length_bytes=size)
-        engine.eltwise_add_core(
-            0, 0x80000, 0, take * user_dma_core.UE_VECTOR_SIZE)
-        engine.sram_to_accelerator_memory(
-            0, destination.address + offset, 0, memcpy_length_bytes=size)
+        if select is None or index in select:
+            offset = done * _LINE_BYTES
+            size = take * _LINE_BYTES
+            engine.accelerator_memory_to_sram(
+                left.address + offset, 0, 0, memcpy_length_bytes=size)
+            engine.accelerator_memory_to_sram(
+                right.address + offset, 0x80000, 0, memcpy_length_bytes=size)
+            engine.eltwise_add_core(
+                0, 0x80000, 0, take * user_dma_core.UE_VECTOR_SIZE)
+            engine.sram_to_accelerator_memory(
+                0, destination.address + offset, 0, memcpy_length_bytes=size)
         done += take
+        index += 1
 
 
-def _emit_concat(engine: _WholeGraphEngine, sources: Sequence[_PackedMap],
-                 destination: _PackedMap) -> None:
+def _shard_add(group, left: _PackedMap, right: _PackedMap,
+               destination: _PackedMap) -> None:
+    if group.single:
+        _emit_add(group.primary, left, right, destination)
+        return
+    round_lines = _add_round_lines(left, group.num_engines)
+    total_lines = left.size_bytes // _LINE_BYTES
+    group.parallel(
+        -(-total_lines // round_lines),
+        lambda engine, _index, items: _emit_add(
+            engine, left, right, destination, items, round_lines))
+
+
+def _concat_rounds(sources: Sequence[_PackedMap], destination: _PackedMap,
+                   engines: int = 1) -> list[tuple]:
+    """``(source, first_pixel, pixels, destination_tile_offset)`` per round."""
     pixels = destination.height * destination.width
-    destination_pixel_bytes = destination.channel_tiles * _LINE_BYTES
+    rounds = []
     destination_tile_offset = 0
     for source in sources:
         source_pixel_bytes = source.channel_tiles * _LINE_BYTES
         pixels_per_round = max(
             1, user_dma_core.URAM_NEAR_FULL_SIZE // source_pixel_bytes)
+        if engines > 1:
+            pixels_per_round = max(1, min(pixels_per_round, -(-pixels // engines)))
         done = 0
         while done < pixels:
             take = min(pixels_per_round, pixels - done)
-            total = take * source_pixel_bytes
-            engine.accelerator_memory_to_sram(
-                source.address + done * source_pixel_bytes,
-                0, 0, memcpy_length_bytes=total)
-            destination_address = destination.address + (
-                done * destination_pixel_bytes
-                + destination_tile_offset * _LINE_BYTES)
-            _copy_contiguous_or_strided_write(
-                engine, sram=0, destination=destination_address,
-                total=total, chunk=source_pixel_bytes,
-                jump=destination_pixel_bytes)
+            rounds.append((source, done, take, destination_tile_offset))
             done += take
         destination_tile_offset += source.channel_tiles
+    return rounds
 
 
-def compile_precompiled_hardware(payload: dict, *, winograd: bool = False) -> dict:
-    """Compile one fixed-address, HALT-terminated program without an FPGA."""
+def _emit_concat(engine: _WholeGraphEngine, sources: Sequence[_PackedMap],
+                 destination: _PackedMap, select=None, rounds=None) -> None:
+    destination_pixel_bytes = destination.channel_tiles * _LINE_BYTES
+    if rounds is None:
+        rounds = _concat_rounds(sources, destination)
+    for index, (source, done, take, tile_offset) in enumerate(rounds):
+        if select is not None and index not in select:
+            continue
+        source_pixel_bytes = source.channel_tiles * _LINE_BYTES
+        total = take * source_pixel_bytes
+        engine.accelerator_memory_to_sram(
+            source.address + done * source_pixel_bytes,
+            0, 0, memcpy_length_bytes=total)
+        destination_address = destination.address + (
+            done * destination_pixel_bytes + tile_offset * _LINE_BYTES)
+        _copy_contiguous_or_strided_write(
+            engine, sram=0, destination=destination_address,
+            total=total, chunk=source_pixel_bytes,
+            jump=destination_pixel_bytes)
+
+
+def _shard_concat(group, sources: Sequence[_PackedMap],
+                  destination: _PackedMap) -> None:
+    if group.single:
+        _emit_concat(group.primary, sources, destination)
+        return
+    rounds = _concat_rounds(sources, destination, group.num_engines)
+    group.parallel(
+        len(rounds),
+        lambda engine, _index, items: _emit_concat(
+            engine, sources, destination, items, rounds),
+        [take * source.channel_tiles for source, _done, take, _tile in rounds])
+
+
+def compile_precompiled_hardware(payload: dict, *, winograd: bool = False,
+                                 engines: int = 1) -> dict:
+    """Compile one fixed-address, HALT-terminated program without an FPGA.
+
+    ``engines > 1`` adds N-1 worker programs (``hardware["multi_engine"]``);
+    ``engines == 1`` returns exactly the historical single-program section.
+    """
     previous_axi_width = user_dma_core.UE_AXI_DATA_WIDTH_BITS
     user_dma_core.UE_AXI_DATA_WIDTH_BITS = PRECOMPILED_AXI_DATA_WIDTH_BITS
     try:
-        return _compile_precompiled_hardware(payload, winograd=winograd)
+        return _compile_precompiled_hardware(
+            payload, winograd=winograd, engines=engines)
     finally:
         user_dma_core.UE_AXI_DATA_WIDTH_BITS = previous_axi_width
 
 
-def _compile_precompiled_hardware(payload: dict, *, winograd: bool = False) -> dict:
+def _compile_precompiled_hardware(payload: dict, *, winograd: bool = False,
+                                  engines: int = 1) -> dict:
     (layouts, heads, head_bundle_address, head_bundle_bytes,
      scratch_address, scratch_bytes) = _build_memory_plan(payload)
     winograd_layers = []
@@ -863,36 +1055,46 @@ def _compile_precompiled_hardware(payload: dict, *, winograd: bool = False) -> d
 
     program_address = image.align(64)
     engine = _WholeGraphEngine(program_address)
+    # Worker scratch: only the Winograd D/M planes are written as private
+    # scratch (the padded input map stays shared and row-split).
+    group = wge.EngineGroup(
+        engine, engines, make_engine=_WorkerEmitter,
+        worker_scratch_bytes=yolov5_winograd.SCRATCH_BYTES if winograd_layers else 0)
     entries = []
     engine.start_capture()
+    group.begin()
     for graph_index, operation in enumerate(payload["operations"]):
         start = engine.get_capture_instruction_size_bytes()
         sources = [layouts[name] for name in operation["inputs"]]
         destination = layouts[operation["output"]]
         if operation["op"] == "conv":
             if operation["name"] in winograd_layers:
-                yolov5_winograd.emit(engine, conv_plans[operation["name"]],
-                                     scratch_address, zero_address, _ACT_TEMPLATE_BYTES)
+                yolov5_winograd.emit_sharded(
+                    group, conv_plans[operation["name"]], scratch_address,
+                    zero_address, _ACT_TEMPLATE_BYTES)
             else:
-                _emit_conv(engine, conv_plans[operation["name"]], zero_address)
+                _shard_native_conv(group, conv_plans[operation["name"]], zero_address)
         elif operation["op"] == "attention":
-            yolo_attention.emit(engine, attention_plans[operation["name"]],
-                                scratch_address, zero_address, _ACT_TEMPLATE_BYTES)
+            # Not row-local (every query reads every key): primary only.
+            group.on_primary(lambda primary, operation=operation: yolo_attention.emit(
+                primary, attention_plans[operation["name"]],
+                scratch_address, zero_address, _ACT_TEMPLATE_BYTES))
         elif operation['op'] == 'select':
-            yolo_channel_ops.emit_select(engine, operation, sources[0], destination,
-                                         zero_address, _ACT_TEMPLATE_BYTES)
+            yolo_channel_ops.shard_select(group, operation, sources[0], destination,
+                                          zero_address, _ACT_TEMPLATE_BYTES)
         elif operation['op'] == 'depthwise':
-            yolo_channel_ops.emit_depthwise(engine, depthwise_plans[operation['name']],
-                zero_address, _ACT_TEMPLATE_BYTES, emit_conv=_emit_conv)
+            yolo_channel_ops.shard_depthwise(
+                group, depthwise_plans[operation['name']], zero_address,
+                _ACT_TEMPLATE_BYTES, emit_conv=_emit_conv, shard_conv=shard_conv)
         elif operation["op"] == "maxpool":
-            _emit_maxpool(
-                engine, operation, sources[0], destination, neg_inf_address)
+            _shard_maxpool(
+                group, operation, sources[0], destination, neg_inf_address)
         elif operation["op"] == "upsample2x":
-            _emit_upsample(engine, sources[0], destination, scratch_address)
+            _shard_upsample(group, sources[0], destination, scratch_address)
         elif operation["op"] == "add":
-            _emit_add(engine, sources[0], sources[1], destination)
+            _shard_add(group, sources[0], sources[1], destination)
         elif operation["op"] == "concat":
-            _emit_concat(engine, sources, destination)
+            _shard_concat(group, sources, destination)
         else:
             raise AssertionError(operation["op"])
         stop = engine.get_capture_instruction_size_bytes()
@@ -905,6 +1107,10 @@ def _compile_precompiled_hardware(payload: dict, *, winograd: bool = False) -> d
             "program_offset": start,
             "program_size": stop - start,
         })
+    # Every worker program HALTs after its last round; the primary's HALT is
+    # its own and comes after (finalize emits nothing on the primary here, as
+    # every round closed with a join).
+    group.finish()
     engine.generate_instruction_halt()
     engine.stop_capture()
     issues = user_dma_core.check_isa_jumps(
@@ -944,6 +1150,9 @@ def _compile_precompiled_hardware(payload: dict, *, winograd: bool = False) -> d
     }
     if winograd:
         hardware["winograd_layers"] = winograd_layers
+    multi = group.manifest(program_address, len(program))
+    if multi is not None:
+        hardware["multi_engine"] = multi
     validate_precompiled_hardware(payload, hardware)
     return hardware
 
@@ -953,6 +1162,10 @@ def precompiled_manifest_sha256(hardware: dict) -> str:
     omitted = {"model_image", "model_sha256", "program_sha256"}
     descriptor = {
         key: value for key, value in hardware.items() if key not in omitted}
+    if "multi_engine" in descriptor:
+        # Worker image bytes are bound through their sha256 fields.
+        descriptor["multi_engine"] = wge.manifest_descriptor(
+            descriptor["multi_engine"])
     encoded = json.dumps(
         descriptor, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -963,6 +1176,144 @@ def _instruction_types(program: bytes) -> list[int]:
         (struct.unpack_from("<I", program, offset)[0] >> 8) & 0xF
         for offset in range(0, len(program), 32)
     ]
+
+
+def _decode_program(program: bytes) -> list[user_dma_core.Instructions]:
+    decoded = []
+    for offset in range(0, len(program), user_dma_core.INSTRUCTION_SIZE_BYTES):
+        instruction = user_dma_core.Instructions()
+        instruction.words = list(struct.unpack_from("<8I", program, offset))
+        decoded.append(instruction)
+    return decoded
+
+
+def _flag_ops(program: bytes) -> list[tuple[int, int]]:
+    """``(mode, target_engine)`` of every FLAG instruction, in order."""
+    result = []
+    for offset in range(0, len(program), 32):
+        word0, word1 = struct.unpack_from("<2I", program, offset)
+        if (word0 >> 8) & 0xF == user_dma_core.INSTRUCTION_FLAG:
+            result.append((word1 & 0xF, (word1 >> 4) & 0x7F))
+    return result
+
+
+def _require_terminal_halt(program: bytes, name: str) -> None:
+    types = _instruction_types(program)
+    halts = [index for index, value in enumerate(types)
+             if value == user_dma_core.INSTRUCTION_HALT]
+    if len(halts) != 1:
+        raise RuntimeError(f"{name} must contain exactly one HALT")
+    if user_dma_core.INSTRUCTION_SWI in types:
+        raise RuntimeError(f"{name} must not contain SWI boundaries")
+    if any(value != user_dma_core.INSTRUCTION_NOP for value in types[halts[0] + 1:]):
+        raise RuntimeError(f"{name} HALT is not terminal")
+
+
+def validate_engine_programs(multi, primary_program: bytes,
+                             primary_address: int, *, model: str = "whole-graph") -> None:
+    """Validate the multi-engine record of a whole-graph section.
+
+    ``multi is None`` (one engine) only checks that the primary carries no
+    rendezvous flags. Otherwise every worker image is checked (digest, arena
+    bounds, one terminal HALT, CONFIG payloads, jumps) and the rendezvous is
+    counted: the primary's SET/CHECK_SET/CLEAR/CHECK_CLEAR per worker and each
+    worker's CHECK_SET(0)/SET/CHECK_CLEAR(0)/CLEAR must describe the same
+    number of rounds, or the engines would deadlock.
+    """
+    primary_flags = _flag_ops(primary_program)
+    if multi is None:
+        if primary_flags:
+            raise RuntimeError(f"{model} single-engine program contains engine flags")
+        return
+    from multi_engine_shard import RENDEZVOUS_SIG
+    expected_keys = {
+        "abi", "rendezvous", "engines", "engine_base_stride", "arena_base",
+        "arena_limit", "flag_clear_address", "programs", "workers", "regions",
+        "primary_only_ops", "images"}
+    if not isinstance(multi, dict) or set(multi) != expected_keys:
+        raise RuntimeError(f"{model} multi-engine record has unknown/missing fields")
+    engines = multi["engines"]
+    if (multi["abi"] != wge.MULTI_ENGINE_ABI or multi["rendezvous"] != RENDEZVOUS_SIG
+            or not isinstance(engines, int) or not 2 <= engines <= wge.MAX_ENGINES
+            or multi["engine_base_stride"] != wge.ENGINE_BASE_STRIDE):
+        raise RuntimeError(f"{model} multi-engine ABI/engine count is invalid; rebuild the bin")
+    arena_base, arena_limit = multi["arena_base"], multi["arena_limit"]
+    if not (TENSOR_LIMIT <= arena_base < arena_limit <= wge.WORKER_ARENA_LIMIT):
+        raise RuntimeError(f"{model} worker arena overlaps the model/tensor arenas")
+    spans = []
+
+    def claim(address, size, what):
+        address, size = int(address), int(size)
+        end = address + size
+        if address % 64 or size < 0 or address < arena_base or end > arena_limit:
+            raise RuntimeError(f"{model} {what} lies outside the worker arena")
+        if any(address < old_end and old_start < end for old_start, old_end in spans):
+            raise RuntimeError(f"{model} {what} overlaps another worker region")
+        spans.append((address, end))
+
+    images = {}
+    for image in multi["images"]:
+        data = image.get("data") if isinstance(image, dict) else None
+        if (set(image) != {"address", "size", "sha256", "data"}
+                or not isinstance(data, torch.Tensor) or data.dtype != torch.uint8
+                or data.dim() != 1 or data.numel() != image["size"]):
+            raise RuntimeError(f"{model} worker image entry is invalid")
+        raw = _tensor_bytes(data)
+        if hashlib.sha256(raw).hexdigest() != image["sha256"]:
+            raise RuntimeError(f"{model} worker image digest does not match")
+        claim(image["address"], image["size"], f"image {image['address']:#x}")
+        images[int(image["address"])] = raw
+    stub = images.get(multi["flag_clear_address"])
+    if stub is None or _flag_ops(stub) != [(user_dma_core.FLAG_MODE_CLEAR, 0)]:
+        raise RuntimeError(f"{model} flag-clear stub is missing or wrong")
+    _require_terminal_halt(stub, f"{model} flag-clear stub")
+    workers = multi["workers"]
+    if (not isinstance(workers, list) or len(workers) != engines - 1
+            or [worker.get("engine") for worker in workers] != list(range(1, engines))):
+        raise RuntimeError(f"{model} worker list does not match the engine count")
+    if len(images) != engines:
+        raise RuntimeError(f"{model} needs one stub and one image per worker")
+    programs = [{"engine": 0, "address": int(primary_address),
+                 "size": len(primary_program)}]
+    rounds = primary_flags.count((user_dma_core.FLAG_MODE_SET, 0))
+    if rounds != multi["regions"]:
+        raise RuntimeError(f"{model} primary round count differs from its manifest")
+    for worker in workers:
+        index = worker["engine"]
+        if set(worker) != {"engine", "program_address", "program_size", "program_limit",
+                           "program_sha256", "scratch_address", "scratch_bytes"}:
+            raise RuntimeError(f"{model} worker {index} entry has unknown/missing fields")
+        address, size = worker["program_address"], worker["program_size"]
+        program = images.get(address)
+        if (program is None or len(program) != size or size <= 0 or size % 64
+                or address + size > worker["program_limit"]
+                or worker["program_limit"] > arena_limit
+                or hashlib.sha256(program).hexdigest() != worker["program_sha256"]):
+            raise RuntimeError(f"{model} worker {index} program range/digest is invalid")
+        if worker["scratch_bytes"]:
+            claim(worker["scratch_address"], worker["scratch_bytes"],
+                  f"worker {index} scratch")
+        name = f"{model} worker {index} program"
+        _require_terminal_halt(program, name)
+        _scan_queue_configs(program, 0, len(program))
+        issues = user_dma_core.check_isa_jumps(
+            _decode_program(program), address, name=name)
+        if issues:
+            raise RuntimeError(f"invalid {name} jumps:\n" + "\n".join(issues))
+        flags = _flag_ops(program)
+        expected = [(user_dma_core.FLAG_MODE_CHECK_SET, 0), (user_dma_core.FLAG_MODE_SET, 0),
+                    (user_dma_core.FLAG_MODE_CHECK_CLEAR, 0), (user_dma_core.FLAG_MODE_CLEAR, 0)]
+        if flags != expected * rounds:
+            raise RuntimeError(f"{name} does not meet the primary in {rounds} rounds")
+        for mode in (user_dma_core.FLAG_MODE_CHECK_SET, user_dma_core.FLAG_MODE_CHECK_CLEAR):
+            if primary_flags.count((mode, index)) != rounds:
+                raise RuntimeError(f"{model} primary does not wait on worker {index} every round")
+        programs.append({"engine": index, "address": address, "size": size})
+    if (primary_flags.count((user_dma_core.FLAG_MODE_CLEAR, 0)) != rounds
+            or len(primary_flags) != rounds * (2 + 2 * (engines - 1))):
+        raise RuntimeError(f"{model} primary rendezvous is malformed")
+    if multi["programs"] != programs:
+        raise RuntimeError(f"{model} per-engine program table differs")
 
 
 def decode_precompiled_program(hardware: dict) -> list[user_dma_core.Instructions]:
@@ -995,6 +1346,8 @@ def validate_precompiled_hardware(payload: dict,
     }
     if "winograd_layers" in hardware:
         expected_keys.add("winograd_layers")
+    if "multi_engine" in hardware:
+        expected_keys.add("multi_engine")
     if set(hardware) != expected_keys:
         raise RuntimeError("YOLO whole-graph hardware schema has unknown/missing fields")
     expected_scalars = {
@@ -1045,6 +1398,8 @@ def validate_precompiled_hardware(payload: dict,
     if jump_issues:
         raise RuntimeError(
             "invalid whole-graph program jumps:\n" + "\n".join(jump_issues))
+    validate_engine_programs(hardware.get("multi_engine"), program,
+                             program_address, model="YOLO")
 
     winograd_layers = hardware.get("winograd_layers", [])
     if not isinstance(winograd_layers, list) or any(not isinstance(n, str) for n in winograd_layers):
@@ -1139,7 +1494,25 @@ class WholeGraphAndromedaBackend:
         self._trace_instructions = (
             decode_precompiled_program(self.hardware)
             if trace_tail_path is not None else None)
+        # Worker handles exist before any upload (their construction touches
+        # no DRAM); inert for a one-engine image.
+        self.workers = wge.WorkerRuntime(
+            ue, self.hardware.get("multi_engine"), timeout_s=self.timeout_s)
+        self.engines = self.workers.engines
         self._load_model_image()
+        self.workers.load()
+
+    @property
+    def worker_starts(self) -> int:
+        return self.workers.worker_starts
+
+    @property
+    def worker_upload_writes(self) -> int:
+        return self.workers.upload_writes
+
+    @property
+    def worker_upload_bytes(self) -> int:
+        return self.workers.upload_bytes
 
     @property
     def static_dram_load_bytes(self) -> int:
@@ -1202,6 +1575,7 @@ class WholeGraphAndromedaBackend:
             raise ValueError(
                 f"artifact expects CHW input {expected}, got {tuple(image_chw.shape)}")
         before = (self.input_upload_writes, self.program_kicks, self.output_reads)
+        starts_before = self.worker_starts
         packed = user_dma_core.conv2d_pack_activation_map(
             image_chw.to(torch.bfloat16), 0)
         input_bytes = packed.numel() * packed.element_size()
@@ -1219,10 +1593,17 @@ class WholeGraphAndromedaBackend:
 
         if self.ue.is_queue_busy():
             raise RuntimeError("cannot start whole-graph YOLO while queue is busy")
+        # Workers first: they wait in CHECK_SET for the primary's first round.
+        # (A first-run flag pre-clear also runs a CLEAR+HALT stub on the
+        # primary, so the HALT cause is cleared only after it.)
+        self.workers.start()
         self.ue.write_reg32(user_dma_core.UE_INT_REG, 1)
         self.ue.start_execute_from_dram(self.hardware["program_address"])
         self.program_kicks += 1
         self._wait_strict()
+        # The primary's last join already saw every worker finish its rounds;
+        # still wait for every worker queue to drain before the readback.
+        self.workers.wait()
         self.cycles["whole_graph"] += self.ue.read_latency_cycles()
         self.instruction_bytes["whole_graph"] += self.hardware["program_size"]
         if self.trace_tail_path is not None:
@@ -1252,6 +1633,10 @@ class WholeGraphAndromedaBackend:
         after = (self.input_upload_writes, self.program_kicks, self.output_reads)
         if tuple(new - old for old, new in zip(before, after)) != (1, 1, 1):
             raise RuntimeError("whole-graph transport contract was violated")
+        # engines == 1: no worker start at all. engines > 1: 1 input, 1 primary
+        # kick plus N-1 worker starts, 1 readback.
+        if self.worker_starts - starts_before != self.engines - 1:
+            raise RuntimeError("whole-graph worker-start contract was violated")
         if self.intermediate_upload_writes or self.intermediate_output_reads:
             raise RuntimeError("whole-graph execution performed intermediate transport")
         return result
