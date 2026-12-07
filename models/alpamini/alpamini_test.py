@@ -44,6 +44,7 @@ Usage (from models/):
   python alpamini/alpamini_test.py --engines 1                  # single engine
   python alpamini/alpamini_test.py --stop-at vision --images 3  # debug: tower + projector on 3 images
   python alpamini/alpamini_test.py --staged vision --image-index 0 --stop-after L0.out
+  python alpamini/alpamini_test.py --variant apex               # apex-alpamini (apex_alpamini_test.py)
 """
 import argparse
 import json
@@ -55,7 +56,31 @@ _BASE = os.path.join(os.path.dirname(_HERE), "alpamayo2_edge")
 sys.path.insert(0, os.path.dirname(os.path.dirname(_HERE)))
 sys.path.insert(0, _BASE)
 sys.path.insert(0, _HERE)
-os.environ["A2E_CONFIG"] = os.path.join(_HERE, "alpamini_config.json")      # before the base module reads its config
+
+# Variants of alpamini: the config each runs on. "apex" (apex-alpamini: 64-lane vision heads, two
+# projectors, a narrower 4-bit LM) has its own driver, apex_alpamini_test.py, built on this
+# file's engine class; --variant apex here hands the whole run over to it.
+VARIANTS = {"alpamini": "alpamini_config.json", "apex": "apex_alpamini_config.json"}
+
+
+def _variant():
+    """--variant from the command line, else ALPAMINI_VARIANT (set by a variant's own driver), else alpamini."""
+    for i, a in enumerate(sys.argv[1:], 1):
+        if a == "--variant" and i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+        if a.startswith("--variant="):
+            return a.split("=", 1)[1]
+    return os.environ.get("ALPAMINI_VARIANT") or "alpamini"
+
+
+VARIANT = _variant()
+assert VARIANT in VARIANTS, f"--variant {VARIANT}: choose from {', '.join(VARIANTS)}"
+if VARIANT == "apex" and __name__ == "__main__":
+    import runpy
+
+    runpy.run_path(os.path.join(_HERE, "apex_alpamini_test.py"), run_name="__main__")
+    sys.exit(0)
+os.environ["A2E_CONFIG"] = os.path.join(_HERE, VARIANTS[VARIANT])     # before the base module reads its config
 
 import torch
 from safetensors.torch import load_file
@@ -200,6 +225,7 @@ def report(name, ref, got, extra=""):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--variant", choices=list(VARIANTS), default="alpamini", help="apex: run apex_alpamini_test.py instead")
     ap.add_argument("--dev", default=CFG["defaults"]["dev"])
     ap.add_argument("--engines", default="max", help="engine count, or 'max' = every core the bitstream reports")
     ap.add_argument("--inputs", default=None, help="packed.safetensors at alpamini's resolutions (default: the repo's "

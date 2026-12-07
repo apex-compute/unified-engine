@@ -24,6 +24,7 @@ reference (models/alpamayo2_edge), which holds the shared math.
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -42,9 +43,10 @@ from alpamayo2_edge_cpu_reference import (  # noqa: E402
     resolve_model_dir, rms_norm, snr_db,
 )
 
-CFG = json.loads((_HERE / "alpamini_config.json").read_text())
+# A2E_CONFIG: a variant of alpamini (apex_alpamini_test.py) runs this file on its own config.
+CFG = json.loads(Path(os.environ.get("A2E_CONFIG") or _HERE / "alpamini_config.json").read_text())
 AM = CFG["alpamini"]
-CAMERA_SIDES = {int(c): s for c, s in AM["camera_sides"].items()}
+CAMERA_SIDES = {int(c): s for c, s in AM.get("camera_sides", {}).items()}
 KEEP_FRAC, THIN_EXEMPT, NUM_SLOTS = AM["keep_frac"], tuple(AM["thin_exempt"]), AM["num_slots"]
 # prompt order: camera id ascending, then capture time; the last frame of a camera is t0
 CAMERA_IDS = tuple(sorted(edge_inputs.CAMERA_FRAME_COUNTS))
@@ -84,13 +86,15 @@ class AlpaminiInputBuilder(edge_inputs.EdgeInputBuilder):
 
 def thin_prompt(ids, grid_thw, merge, image_token, keep_frac=KEEP_FRAC, exempt=THIN_EXEMPT, seed=0):
     """Which prompt tokens stay. A past-frame (not t0) image token of a camera outside `exempt` is
-    kept with probability keep_frac; everything else stays.
+    kept with probability keep_frac; everything else stays. merge: the projector's merge side, or
+    one per image (a variant whose cameras merge differently).
     -> (keep over the prompt, keep over the image tokens, tokens removed)."""
     past, i = [], 0
     for cam, n in zip(CAMERA_IDS, FRAME_COUNTS):
         for k in range(n):
             t, h, w = grid_thw[i].tolist()
-            past.append(torch.full((t * (h // merge) * (w // merge),), k < n - 1 and cam not in exempt, dtype=torch.bool))
+            m = merge[i] if isinstance(merge, (list, tuple)) else merge
+            past.append(torch.full((t * (h // m) * (w // m),), k < n - 1 and cam not in exempt, dtype=torch.bool))
             i += 1
     assert i == grid_thw.shape[0], f"expected {i} images, got {grid_thw.shape[0]}"
     past = torch.cat(past)
@@ -152,7 +156,8 @@ class AlpaminiRef(Alpamayo2EdgeRef):
         if stages is not None:
             stages["vision_embed"] = x
         sizes = [h * wd for _, h, wd in grid_thw.tolist()]
-        D = x.shape[-1] // self.vis_heads           # 72: pruning removed heads, not lanes of a head
+        # 72: pruning removed heads, not lanes of a head. A variant with narrower heads sets vis_head_dim.
+        D = getattr(self, "vis_head_dim", None) or x.shape[-1] // self.vis_heads
         for layer in range(self.n_vis):
             p = f"{VIS}encoder.layers.{layer}."
             x_in = x
