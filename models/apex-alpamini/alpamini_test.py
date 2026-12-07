@@ -39,12 +39,12 @@ One instruction stream
   follows as one launch per Euler step: the host has to pick n from the slot logits first, and
   each step's input is sin / cos features of the current action (no sin core on the device).
 
-Usage (from models/):
-  python alpamini/alpamini_test.py                              # the whole model, every engine
-  python alpamini/alpamini_test.py --engines 1                  # single engine
-  python alpamini/alpamini_test.py --stop-at vision --images 3  # debug: tower + projector on 3 images
-  python alpamini/alpamini_test.py --staged vision --image-index 0 --stop-after L0.out
-  python alpamini/alpamini_test.py --variant apex               # apex-alpamini (apex_alpamini_test.py)
+Usage (from the repo root):
+  python models/apex-alpamini/alpamini_test.py                              # the whole model, every engine
+  python models/apex-alpamini/alpamini_test.py --engines 1                  # single engine
+  python models/apex-alpamini/alpamini_test.py --stop-at vision --images 3  # debug: tower + projector on 3 images
+  python models/apex-alpamini/alpamini_test.py --staged vision --image-index 0 --stop-after L0.out
+  python models/apex-alpamini/alpamini_test.py --variant apex               # apex-alpamini (apex_alpamini_test.py)
 """
 import argparse
 import json

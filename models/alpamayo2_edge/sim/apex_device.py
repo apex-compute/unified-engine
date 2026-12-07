@@ -3,7 +3,7 @@
 
 Same contract as edge_device.DeviceRunner: weights and programs go to the board once, then
 run(packed, seed) does one whole plan there and returns (xyz, rot, tokens). The engine class,
-the weight packing and the host glue are models/alpamini/apex_alpamini_test.py's (HW-proven
+the weight packing and the host glue are models/apex-alpamini/apex_alpamini_test.py's (HW-proven
 2026-12-03: 27.5 s a plan at 8 engines), without the reference comparisons.
 
 Launches per plan:
@@ -35,7 +35,7 @@ import numpy as np
 import torch
 
 HERE = Path(__file__).resolve().parent
-ALPAMINI = HERE.parents[1] / "alpamini"
+ALPAMINI = HERE.parents[1] / "apex-alpamini"
 for p in (str(ALPAMINI), str(HERE.parent), str(HERE)):
     if p not in sys.path:
         sys.path.insert(0, p)

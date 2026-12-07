@@ -34,12 +34,12 @@ Prompt thinning, the one-shot slot pass with its LoRA, the single instruction st
 (vision -> projector -> image scatter -> prefill -> V^T build -> slot pass) and the action
 expert (one launch per Euler step) are alpamini's: see alpamini_test.py.
 
-Usage (from models/):
-  python alpamini/apex_alpamini_test.py                              # the whole model, every engine
-  python alpamini/alpamini_test.py --variant apex                    # the same, through the variant selector
-  python alpamini/apex_alpamini_test.py --engines 1                  # single engine
-  python alpamini/apex_alpamini_test.py --stop-at vision --images 4  # debug: tower + projectors on 4 images
-  python alpamini/apex_alpamini_test.py --staged vision --image-index 3 --stop-after L0.out
+Usage (from the repo root):
+  python models/apex-alpamini/apex_alpamini_test.py                              # the whole model, every engine
+  python models/apex-alpamini/alpamini_test.py --variant apex                    # the same, through the variant selector
+  python models/apex-alpamini/apex_alpamini_test.py --engines 1                  # single engine
+  python models/apex-alpamini/apex_alpamini_test.py --stop-at vision --images 4  # debug: tower + projectors on 4 images
+  python models/apex-alpamini/apex_alpamini_test.py --staged vision --image-index 3 --stop-after L0.out
 """
 import argparse
 import json

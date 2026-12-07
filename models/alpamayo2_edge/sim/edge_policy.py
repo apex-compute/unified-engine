@@ -101,7 +101,7 @@ RESUME_FILE = Path.home() / "a2e_resume"
 
 
 def apex_model():
-    """A2E_MODEL=apex: apex-alpamini (models/alpamini, apex_device.py) instead of Alpamayo 2 Edge."""
+    """A2E_MODEL=apex: apex-alpamini (models/apex-alpamini, apex_device.py) instead of Alpamayo 2 Edge."""
     kind = os.environ.get("A2E_MODEL", "edge")
     if kind not in ("edge", "apex"):
         raise ValueError(f"A2E_MODEL must be edge or apex, got {kind!r}")

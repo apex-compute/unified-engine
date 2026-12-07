@@ -9,7 +9,7 @@
 #   BACKENDS=cached ...                                          # FPGA with the frame cache: only frames not seen in an
 #                                                                # earlier plan go through vision (edge_device_cached.py)
 #   PLAN_HZ=10 ...                                               # replan every 0.1 s (AlpaSim default) instead of 0.5 s; own OUT dir
-#   MODEL=apex ... straight turn                                 # apex-alpamini (models/alpamini, apex_device.py) instead
+#   MODEL=apex ... straight turn                                 # apex-alpamini (models/apex-alpamini, apex_device.py) instead
 #                                                                # of Alpamayo 2 Edge; backend default: cached (frame cache on)
 #
 # If the board dies mid-drive the FPGA driver says so and waits: reset the board, then

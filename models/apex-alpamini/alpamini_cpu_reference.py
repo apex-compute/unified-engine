@@ -18,7 +18,7 @@ alpamini.safetensors, laid over the native weights by name. Built on the Alpamay
 reference (models/alpamayo2_edge), which holds the shared math.
 
   # host only: synthetic 22-frame input through the whole model, prints the slots and the trajectory
-  python models/alpamini/alpamini_cpu_reference.py --device cuda --dtype bfloat16
+  python models/apex-alpamini/alpamini_cpu_reference.py --device cuda --dtype bfloat16
 """
 
 import argparse

@@ -1,4 +1,4 @@
-# alpamini and apex-alpamini
+# apex-alpamini (and alpamini)
 
 Two compressed variants of NVIDIA's Alpamayo 2 Edge driving model, running the whole model on the
 unified engine (1..N engines). Both are thin layers over `models/alpamayo2_edge/alpamayo2_edge_test.py`,
@@ -22,14 +22,21 @@ What changes from Alpamayo 2 Edge (details in each file's docstring):
 
 ## Run on the FPGA
 
-From `models/`, in the `apex-compute` conda env:
+From the repo root (paths resolve from the script, so any directory works):
 
 ```bash
-python alpamini/alpamini_test.py                     # alpamini, every engine
-python alpamini/apex_alpamini_test.py                # apex-alpamini, every engine
-python alpamini/alpamini_test.py --variant apex      # the same, through the variant selector
-python alpamini/apex_alpamini_test.py --engines 1    # single engine
+pip install torch numpy safetensors tokenizers huggingface_hub pillow
+export APEX_ALPAMINI_WEIGHTS=/path/to/apex-alpamini.safetensors
+python models/apex-alpamini/apex_alpamini_test.py                # apex-alpamini, every engine
+python models/apex-alpamini/apex_alpamini_test.py --engines 1    # single engine
+python models/apex-alpamini/alpamini_test.py                     # alpamini, every engine
 ```
+
+Both also need NVIDIA's `nvidia/Alpamayo2-Edge` checkpoint at the pinned revision (tokenizer,
+configs and the weights the variants share), downloaded from Hugging Face on first use; log in
+with an account that has access, or pass `--model-dir` for a local copy.
+The input is synthetic by default (the two sample photos in `models/test_samples` as 22 frames);
+`--inputs packed.safetensors` takes a real sample.
 
 Each run compares every stage against the host reference and prints the trajectory SNR.
 

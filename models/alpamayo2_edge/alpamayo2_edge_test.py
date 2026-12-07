@@ -85,7 +85,7 @@ from alpamayo2_edge_cpu_reference import (  # host oracle + weight loading; no h
     AIP, EXP, LM, PROJ, STAT_KEYS, VIS, Alpamayo2EdgeRef, KVCache, cos_sim, resolve_model_dir, snr_db, synthetic_inputs,
 )
 
-# A2E_CONFIG: a variant of this model (models/alpamini) runs this file's emitters on its own config.
+# A2E_CONFIG: a variant of this model (models/apex-alpamini) runs this file's emitters on its own config.
 with open(os.environ.get("A2E_CONFIG") or os.path.join(_HERE, "alpamayo2_edge_config.json")) as _f:
     CFG = json.load(_f)
 

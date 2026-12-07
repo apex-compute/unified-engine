@@ -22,7 +22,7 @@ One-shot reasoning (40 slots, slot LoRA) and the action expert are alpamini's. T
 embeddings and the lm_head are the native checkpoint's.
 
   # host only: synthetic 22-frame input through the whole model, prints the slots and the trajectory
-  python models/alpamini/apex_alpamini_cpu_reference.py --device cuda --dtype bfloat16
+  python models/apex-alpamini/apex_alpamini_cpu_reference.py --device cuda --dtype bfloat16
 """
 
 import argparse
