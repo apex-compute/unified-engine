@@ -812,7 +812,8 @@ TESTS = [
     # data mobilesam leaves) it decodes 640 garbage tokens; on zeros, random bf16 or its
     # own previous run it is fine. Until its setup is fixed the harness zeroes DRAM
     # before it, and says so loudly.
-    {"name": "parakeet",  "script": "models/parakeet/parakeet_test.py",        "max_engines": 1, "pass_check": _check_parakeet,
+    # Runs at the run's engine count (--engines): stem + encoder sharded, TDT decoder on engine 0.
+    {"name": "parakeet",  "script": "models/parakeet/parakeet_test.py",        "pass_check": _check_parakeet,
      "clear_dram_zero": True,
      "warning": "parakeet INITIALIZATION IS INCOMPLETE: it reads DRAM it never writes. "
                 "The harness zero-fills DRAM before it; without that it fails on NaN leftovers."},

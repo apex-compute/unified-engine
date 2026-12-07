@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """
-Parakeet-TDT-0.6B real-time streaming on FPGA (dual-engine).
+Parakeet-TDT-0.6B real-time streaming on FPGA (--engines N, default 1).
 
 Loads pre-compiled bins from parakeet_bin/, receives audio via WebSocket,
 transcribes in 5-second chunks, displays via curses TUI.
 
+The bins must come from a parakeet_test.py run with the SAME --engines value (and an
+audio length giving the same L_pad); load_params / load_programs refuse a mismatch.
+With --engines N > 1 the stem and encoder run sharded exactly as in parakeet_test.py
+(Parakeet_UnifiedEngine.run_program launches the worker programs); the decoder stays
+on engine 0.
+
 Usage:
   python parakeet_stream.py
-  python parakeet_stream.py --dev xdma0 --chunk-seconds 5 --port 8000
+  python parakeet_stream.py --dev xdma0 --chunk-seconds 5 --port 8000 --engines max
   # Then open http://localhost:8000/mic in a browser to stream audio.
 """
 
@@ -41,7 +47,7 @@ from user_dma_core import (
 # Re-use helpers from parakeet_test
 from parakeet_test import (
     Parakeet_UnifiedEngine, load_config, pad_to_multiple, conv2d_outsize,
-    compute_mel_spectrogram, read_dram,
+    compute_mel_spectrogram, read_dram, resolve_engines,
     PARAKEET_PARAMS_BASE, PARAKEET_TENSOR_BASE, PARAKEET_PROGRAM_BASE,
     WEIGHTS_PATH, TOKENIZER_PATH,
 )
@@ -65,15 +71,13 @@ chunks_processed = 0
 # FPGA engine globals (set in main)
 # ============================================================================
 engine = None
-engine2 = None
 cfg = None
 sp = None  # sentencepiece
 chunk_seconds = 5
 chunk_samples = SAMPLE_RATE * chunk_seconds
 
-# Program addresses (loaded from bin)
-progs = {}       # master programs
-progs2 = {}      # slave programs
+# Program addresses (loaded from bin; worker programs are tracked by the engine)
+progs = {}
 
 # Precomputed dims for the fixed chunk size
 L_pad = 0
@@ -87,14 +91,18 @@ bpe = 2
 
 def init_engine(args):
     """Load params + programs from bin, set up engines for streaming."""
-    global engine, engine2, cfg, sp, chunk_seconds, chunk_samples
-    global progs, progs2, L_pad, L, H2, W2, N0, SC, D, bpe
+    global engine, cfg, sp, chunk_seconds, chunk_samples
+    global progs, L_pad, L, H2, W2, N0, SC, D, bpe
 
     chunk_seconds = args.chunk_seconds
     chunk_samples = SAMPLE_RATE * chunk_seconds
 
     set_dma_device(args.dev)
     cfg = load_config()
+    num_engines = resolve_engines(args.engines)
+    if num_engines > 1:
+        from multi_engine_decode import reset_engine_queues
+        reset_engine_queues(num_engines)
 
     # Compute dims for the fixed chunk size
     T_mel_max = int(chunk_seconds * SAMPLE_RATE / cfg["preprocessing"]["hop_length"]) + 2
@@ -110,15 +118,16 @@ def init_engine(args):
 
     _original_print(f"Chunk: {chunk_seconds}s, T_mel≈{T_mel_max}, L={L}, L_pad={L_pad}")
 
-    # Master engine
-    engine = Parakeet_UnifiedEngine(clock_period_ns=args.cycle, dual_engine=True)
-    params_ok = engine.load_params(L_pad)
-    assert params_ok, "params.bin not found — run parakeet_test.py --dual-engine first"
+    engine = Parakeet_UnifiedEngine(clock_period_ns=args.cycle, engines=num_engines)
+    build = f"parakeet_test.py --engines {num_engines} (audio giving L_pad={L_pad})"
+    if not engine.load_params(L_pad):
+        raise SystemExit(f"parakeet_bin/params.bin missing or built for another L_pad / engine count: run {build} first")
 
     engine.tensor_init(L_pad)
 
     loaded = engine.load_programs(L_pad)
-    assert loaded, "programs.bin not found — run parakeet_test.py --dual-engine first"
+    if not loaded:
+        raise SystemExit(f"parakeet_bin/programs.bin missing or built for another L_pad / engine count: run {build} first")
     progs.update(loaded)
 
     # Position embedding + attention mask
@@ -133,13 +142,6 @@ def init_engine(args):
     mask[:L, :L] = 0.0
     mask[L:, 0] = 0.0
     engine.dma_to_accelerator_memory(engine.ATTN_MASK_DRAM, mask.contiguous())
-
-    # Slave engine
-    engine2 = Parakeet_UnifiedEngine(clock_period_ns=args.cycle, dual_engine=True, engine_slave=True)
-    engine2.copy_dram_layout(engine)
-    loaded2 = engine2.load_programs(L_pad)
-    assert loaded2, "programs_slave.bin not found — run parakeet_test.py --dual-engine first"
-    progs2.update(loaded2)
 
     engine.progs = {
         "pred": (progs["pred"], 0),
@@ -158,7 +160,7 @@ def init_engine(args):
     global _ckpt_sd
     _ckpt_sd = torch.load(WEIGHTS_PATH, map_location="cpu", weights_only=True)
 
-    _original_print("Engine ready.")
+    _original_print(f"Engine ready ({num_engines} engine{'s' if num_engines > 1 else ''}).")
 
 _ckpt_sd = None
 
@@ -191,16 +193,12 @@ def transcribe_chunk(samples: np.ndarray) -> str | None:
     engine.dma_to_accelerator_memory(engine.MEL_DRAM, mel_flat)
     engine.dma_to_accelerator_memory(engine.SUB_OUT0_DRAM, torch.zeros(n0 * SC, dtype=torch.bfloat16))
 
-    # Subsampling
+    # Subsampling (run_program launches a sharded program's worker programs first)
     for key in ["im2col_s0", "prog_s0", "im2col_s1", "prog_s1", "im2col_s2", "prog_s2"]:
-        if key in progs2:
-            engine2.start_execute_from_dram(progs2[key])
-        engine.program_execute(progs[key])
+        engine.run_program(progs[key])
 
     engine.dma_to_accelerator_memory(engine.INPUT_DRAM, torch.zeros(L_pad * D, dtype=torch.bfloat16))
-    if "prog_flatten_lin" in progs2:
-        engine2.start_execute_from_dram(progs2["prog_flatten_lin"])
-    engine.program_execute(progs["prog_flatten_lin"])
+    engine.run_program(progs["prog_flatten_lin"])
 
     if L_pad > h2:
         ef = torch.zeros((L_pad - h2) * D, dtype=torch.bfloat16)
@@ -208,10 +206,7 @@ def transcribe_chunk(samples: np.ndarray) -> str | None:
         engine.dma_to_accelerator_memory(engine.INPUT_DRAM + h2 * D * bpe, ef)
 
     # Encoder
-    if "encoder" in progs2:
-        engine2.start_execute_from_dram(progs2["encoder"])
-    engine.start_execute_from_dram(progs["encoder"])
-    engine.wait_queue(120.0)
+    engine.run_program(progs["encoder"], timeout=120.0)
 
     # Decoder
     hw_enc_out = read_dram(engine, engine.INPUT_DRAM, L_pad * D)
@@ -404,14 +399,22 @@ _event_loop = None
 
 def main():
     global _event_loop
-    args = argparse.Namespace(dev="xdma0", cycle=1000 / (1066 / 5.375), port=8000, chunk_seconds=5)
+    parser = argparse.ArgumentParser(description="Parakeet-TDT-0.6B live streaming on the FPGA")
+    parser.add_argument("--dev", type=str, default="xdma0", help="XDMA device")
+    parser.add_argument("--cycle", type=float, default=1000 / (1066 / 5.375), help="Clock period (ns)")
+    parser.add_argument("--port", type=int, default=8000, help="HTTP / WebSocket port")
+    parser.add_argument("--chunk-seconds", dest="chunk_seconds", type=int, default=5,
+                        help="Audio seconds per transcription chunk (fixes L_pad; the bins must match)")
+    parser.add_argument("--engines", type=str, default="1",
+                        help="N or 'max'; must equal the --engines the bins were built with (default 1)")
+    args = parser.parse_args()
 
     _original_print("Initializing FPGA engines...")
     init_engine(args)
-    _original_print(f"Open http://localhost:8000/mic in browser")
+    _original_print(f"Open http://localhost:{args.port}/mic in browser")
 
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000, log_level="warning")
+    uvicorn.run(app, host="0.0.0.0", port=args.port, log_level="warning")
 
 if __name__ == "__main__":
     main()
