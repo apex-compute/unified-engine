@@ -16,6 +16,7 @@ Hardware needs the CONV2D/MAXPOOL queue-CONFIG image (AXI-256 or AXI-512).
 Usage:
   python models/unet/unet_test.py --dev xdma0 [--image test_samples/vette.jpg]
                                   [--resolution 256x256] [--run-from-bin] [--cpu] [--conv-router]
+                                  [--engines N|max]
 """
 
 from __future__ import annotations
@@ -90,6 +91,23 @@ def _discard_corrupt(path: Path, *, zip_archive: bool = False, sha256: str | Non
         path.unlink()
 
 
+def _resolve_engines(args) -> int:
+    """--engines N|max -> int. 'max' reads HW_INFO (a CPU run uses 1)."""
+    value = str(args.engines).strip().lower()
+    if value != "max":
+        engines = int(value)
+        if engines < 1:
+            raise SystemExit("--engines must be >= 1")
+        return engines
+    if args.cpu:
+        return 1
+    for path in (MODELS_DIR / "yolov5s", MODELS_DIR.parent):
+        if str(path) not in sys.path:
+            sys.path.insert(0, str(path))
+    from whole_graph_engines import resolve_engines
+    return resolve_engines("max", dev=args.dev, device=args.device)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Carvana U-Net on the UnifiedEngine FPGA (CI entry)")
     ap.add_argument("--dev", default="xdma0", help="XDMA device name")
@@ -107,9 +125,16 @@ def main(argv=None) -> int:
                     help="run the quantized CPU backend instead of the FPGA (host smoke test)")
     ap.add_argument("--conv-router", action="store_true",
                     help="3x3 convs from 128 channels via conv2d_auto(strategy='wino'); separate bin")
+    ap.add_argument("--engines", default="1",
+                    help="engines to shard the whole graph across (N or 'max' = what the board "
+                         "reports; default 1). N>1 builds and runs a separate _e<N> bin")
     args = ap.parse_args(argv)
+    engines = _resolve_engines(args)
     bin_path = ROUTER_BIN if args.conv_router else BIN
+    if engines > 1:
+        bin_path = bin_path.with_name(f"{bin_path.stem}_e{engines}{bin_path.suffix}")
     router = ["--conv-router"] if args.conv_router else []
+    engine_args = ["--engines", str(engines)]
 
     py = sys.executable
     timings = {}
@@ -121,7 +146,7 @@ def main(argv=None) -> int:
     if not args.run_from_bin:
         t0 = time.perf_counter()
         cmd = [py, "-u", str(COMPILE), "--download", "--resolution", args.resolution,
-               "--output", str(bin_path)] + router
+               "--output", str(bin_path)] + router + engine_args
         cmd.append("--force")
         rc, _ = _stream(cmd)
         timings["compile_s"] = round(time.perf_counter() - t0, 3)
@@ -140,7 +165,7 @@ def main(argv=None) -> int:
     output = BIN_DIR / f"ci_{args.image.stem}_{args.resolution}{'_router' if args.conv_router else ''}_mask.png"
     cmd = [py, "-u", str(RUNNER), "--bin", str(bin_path),
            "--image", str(args.image.resolve()), "--resolution", args.resolution,
-           "--output", str(output), "--timeout", str(args.timeout), "--compare"] + router
+           "--output", str(output), "--timeout", str(args.timeout), "--compare"] + router + engine_args
     if args.cpu:
         cmd += ["--backend", "cpu-quantized"]
     else:
@@ -157,6 +182,7 @@ def main(argv=None) -> int:
         return 1
 
     result.update(timings)
+    result.setdefault("engines", engines)
     result["ci_entry"] = "unet_test.py"
     result["bin"] = str(bin_path)
     print("TEST_RESULT:" + json.dumps(result, separators=(",", ":")), flush=True)
