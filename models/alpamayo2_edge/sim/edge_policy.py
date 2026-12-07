@@ -100,15 +100,36 @@ class HostReferenceBackend:
 RESUME_FILE = Path.home() / "a2e_resume"
 
 
+def apex_model():
+    """A2E_MODEL=apex: apex-alpamini (models/apex-alpamini, apex_device.py) instead of Alpamayo 2 Edge."""
+    kind = os.environ.get("A2E_MODEL", "edge")
+    if kind not in ("edge", "apex"):
+        raise ValueError(f"A2E_MODEL must be edge or apex, got {kind!r}")
+    return kind == "apex"
+
+
+def input_builder(model_dir):
+    if apex_model():
+        from apex_device import apex_inputs
+
+        return apex_inputs(model_dir)
+    return EdgeInputBuilder(model_dir)
+
+
 def _device_worker(conn, model_dir, device):
     """Child process that owns the board: one DeviceRunner, one reply per request, exits on any error."""
     try:
-        if os.environ.get("A2E_VISION_CACHE") == "1":       # reuse the image tokens of frames seen in earlier plans
+        cached = os.environ.get("A2E_VISION_CACHE") == "1"  # reuse the image tokens of frames seen in earlier plans
+        if apex_model():
+            from apex_device import ApexCachedDeviceRunner, ApexDeviceRunner
+
+            DeviceRunner = ApexCachedDeviceRunner if cached else ApexDeviceRunner
+        elif cached:
             from edge_device_cached import CachedDeviceRunner as DeviceRunner
         else:
             from edge_device import DeviceRunner
 
-        sample = EdgeInputBuilder(model_dir).pack(**synthetic_raw(nav_text="Continue straight"))
+        sample = input_builder(model_dir).pack(**synthetic_raw(nav_text="Continue straight"))
         runner = DeviceRunner(model_dir, sample, ref_device=device)
         conn.send(("ok", None))
         while True:
@@ -180,7 +201,7 @@ class DeviceBackend:
 class EdgePolicy:
     def __init__(self, backend, model_dir=None):
         self.backend = backend
-        self.inputs = EdgeInputBuilder(model_dir)
+        self.inputs = input_builder(model_dir)
 
     def predict(self, frames, camera_ids, timestamps, ego_history_xyz, ego_history_rot, nav_text, seed=0):
         """frames: 22 HWC uint8 RGB; camera_ids: model ids (0, 1, 2, 3, 5, 6), 3 or 5 frames each;

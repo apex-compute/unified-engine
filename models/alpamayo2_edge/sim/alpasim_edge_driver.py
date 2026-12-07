@@ -212,9 +212,13 @@ def nav_text_from_route(route, ts, xyz, quat, pose_t0, default=DEFAULT_NAV_TEXT)
 # ----------------------------------------------------------------------------- plugin
 
 def _make_policy(model_dir, device):
-    from edge_policy import DeviceBackend, EdgePolicy, HostReferenceBackend
+    from edge_policy import DeviceBackend, EdgePolicy, HostReferenceBackend, apex_model
 
     kind = os.environ.get("A2E_BACKEND", "host")  # ModelConfig is a closed schema, so the switch is an env var
+    if kind == "host" and apex_model():         # A2E_MODEL=apex: apex-alpamini on the GPU
+        from apex_device import ApexHostBackend
+
+        return EdgePolicy(ApexHostBackend(model_dir, device), model_dir)
     if kind == "host":
         return EdgePolicy(HostReferenceBackend(model_dir, device), model_dir)
     if kind == "device":
