@@ -15,7 +15,31 @@ Usage:
 Every run rebuilds params (weights + Toeplitz + tiled BN/biases, whose addresses the
 programs embed) and recompiles, then dumps parakeet_bin/params.bin + programs.bin.
 --run-from-bin loads both instead (the checkpoint/tokenizer download stays cached) and
-fails if they are missing or were built for a different L_pad.
+fails if they are missing or were built for a different L_pad or --engines.
+
+Multi-engine (--engines N|max, default 1 = the original single-engine programs, byte for byte):
+  The subsampling stem and the 24-layer encoder are sharded over N engines; every sharded
+  program is one primary program plus one program per worker, synchronised by four-phase
+  master/worker rounds (multi_engine_shard.MultiEngineScheduler). Each round is a full fence.
+    stem   im2col_s0 + conv0      output rows (mel row selection is split with its rows)
+           im2col_s1/s2           channels (transpose rows, per-channel row selection, gather matmul)
+           DW + bias | transpose | PW   channels | 256-position chunks | rows (3 rounds)
+           flatten linear         rows of H2
+    encoder (per layer, 4 rounds)
+           rows      FF1, LN_attn, Q/K/V (L_pad rows) + pos projection (P_pad rows)
+           heads     rel-pos attention, one head (or more) per engine: every engine reads the
+                     full Q/K/V/P of its own heads; only the output columns are per head
+           rows      out-proj + residual, LN_conv, PW1a/PW1b, GLU
+           channels  transpose, Toeplitz DW conv, BN, SiLU, transpose back (64-channel blocks)
+           rows      PW2 + residual, FF2, final LN (+ the next layer's first row stretch)
+  Rows split evenly and unaligned (L_pad is 64..192 here, i.e. 1-3 blocks of 64: a 64-row-block
+  split would leave most engines idle at the default 5 s clip). An engine with no share still
+  joins every round. The mel front end and the TDT decoder (M = 1 programs per joint step) stay
+  on engine 0: a per-step rendezvous costs more than the sub-millisecond programs it would split.
+  DRAM: the model map is unchanged for every N (params 0x0, tensors 0xC0000000, programs
+  0xF0000000). Workers own small explicit arenas in the top 256 MiB of the tensor region
+  (0xE0000000..0xF0000000), which caps tensor allocation at 0xE0000000 when N > 1; no weights
+  are copied, so params.bin is the same for every N and only the program image differs.
 """
 
 import json
@@ -53,7 +77,9 @@ from user_dma_core import (
 from nn_lib import (
     batch_norm_core_dram, tanh_core_dram, silu_core_dram, glu_core_dram,
     half_step_residual_core_dram, rel_shift_core_dram, chunked_transpose_core_dram,
+    smart_bf16_permute_core,
 )
+from multi_engine_shard import MultiEngineScheduler
 
 URAM_A_BASE = 0x00000
 URAM_B_BASE = 0x80000
@@ -434,12 +460,93 @@ def compute_mel_spectrogram(waveform, cfg, ckpt_sd=None):
 PARAKEET_PARAMS_BASE  = 0x00000000   # 3 GB for weights + identities + Toeplitz DW conv matrices
 PARAKEET_TENSOR_BASE  = 0xC0000000   # 768 MB for intermediate activations + im2col temp buffers
 PARAKEET_PROGRAM_BASE = 0xF0000000   # 256 MB for compiled instruction programs
+PARAKEET_MAP_END      = 0x100000000  # end of the model map (programs must stay below)
+# --engines N > 1: worker engines' private arenas, carved from the top of the tensor region.
+# Row/head/channel sharding copies no weights, so a worker only needs its program and a few MB
+# of attention/transpose scratch. Keeping the arenas inside the model's own 4 GiB map leaves the
+# map itself unchanged for every engine count (params.bin is shared) and fits the 4 GiB boards.
+# Tensor allocations are capped at PARAKEET_WORKER_ARENA_BASE when N > 1 (tensor_init asserts):
+# the largest clip the params region holds (L_pad 192, the Toeplitz matrices fill it) needs
+# ~480 MB of tensors, inside the 512 MB left.
+PARAKEET_WORKER_ARENA_BASE  = 0xE0000000
+PARAKEET_WORKER_ARENA_BYTES = 0x10000000   # 256 MB shared by all workers
+WORKER_TENSOR_OFF  = 0x00100000            # per-worker layout: [1 MB unused params | tensors | program]
+WORKER_PROGRAM_OFF = 0x00800000            # 7 MB of per-engine scratch, the rest of the slot is ISA
+
+
+def resolve_engines(value) -> int:
+    """--engines N|max -> engine count, checked against the bitstream's HW_INFO core count.
+
+    FLAG_CHECK has no timeout: a barrier addressed at an engine the board does not have spins
+    forever, so asking for more engines than HW_INFO reports is refused here."""
+    if user_dma_core.ANDROMEDA_CORE_COUNT is None:
+        user_dma_core.configure_clock_from_hardware()
+    cores = user_dma_core.ANDROMEDA_CORE_COUNT
+    if str(value).strip().lower() == "max":
+        n = int(cores) if cores else 1
+    else:
+        try:
+            n = int(value)
+        except ValueError:
+            raise SystemExit(f"--engines must be an integer or 'max', got {value!r}")
+    if n < 1:
+        raise SystemExit(f"--engines must be >= 1, got {n}")
+    if n > 1 and (cores is None or n > cores):
+        raise SystemExit(f"--engines {n}: the bitstream reports {cores} engine(s)")
+    return n
+
+
+def _engine_split(total, n, align=1):
+    """[(offset, count)] per engine: `total` split as evenly as possible in units of `align`.
+    A count may be 0; that engine still takes part in every round."""
+    assert total % align == 0, f"{total} is not a multiple of {align}"
+    base, rem = divmod(total // align, n)
+    out, off = [], 0
+    for i in range(n):
+        c = (base + (1 if i < rem else 0)) * align
+        out.append((off, c))
+        off += c
+    return out
+
+
 class Parakeet_UnifiedEngine(UnifiedEngine):
     """UnifiedEngine subclass for Parakeet-TDT-0.6B."""
 
-    def __init__(self, script_dir=None, clock_period_ns=None):
+    def __init__(self, script_dir=None, clock_period_ns=None, engines=1):
         super().__init__(BASE_ADDR=user_dma_core.UE_0_BASE_ADDR, params_dram_base=PARAKEET_PARAMS_BASE, tensor_dram_base=PARAKEET_TENSOR_BASE, program_dram_base=PARAKEET_PROGRAM_BASE, clock_period_ns=clock_period_ns)
         self.script_dir = script_dir or SCRIPT_DIR
+        # Multi-engine state. engines == 1: no scheduler, every compile/run path is the original.
+        self.num_engines = int(engines)
+        assert self.num_engines >= 1, f"engines must be >= 1, got {engines}"
+        self.sched = None
+        self.worker_progs = {}        # primary program addr -> [(worker addr, size)] per worker
+        self.worker_prog_names = {}   # program name -> primary program addr, in compile order
+        self._flags_cleared = False
+        self.worker_slot_bytes = 0
+        if self.num_engines > 1:
+            cores = user_dma_core.ANDROMEDA_CORE_COUNT
+            assert cores is not None and self.num_engines <= cores, (
+                f"--engines {self.num_engines} but the bitstream reports {cores} engine(s)")
+            # One slot per worker in the arena, MB aligned. At 8 engines: 36 MB (28 MB of ISA).
+            slot = (PARAKEET_WORKER_ARENA_BYTES // (self.num_engines - 1)) & ~0xFFFFF
+            assert slot >= WORKER_PROGRAM_OFF + (8 << 20), (
+                f"{self.num_engines} engines leave a {slot >> 20} MB worker slot; need "
+                f">= {(WORKER_PROGRAM_OFF >> 20) + 8} MB")
+            self.worker_slot_bytes = slot
+            # Built before any weight upload; the scheduler also snapshots/restores the region an
+            # engine constructor's DRAM self-test would hit. Workers are placed explicitly: the
+            # default worker arena (0x90000000) is inside this model's params region.
+            self.sched = MultiEngineScheduler(
+                self, num_engines=self.num_engines,
+                worker_dram_base=PARAKEET_WORKER_ARENA_BASE, worker_dram_stride=slot,
+                worker_tensor_offset=WORKER_TENSOR_OFF, worker_program_offset=WORKER_PROGRAM_OFF,
+                allow_unaligned_rows=True, handshake="four_phase", region_rendezvous="master_worker",
+                allow_more_than_two_engines=True)
+            for i in range(1, self.num_engines):
+                lo, hi = self._worker_slot(i)
+                # Clear of the weights (below PARAKEET_TENSOR_BASE) and of the primary's programs.
+                assert PARAKEET_WORKER_ARENA_BASE <= lo and hi <= PARAKEET_PROGRAM_BASE, \
+                    f"worker {i} slot 0x{lo:X}..0x{hi:X} leaves the worker arena"
         # Hang prevention: stop stale execution, write HALT to program base
         self.start_capture()
         self.generate_instruction_halt()
@@ -849,6 +956,8 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
         self.JOINT_DUR_DRAM = self.allocate_tensor_dram(N_dur_pad * bpe)
         tensor_used = self.get_tensor_dram_usage()
         tensor_limit = self._program_dram_base - self._tensor_dram_base
+        if self.sched is not None:   # the worker slots take the top of the tensor region
+            tensor_limit = PARAKEET_WORKER_ARENA_BASE - self._tensor_dram_base
         print(f"  Tensor alloc: {tensor_used / 1024**2:.1f} MB "
               f"(budget: {tensor_limit / 1024**2:.0f} MB)")
         assert tensor_used <= tensor_limit, (
@@ -856,6 +965,416 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
             f"{tensor_limit/1024**2:.0f} MB budget. "
             f"Tensors bleed into program region!"
         )
+        self.register_per_engine_scratch(L_pad)
+    # -----------------------------------------------------------------------
+    # Multi-engine (--engines N > 1). Nothing below runs when num_engines == 1.
+    # -----------------------------------------------------------------------
+    def _worker_slot(self, i):
+        """[lo, hi) of worker engine i's private slot (1 <= i < num_engines)."""
+        lo = PARAKEET_WORKER_ARENA_BASE + (i - 1) * self.worker_slot_bytes
+        return lo, lo + self.worker_slot_bytes
+
+    def _check_worker_bounds(self, what):
+        """Workers' tensor and program cursors must stay inside their own slot (the scheduler's
+        explicit-base map has no ISA bounds check: an overflow would silently write the next
+        worker's program)."""
+        for i, w in enumerate(self.sched.workers, start=1):
+            lo, hi = self._worker_slot(i)
+            assert w.get_tensor_dram_addr() <= lo + WORKER_PROGRAM_OFF, (
+                f"{what}: worker {i} scratch ends at 0x{w.get_tensor_dram_addr():X}, past its "
+                f"tensor slice 0x{lo + WORKER_TENSOR_OFF:X}..0x{lo + WORKER_PROGRAM_OFF:X}")
+            assert w.get_program_dram_addr() <= hi, (
+                f"{what}: worker {i} programs end at 0x{w.get_program_dram_addr():X}, past its "
+                f"slot end 0x{hi:X} ({self.worker_slot_bytes >> 20} MB slots at "
+                f"{self.num_engines} engines)")
+
+    def register_per_engine_scratch(self, L_pad):
+        """Scratch WRITTEN inside sharded rounds gets one copy per engine. The primary keeps the
+        model buffers (its single-engine addresses); workers get zero-filled copies in their slot.
+        Called from tensor_init in a fixed order, so the worker addresses (which the worker
+        programs embed) are the same when a program image is replayed."""
+        if self.sched is None:
+            return
+        bpe, D, dk = self.bytes_per_element, self.d_model, self.head_dim
+        SC = self.sub_channels
+        P_pad = pad_to_multiple(2 * L_pad - 1, self.block_size)
+        # back-transpose staging of the channel round: (L_pad, channels) dense, primary-only buffer
+        self.CONV_BT_DRAM = self.allocate_tensor_dram(L_pad * D * bpe)
+        assert self.get_tensor_dram_addr() <= PARAKEET_WORKER_ARENA_BASE, (
+            f"primary tensors end at 0x{self.get_tensor_dram_addr():X}, inside the worker arena")
+        scratch = [
+            ("att_a", self.CONV_A_DRAM, L_pad * dk),           # Q_h + bias, then attn @ V_h
+            ("att_b", self.CONV_B_DRAM, P_pad * dk),           # K_h, P_h, V_h
+            ("att_score", self.SCORE_DRAM, L_pad * L_pad),
+            ("att_pos", self.CONV_OUT_DRAM, L_pad * P_pad),    # positional scores (L_pad, P_pad)
+            ("att_rel", self.REL_SHIFT_DRAM, L_pad * L_pad),
+            ("att_vt", self.ATTN_VT_DRAM, dk * L_pad),
+            ("ptemp", self.PERMUTE_TEMP_DRAM, max(D * L_pad, 2 * SC * SC)),   # transpose staging
+            ("bt", self.CONV_BT_DRAM, L_pad * D),
+        ]
+        for name, primary_addr, n in scratch:
+            self.sched.register_per_engine(name, primary_addr, n * bpe,
+                                           init_tensor=torch.zeros(n, dtype=torch.bfloat16))
+        self._check_worker_bounds("per-engine scratch")
+
+    def _pe(self, name, e):
+        return self.sched.per_engine_addr(name, e)
+
+    def _round(self, body):
+        """One master/worker round: body(ue, engine_idx) emitted on every engine, a full fence at
+        both ends. Every engine takes part, including one whose share is empty."""
+        S = self.sched
+        S.release()
+        body(self, 0)
+        for e in S.worker_indices():
+            S.begin_worker_round(e)
+            body(S.engines[e], e)
+            S.end_worker_round(e)
+        S.join()
+
+    def _compile_sharded(self, name, emit):
+        """capture -> flag clear -> worker captures -> emit() (rounds) -> worker programs ->
+        HALT -> primary program. Returns the primary program address; the worker programs are
+        recorded in self.worker_progs under it (run_program launches them)."""
+        S = self.sched
+        self.clear_capture_buffer()
+        self.start_capture()
+        self.generate_instruction_flag_clear()
+        S.begin_program()
+        try:
+            emit()
+            worker_addrs = S.finalize()
+        except Exception:
+            S.abort_program()
+            self.stop_capture()
+            self.clear_capture_buffer()
+            raise
+        self.stop_capture()
+        self.generate_instruction_halt()
+        prog = self.get_program_dram_addr()
+        self.write_captured_instructions_to_dram(prog)
+        self.allocate_program_dram(self.get_capture_instruction_size_bytes())
+        assert self.get_program_dram_addr() <= PARAKEET_MAP_END, f"{name}: primary programs overran the map"
+        sizes = [w.get_program_dram_addr() - a for w, a in zip(S.workers, worker_addrs)]
+        self.worker_progs[prog] = list(zip(worker_addrs, sizes))
+        self.worker_prog_names[name] = prog
+        self._check_worker_bounds(name)
+        return prog
+
+    def run_program(self, program_addr, timeout=50.0):
+        """program_execute, launching the program's worker programs first when it has any.
+        Returns (latency_us, gflops) of the primary, whose counter spans the workers' share (the
+        primary's last join waits for every worker)."""
+        workers = self.worker_progs.get(program_addr)
+        if not workers:
+            return self.program_execute(program_addr, timeout=timeout)
+        S = self.sched
+        if not self._flags_cleared:
+            S.preclear_flags()       # once per process: clears flags a killed run left set
+            self._flags_cleared = True
+        S.start_workers([a for a, _ in workers])     # BEFORE the primary, every run
+        try:
+            result = self.program_execute(program_addr, timeout=timeout)
+        except TimeoutError:
+            busy = [i for i, e in enumerate(S.engines) if e.is_queue_busy()]
+            _original_print(f"  [multi-engine] program 0x{program_addr:X}: engines still busy {busy} "
+                            f"(barrier desync or a missing worker)")
+            raise
+        for w in S.workers:          # before any readback
+            w.wait_queue(timeout)
+        return result
+
+    def _smart_transpose_rows(self, ue, M_in, N_in, input_dram_addr, output_dram_addr, r0, r1):
+        """Rows [r0, r1) of the 2-D transpose (M_in, N_in) -> (N_in, pad64(M_in)).
+
+        Phase 2 of bf16_smart_permute_core (the 2-D case has identity Q1/Q3) restricted to a range
+        of OUTPUT rows, with the same chunking and the same instructions per row, so the engines of
+        a round split one transpose by output row."""
+        from user_dma_core import (URAM_START_ADDR, URAM_SECTION, URAM_WRITE_SRC,
+                                   URAM_NEAR_FULL_ELEMENTS as NEAR_FULL, URAM_HALF_ELEMENTS as HALF)
+        bpe = 2
+        N_transpose = N_in
+        M_aligned = pad_to_multiple(M_in, UE_VECTOR_SIZE)
+        input_uram_addr = URAM_START_ADDR
+        ue.ue_memcpy_from_dram(self.w["IDENTITY_64"], UE_VECTOR_SIZE * UE_VECTOR_SIZE * bpe,
+                               0, input_uram_addr, URAM_SECTION.URAM_A.value)
+        max_N_chunk = min(((NEAR_FULL // N_transpose) // UE_VECTOR_SIZE) * UE_VECTOR_SIZE, M_aligned)
+        max_M_chunk = min(N_transpose, HALF // N_transpose, HALF // max_N_chunk)
+        remaining_M = r1 - r0
+        start_vec = r0
+        out_chunk = output_dram_addr + r0 * M_aligned * bpe
+        while remaining_M > 0:
+            cur_M = min(max_M_chunk, remaining_M)
+            output_uram = UE_VECTOR_SIZE
+            remaining_N = M_aligned
+            weight_addr = input_dram_addr
+            out_offset = out_chunk
+            while remaining_N > 0:
+                cur_N = min(max_N_chunk, remaining_N)
+                ue.ue_memcpy_from_dram(weight_addr, cur_N * N_transpose * bpe,
+                                       0, URAM_START_ADDR, URAM_SECTION.URAM_B.value)
+                for i in range(cur_M):
+                    abs_row = start_vec + i
+                    vec_idx = abs_row % UE_VECTOR_SIZE
+                    col_block = abs_row // UE_VECTOR_SIZE
+                    ue.ue_arithmetic_op(0, 0, N_transpose // UE_VECTOR_SIZE, 0, 0, LALU_MODE.BYPASS.value, 0,
+                        0, 0, output_uram, URAM_WRITE_SRC.URAM_WRITE_BACK.value,
+                        UE_MODE.BF16_DOT_PRODUCT, 0, input_uram_addr + vec_idx, URAM_START_ADDR + col_block,
+                        1, 0, cur_N * N_transpose, cur_N)
+                    ue.ue_memcpy_to_dram(0, URAM_SECTION.URAM_A.value, output_uram,
+                                         out_offset + i * M_aligned * bpe, cur_N * bpe)
+                remaining_N -= cur_N
+                out_offset += cur_N * bpe
+                weight_addr += cur_N * N_transpose * bpe
+            out_chunk += cur_M * M_aligned * bpe
+            remaining_M -= cur_M
+            start_vec += cur_M
+
+    def _transpose_col_range(self, ue, M, N, c_lo, c_hi, input_dram_addr, output_dram_addr, temp_dram_addr):
+        """Columns [c_lo, c_hi) of chunked_transpose_core_dram (M, N) -> (N, M_aligned): the same
+        64-column chunk body, for this engine's chunks only. c_lo / c_hi are 64-aligned."""
+        bpe, VS = 2, UE_VECTOR_SIZE
+        assert c_lo % VS == 0 and (c_hi % VS == 0 or c_hi == N), (c_lo, c_hi)
+        M_aligned = ((M - 1) // VS + 1) * VS
+        for c in range(c_lo // VS, (c_hi + VS - 1) // VS):
+            col_start = c * VS
+            col_end = min(col_start + VS, N)
+            chunk_cols = col_end - col_start
+            chunk_cols_pad = ((chunk_cols - 1) // VS + 1) * VS
+            ue.accelerator_memory_to_sram(
+                accelerator_dram_address=input_dram_addr + col_start * bpe, sram_address=URAM_A_BASE,
+                element_size=M * chunk_cols, stride_bytes_per_chunk=chunk_cols * bpe, stride_jump_bytes=N * bpe)
+            ue.sram_to_accelerator_memory(
+                sram_address=URAM_A_BASE, accelerator_dram_address=temp_dram_addr, element_size=M * chunk_cols_pad)
+            smart_bf16_permute_core(
+                ue, dims=[M, chunk_cols_pad], permute_indices=[1, 0],
+                input_dram_addr=temp_dram_addr,
+                output_dram_addr=output_dram_addr + col_start * M_aligned * bpe,
+                params_dram_addr=self.w["IDENTITY_64"],
+                temp_dram_start=temp_dram_addr + M * chunk_cols_pad * bpe)
+
+    @staticmethod
+    def _sram_add(ue, a_addr, b_addr, out_addr, n_elems):
+        """out = a + b over n_elems contiguous elements (the encoder's URAM residual adds)."""
+        ue.accelerator_memory_to_sram(a_addr, URAM_A_BASE, n_elems)
+        ue.accelerator_memory_to_sram(b_addr, URAM_B_BASE, n_elems)
+        ue.eltwise_add_core(URAM_A_BASE, URAM_B_BASE, URAM_A_BASE, n_elems)
+        ue.sram_to_accelerator_memory(URAM_A_BASE, out_addr, n_elems)
+
+    # ---- sharded subsampling stem ------------------------------------------------------------
+    def _compile_im2col_s0_sharded(self, T_mel):
+        """compile_im2col_s0 over output rows: each engine builds ITS rows of R_combined (the
+        strided mel row selection) and multiplies them by G. No cross-engine read, one round."""
+        from user_dma_core import URAM_START_ADDR, URAM_SECTION, URAM_NEAR_FULL_SIZE
+        bpe, W_in, stride, padding = 2, self.n_mels, 2, 1
+        H_out = (T_mel + 2 * padding - 3) // stride + 1
+        W_out = (W_in + 2 * padding - 3) // stride + 1
+        K_g = pad_to_multiple(3 * W_in, self.block_size)
+        N_g = W_out * 64
+        row_bytes = W_in * bpe
+        self.dma_to_accelerator_memory(self.IM2COL_R_DRAM, torch.zeros(H_out * K_g, dtype=torch.bfloat16))
+        split = _engine_split(H_out, self.num_engines)
+
+        def body(ue, e):
+            oh0, n_oh = split[e]
+            if n_oh == 0:
+                return
+            for kh in range(3):
+                lo = max(oh0, (padding - kh + stride - 1) // stride, 0)
+                hi = min(oh0 + n_oh, H_out, (T_mel + padding - kh + stride - 1) // stride)
+                n_rows = hi - lo
+                if n_rows <= 0:
+                    continue
+                first_input_row = lo * stride - padding + kh
+                read_bytes = n_rows * row_bytes
+                max_read = (URAM_NEAR_FULL_SIZE // row_bytes) * row_bytes
+                offset = 0
+                while offset < read_bytes:
+                    chunk = min(read_bytes - offset, max_read)
+                    src_row = first_input_row + (offset // row_bytes) * stride
+                    oh_base = lo + offset // row_bytes
+                    ue.ue_memcpy_from_dram(
+                        self.MEL_DRAM + src_row * W_in * bpe, chunk, 0, URAM_START_ADDR,
+                        URAM_SECTION.URAM_A.value, stride_bytes_per_chunk=row_bytes,
+                        stride_jump_bytes=stride * row_bytes)
+                    ue.ue_memcpy_to_dram(
+                        0, URAM_SECTION.URAM_A.value, URAM_START_ADDR,
+                        self.IM2COL_R_DRAM + oh_base * K_g * bpe + kh * W_in * bpe, chunk,
+                        stride_bytes_per_chunk=row_bytes, stride_jump_bytes=K_g * bpe)
+                    offset += chunk
+            ue.matmat_mul_core(M=n_oh, K=K_g, N=N_g,
+                A_DRAM_ADDR=self.IM2COL_R_DRAM + oh0 * K_g * bpe,
+                B_DRAM_ADDR=self.w["IM2COL_G_S0"],
+                OUTPUT_DRAM_ADDR=self.SUB_PATCH_DRAM + oh0 * N_g * bpe)
+
+        prog = self._compile_sharded("im2col_s0", lambda: self._round(body))
+        return prog, H_out, W_out
+
+    def _compile_sub_stage0_sharded(self, N0, padded_k, SC):
+        bpe = self.bytes_per_element
+        split = _engine_split(N0, self.num_engines)
+
+        def body(ue, e):
+            r0, n = split[e]
+            if n:
+                ue.matmat_mul_core(M=n, K=padded_k, N=SC,
+                    A_DRAM_ADDR=self.SUB_PATCH_DRAM + r0 * padded_k * bpe, B_DRAM_ADDR=self.w["SUB_CONV0_W"],
+                    OUTPUT_DRAM_ADDR=self.SUB_OUT0_DRAM + r0 * SC * bpe,
+                    C_DRAM_ADDR=self.w["SUB_CONV0_B"], clamp_enable=True)
+
+        prog = self._compile_sharded("prog_s0", lambda: self._round(body))
+        return prog, 2 * N0 * padded_k * SC
+
+    def _compile_im2col_dw_sharded(self, H_in, W_in, N_out_pad, input_dram_addr, g_key):
+        """compile_im2col_dw over channels: each engine transposes ITS channel rows, builds their
+        row selections and runs their rows of the gather matmul. Channel c only ever touches its
+        own rows of every buffer, so the whole program is one round."""
+        from user_dma_core import URAM_START_ADDR, URAM_SECTION, URAM_NEAR_FULL_SIZE
+        bpe, SC, stride, padding = 2, self.sub_channels, 2, 1
+        N_in = H_in * W_in
+        H_out = (H_in + 2 * padding - 3) // stride + 1
+        W_out = (W_in + 2 * padding - 3) // stride + 1
+        H_out_pad = N_out_pad // W_out
+        K_g = pad_to_multiple(3 * W_in, self.block_size)
+        N_g = W_out * 64
+        row_bytes = W_in * bpe
+        self.dma_to_accelerator_memory(self.IM2COL_R_DW_DRAM,
+            torch.zeros(SC * H_out_pad * K_g, dtype=torch.bfloat16))
+        M_aligned = pad_to_multiple(N_in, self.block_size)
+        use_stride = (row_bytes >= UE_VECTOR_SIZE * bpe)
+        max_read = (URAM_NEAR_FULL_SIZE // row_bytes) * row_bytes
+        split = _engine_split(SC, self.num_engines)
+
+        def body(ue, e):
+            c0, nc = split[e]
+            if nc == 0:
+                return
+            # Step 1: rows [c0, c0+nc) of the (N_in, SC) -> (SC, N_in) transpose
+            self._smart_transpose_rows(ue, N_in, SC, input_dram_addr, self.IM2COL_TRANSPOSE_DRAM, c0, c0 + nc)
+            # Step 2: per-channel row selection (the same DMAs as compile_im2col_dw)
+            for c in range(c0, c0 + nc):
+                ch_base = self.IM2COL_TRANSPOSE_DRAM + c * M_aligned * bpe
+                r_base = self.IM2COL_R_DW_DRAM + c * H_out_pad * K_g * bpe
+                for kh in range(3):
+                    oh_start = max(0, (padding - kh + stride - 1) // stride)
+                    oh_end = min(H_out, (H_in + padding - kh + stride - 1) // stride)
+                    n_rows = oh_end - oh_start
+                    if n_rows <= 0:
+                        continue
+                    first_input_row = oh_start * stride - padding + kh
+                    if use_stride:
+                        read_bytes = n_rows * row_bytes
+                        offset = 0
+                        while offset < read_bytes:
+                            chunk = min(read_bytes - offset, max_read)
+                            src_row = first_input_row + (offset // row_bytes) * stride
+                            oh_base = oh_start + offset // row_bytes
+                            ue.ue_memcpy_from_dram(
+                                ch_base + src_row * W_in * bpe, chunk, 0, URAM_START_ADDR,
+                                URAM_SECTION.URAM_A.value, stride_bytes_per_chunk=row_bytes,
+                                stride_jump_bytes=stride * row_bytes)
+                            ue.ue_memcpy_to_dram(
+                                0, URAM_SECTION.URAM_A.value, URAM_START_ADDR,
+                                r_base + oh_base * K_g * bpe + kh * W_in * bpe, chunk,
+                                stride_bytes_per_chunk=row_bytes, stride_jump_bytes=K_g * bpe)
+                            offset += chunk
+                    else:
+                        for j in range(n_rows):
+                            src_row = first_input_row + j * stride
+                            ue.ue_memcpy_from_dram(
+                                ch_base + src_row * W_in * bpe, row_bytes, 0, URAM_START_ADDR,
+                                URAM_SECTION.URAM_A.value)
+                            ue.ue_memcpy_to_dram(
+                                0, URAM_SECTION.URAM_A.value, URAM_START_ADDR,
+                                r_base + (oh_start + j) * K_g * bpe + kh * W_in * bpe, row_bytes)
+            # Step 3: this engine's channels' rows of R_all @ G
+            ue.matmat_mul_core(M=nc * H_out_pad, K=K_g, N=N_g,
+                A_DRAM_ADDR=self.IM2COL_R_DW_DRAM + c0 * H_out_pad * K_g * bpe,
+                B_DRAM_ADDR=self.w[g_key],
+                OUTPUT_DRAM_ADDR=self.SUB_PATCH_DRAM + c0 * H_out_pad * N_g * bpe)
+
+        name = "im2col_s1" if g_key == "IM2COL_G_S1" else "im2col_s2"
+        prog = self._compile_sharded(name, lambda: self._round(body))
+        return prog, H_out, W_out
+
+    def _compile_sub_stage_dw_pw_sharded(self, N_in, N_out, SC, dw_patch_addr, dw_w_key, dw_b_key, pw_w_key, pw_b_key):
+        """compile_sub_stage_dw_pw in three rounds: DW + bias over channels | the (SC, N) -> (N, SC)
+        transpose over 256-position chunks (each needs every channel) | PW over rows."""
+        bpe = self.bytes_per_element
+        N_out_pad = pad_to_multiple(N_out, self.block_size)
+        dw_bias = torch.zeros(SC, dtype=torch.bfloat16)
+        self.dma_read(DMA_DEVICE_C2H, self.w[dw_b_key], dw_bias, SC * bpe)
+        chunk = SC
+        starts = list(range(0, N_out_pad, chunk))
+        ch_split = _engine_split(SC, self.num_engines)
+        sp_split = _engine_split(len(starts), self.num_engines)
+        row_split = _engine_split(N_out_pad, self.num_engines)
+
+        def dw_body(ue, e):
+            c0, nc = ch_split[e]
+            for ch in range(c0, c0 + nc):
+                ue.matmat_mul_core(M=1, K=64, N=N_out_pad,
+                    A_DRAM_ADDR=self.w[dw_w_key] + ch * 64 * bpe,
+                    B_DRAM_ADDR=dw_patch_addr + ch * N_out_pad * 64 * bpe,
+                    OUTPUT_DRAM_ADDR=self.SUB_DW_OUT_DRAM + ch * N_out_pad * bpe)
+            for ch in range(c0, c0 + nc):
+                out_addr = self.SUB_DW_OUT_DRAM + ch * N_out_pad * bpe
+                ue.accelerator_memory_to_sram(out_addr, URAM_A_BASE, N_out_pad)
+                ue.broadcast_add(scalar=dw_bias[ch].float().item(),
+                    sram_start_addr=URAM_A_BASE, sram_wb_addr=URAM_A_BASE, element_size=N_out_pad)
+                ue.sram_to_accelerator_memory(URAM_A_BASE, out_addr, N_out_pad)
+
+        def tr_body(ue, e):
+            k0, nk = sp_split[e]
+            ptemp = self._pe("ptemp", e)
+            for c_start in starts[k0:k0 + nk]:
+                c_end = min(c_start + chunk, N_out_pad)
+                c_len = c_end - c_start
+                c_len_pad = pad_to_multiple(c_len, self.block_size)
+                for ch in range(SC):
+                    ue.accelerator_memory_to_sram(self.SUB_DW_OUT_DRAM + (ch * N_out_pad + c_start) * bpe,
+                                                  URAM_A_BASE, c_len)
+                    ue.sram_to_accelerator_memory(URAM_A_BASE, ptemp + ch * c_len_pad * bpe, c_len)
+                bf16_smart_permute_core(ue,
+                    dims=[SC, c_len_pad], permute_indices=[1, 0],
+                    input_dram_addr=ptemp,
+                    output_dram_addr=self.SUB_PW_IN_DRAM + c_start * SC * bpe,
+                    params_dram_addr=self.w["IDENTITY_64"],
+                    temp_dram_start=ptemp + SC * c_len_pad * bpe)
+
+        def pw_body(ue, e):
+            r0, n = row_split[e]
+            if n:
+                ue.matmat_mul_core(M=n, K=SC, N=SC,
+                    A_DRAM_ADDR=self.SUB_PW_IN_DRAM + r0 * SC * bpe, B_DRAM_ADDR=self.w[pw_w_key],
+                    OUTPUT_DRAM_ADDR=self.SUB_PW_IN_DRAM + r0 * SC * bpe,
+                    C_DRAM_ADDR=self.w[pw_b_key], clamp_enable=True)
+
+        def emit():
+            self._round(dw_body)
+            self._round(tr_body)
+            self._round(pw_body)
+
+        name = "prog_s1" if dw_w_key == "SUB_DW1_W" else "prog_s2"
+        prog = self._compile_sharded(name, emit)
+        flops = SC * 2 * 64 * N_out_pad + 2 * N_out * SC * SC
+        return prog, flops
+
+    def _compile_sub_flatten_linear_sharded(self, H2, W2):
+        D, bpe = self.d_model, self.bytes_per_element
+        K = W2 * self.sub_channels
+        split = _engine_split(H2, self.num_engines)
+
+        def body(ue, e):
+            r0, n = split[e]
+            if n:
+                ue.matmat_mul_core(M=n, K=K, N=D,
+                    A_DRAM_ADDR=self.SUB_PW_IN_DRAM + r0 * K * bpe, B_DRAM_ADDR=self.w["SUB_OUT_W_PERM"],
+                    OUTPUT_DRAM_ADDR=self.INPUT_DRAM + r0 * D * bpe, C_DRAM_ADDR=self.w["SUB_OUT_B"])
+
+        prog = self._compile_sharded("prog_flatten_lin", lambda: self._round(body))
+        return prog, 2 * H2 * K * D
+
     def compile_im2col_s0(self, T_mel):
         """Compile accelerator program for stage-0 im2col via permutation-matrix matmul.
 
@@ -865,6 +1384,8 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
         Must be called after mel is uploaded to MEL_DRAM.
         Returns (program_addr, H_out, W_out).
         """
+        if self.sched is not None:
+            return self._compile_im2col_s0_sharded(T_mel)
         from user_dma_core import URAM_START_ADDR, URAM_SECTION, URAM_NEAR_FULL_SIZE
         bpe = 2
         W_in = self.n_mels  # 128
@@ -1038,6 +1559,8 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
 
         Returns (program_addr, H_out, W_out).
         """
+        if self.sched is not None:
+            return self._compile_im2col_dw_sharded(H_in, W_in, N_out_pad, input_dram_addr, g_key)
         from user_dma_core import URAM_START_ADDR, URAM_SECTION, URAM_NEAR_FULL_SIZE
         bpe = 2
         SC = self.sub_channels  # 256
@@ -1142,6 +1665,8 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
         return prog, H_out, W_out
     def compile_sub_stage0(self, N0, padded_k, SC):
         """HW program: im2col patches(N0,64) @ W(64,256) + bias, ReLU. Patches pre-built on host."""
+        if self.sched is not None:
+            return self._compile_sub_stage0_sharded(N0, padded_k, SC)
         self.clear_capture_buffer()
         self.start_capture()
         self.generate_instruction_flag_clear()
@@ -1159,6 +1684,9 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
         """HW program: DW patches(N_out,64) @ kernels via per-channel matmul, then PW(N_out,256)@(256,256)+bias+ReLU.
         DW im2col patches pre-built on host at dw_patch_addr as (SC, N_out_pad, 64).
         N_out is padded to N_out_pad (next multiple of block_size) for aligned matmuls."""
+        if self.sched is not None:
+            return self._compile_sub_stage_dw_pw_sharded(N_in, N_out, SC, dw_patch_addr,
+                                                         dw_w_key, dw_b_key, pw_w_key, pw_b_key)
         bpe = self.bytes_per_element
         N_out_pad = pad_to_multiple(N_out, self.block_size)
         self.clear_capture_buffer()
@@ -1215,6 +1743,8 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
         """HW program: read stage-2 output (N2, SC) directly from SUB_PW_IN_DRAM as (H2, W2*SC)
         and multiply by permuted weight to produce (H2, D) at INPUT_DRAM.
         The column permute is absorbed into the weight matrix (SUB_OUT_W_PERM)."""
+        if self.sched is not None:
+            return self._compile_sub_flatten_linear_sharded(H2, W2)
         D = self.d_model
         K = W2 * self.sub_channels  # W2*SC = 4096
         self.clear_capture_buffer()
@@ -1265,6 +1795,8 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
             toeplitz_addrs: list of 24 DRAM addresses for Toeplitz DW conv matrices
             bn_tiled: list of 24 (tiled_scale_addr, tiled_shift_addr) tuples
         """
+        if self.sched is not None:
+            return self._compile_encoder_sharded(L_pad, toeplitz_addrs, bn_tiled)
         D, FF, H_heads, dk = self.d_model, self.ff_dim, self.num_heads, self.head_dim
         bpe = self.bytes_per_element
         P = 2 * L_pad - 1
@@ -1445,6 +1977,242 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
         self.allocate_program_dram(program_bytes)
         self.enc_flops = total_flops
         return program_addr, program_bytes
+    # ---- sharded encoder --------------------------------------------------------------------
+    def _encoder_flops(self, L_pad):
+        """compile_encoder's counted FLOPs (its total_flops), term for term. Sharding splits the
+        work between engines without changing it, so the count is the same at every N."""
+        D, FF, H, dk, VS = self.d_model, self.ff_dim, self.num_heads, self.head_dim, UE_VECTOR_SIZE
+        L = L_pad
+        P_pad = pad_to_multiple(2 * L - 1, self.block_size)
+        La = pad_to_multiple(L, VS)
+        ff = 2 * L * D * FF + 2 * L * FF * D + 2 * L * D
+        per = 2 * ff
+        per += 3 * 2 * L * D * D + 2 * P_pad * D * D
+        per += H * (2 * L * dk * L + 2 * L * dk * P_pad + 2 * L * L * L
+                    + (dk // VS) * dk * 2 * VS * La + 2 * L * L * dk)
+        per += 2 * L * D * D + L * D
+        per += (2 * 2 * L * D * D + (D // VS) * D * 2 * VS * La + D * 2 * L * L + 2 * D * L * L
+                + (L // VS) * L * 2 * VS * pad_to_multiple(D, VS) + 2 * L * D * D + L * D)
+        return per * self.num_layers
+
+    def _enc_ff_rows(self, ue, la, pfx, r0, n, L_pad):
+        """Half-step FF module (pfx FF1 / FF2) on rows [r0, r0+n): compile_encoder's sequence."""
+        D, bpe = self.d_model, self.bytes_per_element
+        FF_HALF = self.ff_dim // 2
+        off = r0 * D * bpe
+        ue.layer_norm_core_dram(M=n, N=D, A_DRAM_ADDR=self.INPUT_DRAM + off, OUTPUT_DRAM_ADDR=self.LN_OUT_DRAM + off,
+                                GAMMA_DRAM_ADDR=la[f"LN_{pfx}_WEIGHT"], BETA_DRAM_ADDR=la[f"LN_{pfx}_BIAS"])
+        mid_lo = self.FF_MID_DRAM + r0 * FF_HALF * bpe                  # FF_MID = [L_pad, FF/2] LO | HI
+        mid_hi = self.FF_MID_DRAM + (L_pad + r0) * FF_HALF * bpe
+        ue.matmat_mul_core(M=n, K=D, N=FF_HALF, A_DRAM_ADDR=self.LN_OUT_DRAM + off,
+                           B_DRAM_ADDR=la[f"{pfx}_W1_LO"], OUTPUT_DRAM_ADDR=mid_lo, silu_enable=True)
+        ue.matmat_mul_core(M=n, K=D, N=FF_HALF, A_DRAM_ADDR=self.LN_OUT_DRAM + off,
+                           B_DRAM_ADDR=la[f"{pfx}_W1_HI"], OUTPUT_DRAM_ADDR=mid_hi, silu_enable=True)
+        ue.matmat_mul_core(M=n, K=FF_HALF, N=D, A_DRAM_ADDR=mid_lo,
+                           B_DRAM_ADDR=la[f"{pfx}_W2_LO"], OUTPUT_DRAM_ADDR=self.FF_OUT_DRAM + off)
+        ue.matmat_mul_core(M=n, K=FF_HALF, N=D, A_DRAM_ADDR=mid_hi,
+                           B_DRAM_ADDR=la[f"{pfx}_W2_HI"], OUTPUT_DRAM_ADDR=self.LN_OUT_DRAM + off)
+        self._sram_add(ue, self.FF_OUT_DRAM + off, self.LN_OUT_DRAM + off, self.FF_OUT_DRAM + off, n * D)
+        half_step_residual_core_dram(ue, M=n, N=D, RESIDUAL_DRAM_ADDR=self.INPUT_DRAM + off,
+                                     FF_DRAM_ADDR=self.FF_OUT_DRAM + off, OUTPUT_DRAM_ADDR=self.INPUT_DRAM + off)
+
+    def _enc_rows_ff1_qkv(self, ue, la, row, prow):
+        """Row stretch 1: FF1, LN_attn, Q/K/V on this engine's L_pad rows; the positional projection
+        on its P_pad rows (POS_EMB rows are independent of the sequence rows)."""
+        D, bpe = self.d_model, self.bytes_per_element
+        L_pad = self._enc_L_pad
+        r0, n = row
+        if n:
+            off = r0 * D * bpe
+            self._enc_ff_rows(ue, la, "FF1", r0, n, L_pad)
+            ue.layer_norm_core_dram(M=n, N=D, A_DRAM_ADDR=self.INPUT_DRAM + off, OUTPUT_DRAM_ADDR=self.LN_OUT_DRAM + off,
+                                    GAMMA_DRAM_ADDR=la["LN_ATTN_WEIGHT"], BETA_DRAM_ADDR=la["LN_ATTN_BIAS"])
+            for key, out in (("ATTN_Q_W", self.Q_DRAM), ("ATTN_K_W", self.K_DRAM), ("ATTN_V_W", self.V_DRAM)):
+                ue.matmat_mul_core(M=n, K=D, N=D, A_DRAM_ADDR=self.LN_OUT_DRAM + off,
+                                   B_DRAM_ADDR=la[key], OUTPUT_DRAM_ADDR=out + off)
+        p0, pn = prow
+        if pn:
+            ue.matmat_mul_core(M=pn, K=D, N=D, A_DRAM_ADDR=self.POS_EMB_DRAM + p0 * D * bpe,
+                               B_DRAM_ADDR=la["ATTN_POS_W"], OUTPUT_DRAM_ADDR=self.POS_PROJ_DRAM + p0 * D * bpe)
+
+    def _enc_attn_head(self, ue, la, h, L_pad, P_pad, l_reg, scr):
+        """One head of relative-position attention: compile_encoder's per-head sequence on engine
+        `ue`, with that engine's scratch. Reads the FULL Q/K/V/P columns of head h (no row offset:
+        the head owns every row) and writes only head h's columns of ATTN_OUT."""
+        D, dk, bpe = self.d_model, self.head_dim, self.bytes_per_element
+        A, B = scr["att_a"], scr["att_b"]
+        SCORE, POS, REL, VT, PT = scr["att_score"], scr["att_pos"], scr["att_rel"], scr["att_vt"], scr["ptemp"]
+        h_off = h * dk * bpe
+        col = dict(stride_bytes_per_chunk=dk * bpe, stride_jump_bytes=D * bpe)
+        # Q_h + bias_u
+        ue.accelerator_memory_to_sram(self.Q_DRAM + h_off, URAM_A_BASE, L_pad * dk, **col)
+        ue.accelerator_memory_to_sram(la["ATTN_BIAS_U_TILED"][h], URAM_B_BASE, L_pad * dk)
+        ue.eltwise_add_core(URAM_A_BASE, URAM_B_BASE, URAM_A_BASE, L_pad * dk)
+        ue.sram_to_accelerator_memory(URAM_A_BASE, A, L_pad * dk)
+        # K_h, content scores
+        ue.accelerator_memory_to_sram(self.K_DRAM + h_off, URAM_A_BASE, L_pad * dk, **col)
+        ue.sram_to_accelerator_memory(URAM_A_BASE, B, L_pad * dk)
+        ue.matmat_mul_core(M=L_pad, K=dk, N=L_pad, A_DRAM_ADDR=A, B_DRAM_ADDR=B,
+                           OUTPUT_DRAM_ADDR=SCORE, gpr_M_reg=l_reg)
+        # Q_h + bias_v, P_h, positional scores, rel_shift
+        ue.accelerator_memory_to_sram(self.Q_DRAM + h_off, URAM_A_BASE, L_pad * dk, **col)
+        ue.accelerator_memory_to_sram(la["ATTN_BIAS_V_TILED"][h], URAM_B_BASE, L_pad * dk)
+        ue.eltwise_add_core(URAM_A_BASE, URAM_B_BASE, URAM_A_BASE, L_pad * dk)
+        ue.sram_to_accelerator_memory(URAM_A_BASE, A, L_pad * dk)
+        ue.accelerator_memory_to_sram(self.POS_PROJ_DRAM + h_off, URAM_A_BASE, P_pad * dk, **col)
+        ue.sram_to_accelerator_memory(URAM_A_BASE, B, P_pad * dk)
+        ue.matmat_mul_core(M=L_pad, K=dk, N=P_pad, A_DRAM_ADDR=A, B_DRAM_ADDR=B,
+                           OUTPUT_DRAM_ADDR=POS, gpr_M_reg=l_reg)
+        rel_shift_core_dram(ue, L=L_pad, INPUT_DRAM_ADDR=POS, OUTPUT_DRAM_ADDR=REL, input_row_stride=P_pad)
+        # content + pos, scale, masked softmax
+        score_elems = L_pad * L_pad
+        ue.accelerator_memory_to_sram(SCORE, URAM_A_BASE, score_elems)
+        ue.accelerator_memory_to_sram(REL, URAM_B_BASE, score_elems)
+        ue.eltwise_add_core(URAM_A_BASE, URAM_B_BASE, URAM_A_BASE, score_elems)
+        ue.broadcast_mul(scalar=1.0 / math.sqrt(dk), sram_start_addr=URAM_A_BASE, sram_wb_addr=URAM_A_BASE,
+                         element_size=score_elems)
+        ue.sram_to_accelerator_memory(URAM_A_BASE, SCORE, score_elems)
+        ue.matmat_mul_core(M=L_pad, K=L_pad, N=L_pad, A_DRAM_ADDR=SCORE, B_DRAM_ADDR=self.IDENTITY_LPAD_DRAM,
+                           OUTPUT_DRAM_ADDR=SCORE, softmax_enable=True, C_DRAM_ADDR=self.ATTN_MASK_DRAM,
+                           bias_mode="full_matrix", gpr_M_reg=l_reg)
+        # V_h -> transpose -> attn @ V_h -> head h's columns of ATTN_OUT (256 B chunks, line aligned)
+        ue.accelerator_memory_to_sram(self.V_DRAM + h_off, URAM_A_BASE, L_pad * dk, **col)
+        ue.sram_to_accelerator_memory(URAM_A_BASE, B, L_pad * dk)
+        chunked_transpose_core_dram(ue, M=L_pad, N=dk, input_dram_addr=B, output_dram_addr=VT,
+                                    identity_dram_addr=self.w["IDENTITY_64"], temp_dram_addr=PT)
+        ue.matmat_mul_core(M=L_pad, K=L_pad, N=dk, A_DRAM_ADDR=SCORE, B_DRAM_ADDR=VT,
+                           OUTPUT_DRAM_ADDR=A, gpr_M_reg=l_reg)
+        ue.accelerator_memory_to_sram(A, URAM_A_BASE, L_pad * dk)
+        ue.sram_to_accelerator_memory(URAM_A_BASE, self.ATTN_OUT_DRAM + h_off, L_pad * dk, **col)
+
+    def _enc_rows_attn_out_glu(self, ue, la, row):
+        """Row stretch 2: out-proj + residual, LN_conv, PW1a / PW1b(sigmoid), GLU."""
+        D, bpe = self.d_model, self.bytes_per_element
+        r0, n = row
+        if not n:
+            return
+        off = r0 * D * bpe
+        ue.matmat_mul_core(M=n, K=D, N=D, A_DRAM_ADDR=self.ATTN_OUT_DRAM + off,
+                           B_DRAM_ADDR=la["ATTN_OUT_W"], OUTPUT_DRAM_ADDR=self.FF_OUT_DRAM + off)
+        self._sram_add(ue, self.INPUT_DRAM + off, self.FF_OUT_DRAM + off, self.INPUT_DRAM + off, n * D)
+        ue.layer_norm_core_dram(M=n, N=D, A_DRAM_ADDR=self.INPUT_DRAM + off, OUTPUT_DRAM_ADDR=self.LN_OUT_DRAM + off,
+                                GAMMA_DRAM_ADDR=la["LN_CONV_WEIGHT"], BETA_DRAM_ADDR=la["LN_CONV_BIAS"])
+        ue.matmat_mul_core(M=n, K=D, N=D, A_DRAM_ADDR=self.LN_OUT_DRAM + off,
+                           B_DRAM_ADDR=la["CONV_PW1A_W"], OUTPUT_DRAM_ADDR=self.CONV_A_DRAM + off)
+        ue.matmat_mul_core(M=n, K=D, N=D, A_DRAM_ADDR=self.LN_OUT_DRAM + off,
+                           B_DRAM_ADDR=la["CONV_PW1B_W"], OUTPUT_DRAM_ADDR=self.CONV_B_DRAM + off,
+                           sigmoid_enable=True)
+        ue.accelerator_memory_to_sram(self.CONV_A_DRAM + off, URAM_A_BASE, n * D)
+        ue.accelerator_memory_to_sram(self.CONV_B_DRAM + off, URAM_B_BASE, n * D)
+        ue.eltwise_mul_core(URAM_A_BASE, URAM_B_BASE, URAM_A_BASE, n * D)
+        ue.sram_to_accelerator_memory(URAM_A_BASE, self.CONV_A_DRAM + off, n * D)
+
+    def _enc_channels_conv(self, ue, la, chan, t_addr, bn, e):
+        """Channel stretch: channels [c0, c0+nc) of the conv module's channel-first middle.
+        GLU (L_pad, D) columns -> CONV_T rows (D, L_pad); Toeplitz DW conv, BN, SiLU on those rows;
+        transpose back into this engine's staging and scatter into CONV_B's columns [c0, c0+nc)
+        (nc*2 B chunks starting on a 128 B line). Channel blocks are 64-aligned."""
+        D, bpe = self.d_model, self.bytes_per_element
+        L_pad = self._enc_L_pad
+        c0, nc = chan
+        if not nc:
+            return
+        ptemp, bt = self._pe("ptemp", e), self._pe("bt", e)
+        self._transpose_col_range(ue, L_pad, D, c0, c0 + nc, self.CONV_A_DRAM, self.CONV_T_DRAM, ptemp)
+        for ch in range(c0, c0 + nc):
+            ue.matmat_mul_core(M=1, K=L_pad, N=L_pad, A_DRAM_ADDR=self.CONV_T_DRAM + ch * L_pad * bpe,
+                               B_DRAM_ADDR=t_addr + ch * L_pad * L_pad * bpe,
+                               OUTPUT_DRAM_ADDR=self.CONV_DW_DRAM + ch * L_pad * bpe)
+        coff = c0 * L_pad * bpe
+        batch_norm_core_dram(ue, C=nc, L=L_pad, A_DRAM_ADDR=self.CONV_DW_DRAM + coff,
+                             OUTPUT_DRAM_ADDR=self.CONV_DW_DRAM + coff,
+                             SCALE_DRAM_ADDR=la["CONV_BN_SCALE"] + c0 * bpe,
+                             SHIFT_DRAM_ADDR=la["CONV_BN_SHIFT"] + c0 * bpe,
+                             tiled_scale_addr=bn[0] + coff, tiled_shift_addr=bn[1] + coff)
+        silu_core_dram(ue, M=nc, N=L_pad, A_DRAM_ADDR=self.CONV_DW_DRAM + coff,
+                       OUTPUT_DRAM_ADDR=self.CONV_OUT_DRAM + coff, IDENTITY_DRAM_ADDR=self.IDENTITY_LPAD_DRAM)
+        chunked_transpose_core_dram(ue, M=nc, N=L_pad, input_dram_addr=self.CONV_OUT_DRAM + coff,
+                                    output_dram_addr=bt, identity_dram_addr=self.w["IDENTITY_64"],
+                                    temp_dram_addr=ptemp)
+        rows_per = max(1, user_dma_core.URAM_NEAR_FULL_ELEMENTS // nc)
+        for r0, take in ue.chunk_ranges(L_pad, rows_per):
+            ue.accelerator_memory_to_sram(bt + r0 * nc * bpe, URAM_A_BASE, take * nc)
+            ue.sram_to_accelerator_memory(URAM_A_BASE, self.CONV_B_DRAM + r0 * D * bpe + c0 * bpe, take * nc,
+                                          stride_bytes_per_chunk=nc * bpe, stride_jump_bytes=D * bpe)
+
+    def _enc_rows_pw2_ff2(self, ue, la, row):
+        """Row stretch 3: PW2 + residual, FF2, the layer's final LayerNorm."""
+        D, bpe = self.d_model, self.bytes_per_element
+        r0, n = row
+        if not n:
+            return
+        off = r0 * D * bpe
+        ue.matmat_mul_core(M=n, K=D, N=D, A_DRAM_ADDR=self.CONV_B_DRAM + off,
+                           B_DRAM_ADDR=la["CONV_PW2_W"], OUTPUT_DRAM_ADDR=self.CONV_OUT_DRAM + off)
+        self._sram_add(ue, self.INPUT_DRAM + off, self.CONV_OUT_DRAM + off, self.INPUT_DRAM + off, n * D)
+        self._enc_ff_rows(ue, la, "FF2", r0, n, self._enc_L_pad)
+        ue.layer_norm_core_dram(M=n, N=D, A_DRAM_ADDR=self.INPUT_DRAM + off, OUTPUT_DRAM_ADDR=self.INPUT_DRAM + off,
+                                GAMMA_DRAM_ADDR=la["LN_OUT_WEIGHT"], BETA_DRAM_ADDR=la["LN_OUT_BIAS"])
+
+    def _compile_encoder_sharded(self, L_pad, toeplitz_addrs, bn_tiled):
+        """compile_encoder over N engines: 4 rounds per layer (rows | heads | rows | channels), the
+        last row stretch of layer i merged with the first of layer i+1. See the module docstring."""
+        D, bpe = self.d_model, self.bytes_per_element
+        P_pad = pad_to_multiple(2 * L_pad - 1, self.block_size)
+        ne = self.num_engines
+        rows = _engine_split(L_pad, ne)                       # unaligned: L_pad is 1-3 blocks of 64
+        prows = _engine_split(P_pad, ne)
+        heads = _engine_split(self.num_heads, ne)
+        chans = _engine_split(D, ne, align=self.block_size)   # 16 blocks of 64 channels
+        S = self.sched
+        self._enc_L_pad = L_pad
+        l_regs = {}
+        att_names = ("att_a", "att_b", "att_score", "att_pos", "att_rel", "att_vt", "ptemp")
+
+        def emit():
+            # L_pad in one register per engine: the head matmuls keep compile_encoder's runtime-M path.
+            for e, ue in enumerate(S.engines):
+                l_regs[e] = ue.alloc_isa_reg()
+                ue.generate_instruction_add_set(l_regs[e], L_pad)
+            la0 = self.layer_addrs[0]
+            self._round(lambda ue, e: self._enc_rows_ff1_qkv(ue, la0, rows[e], prows[e]))
+            for li in range(self.num_layers):
+                la = self.layer_addrs[li]
+                nxt = self.layer_addrs[li + 1] if li + 1 < self.num_layers else None
+
+                def heads_body(ue, e, la=la):
+                    h0, nh = heads[e]
+                    scr = {k: self._pe(k, e) for k in att_names}
+                    for h in range(h0, h0 + nh):
+                        self._enc_attn_head(ue, la, h, L_pad, P_pad, l_regs[e], scr)
+
+                def conv_body(ue, e, la=la, li=li):
+                    self._enc_channels_conv(ue, la, chans[e], toeplitz_addrs[li], bn_tiled[li], e)
+
+                def tail_body(ue, e, la=la, nxt=nxt):
+                    self._enc_rows_pw2_ff2(ue, la, rows[e])
+                    if nxt is not None:
+                        self._enc_rows_ff1_qkv(ue, nxt, rows[e], prows[e])
+                    elif rows[e][1]:
+                        off, n_el = rows[e][0] * D * bpe, rows[e][1] * D
+                        ue.accelerator_memory_to_sram(self.INPUT_DRAM + off, URAM_A_BASE, n_el)
+                        ue.sram_to_accelerator_memory(URAM_A_BASE, self.ENC_OUT_DRAM + off, n_el)
+
+                self._round(heads_body)
+                self._round(lambda ue, e, la=la: self._enc_rows_attn_out_glu(ue, la, rows[e]))
+                self._round(conv_body)
+                self._round(tail_body)
+                _original_print(f"\r  Compiling encoder layer {li + 1}/{self.num_layers} ({ne} engines)",
+                                end="", flush=True)
+            _original_print()
+            self.release_isa_reg()     # the primary's L_pad register (workers reset per program)
+
+        prog = self._compile_sharded("encoder", emit)
+        self.enc_flops = self._encoder_flops(L_pad)
+        _original_print("  Encoder worker programs: " + ", ".join(
+            f"{size / 2**20:.1f} MB" for _, size in self.worker_progs[prog]))
+        return prog, self.get_program_dram_addr() - prog
+
     def compile_decoder(self):
         """Compile decoder programs with on-device DMA (no host round-trips per step).
 
@@ -1660,6 +2428,12 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
                 "rebuilding weights and programs together"
             )
             return False
+        if programs_meta.get("engines", 1) != self.num_engines:
+            _original_print(
+                f"  Programs bin was compiled for --engines {programs_meta.get('engines', 1)}, this run uses "
+                f"--engines {self.num_engines}; rebuilding weights and programs together"
+            )
+            return False
         total = meta["size"]
         CHUNK = 1 * 1024 * 1024
         with open(bin_path, "rb") as f:
@@ -1678,25 +2452,34 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
         bin_dir = os.path.join(self.script_dir, "parakeet_bin")
         bin_path = os.path.join(bin_dir, "programs.bin")
         meta_path = os.path.join(bin_dir, "programs.json")
-        manifest = {"L_pad": L_pad, "programs": {}, "flops": dict(flops or {})}
+        manifest = {"L_pad": L_pad, "engines": self.num_engines, "programs": {}, "flops": dict(flops or {})}
         all_bytes = bytearray()
+        worker_bytes = bytearray()   # --engines N > 1: each sharded program's worker programs
         for name, (addr, size) in program_addrs.items():
             buf = bytearray(size)
             self.dma_read(DMA_DEVICE_C2H, addr, buf, size)
             manifest["programs"][name] = {"offset": len(all_bytes), "size": size}
             all_bytes.extend(buf)
+            workers = []
+            for waddr, wsize in self.worker_progs.get(addr, []):
+                wbuf = bytearray(wsize)
+                self.dma_read(DMA_DEVICE_C2H, waddr, wbuf, wsize)
+                workers.append({"addr": waddr, "offset": len(worker_bytes), "size": wsize})
+                worker_bytes.extend(wbuf)
+            if workers:
+                manifest["programs"][name]["workers"] = workers
         with open(bin_path, "wb") as f:
             f.write(all_bytes)
+        workers_path = os.path.join(bin_dir, "programs_workers.bin")
+        if worker_bytes:
+            with open(workers_path, "wb") as f:
+                f.write(worker_bytes)
+        elif os.path.exists(workers_path):
+            os.remove(workers_path)      # a single-engine image has none; drop a stale one
         with open(meta_path, "w") as f:
             json.dump(manifest, f)
-        # slave copy unused on single-engine
-        # slave_bin_path = os.path.join(bin_dir, "programs_slave.bin")
-        # slave_meta_path = os.path.join(bin_dir, "programs_slave.json")
-        # with open(slave_bin_path, "wb") as f:
-        #     f.write(all_bytes)
-        # with open(slave_meta_path, "w") as f:
-        #     json.dump(manifest, f)
-        _original_print(f"  Programs dumped: {len(all_bytes)} bytes → {bin_path}")
+        _original_print(f"  Programs dumped: {len(all_bytes)} bytes → {bin_path}"
+                        + (f" (+ {len(worker_bytes)} bytes of worker programs)" if worker_bytes else ""))
     def load_programs(self, L_pad):
         """Load compiled programs from bin. Returns dict of {name: dram_addr} or None if not found."""
         bin_dir = os.path.join(self.script_dir, "parakeet_bin")
@@ -1709,8 +2492,16 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
         if manifest.get("L_pad") != L_pad:
             _original_print(f"  Bin L_pad={manifest.get('L_pad')} != current {L_pad}, recompiling")
             return None
+        if manifest.get("engines", 1) != self.num_engines:
+            _original_print(f"  Bin was compiled for --engines {manifest.get('engines', 1)}, this run uses "
+                            f"--engines {self.num_engines}")
+            return None
         with open(bin_path, "rb") as f:
             all_bytes = f.read()
+        worker_bytes = b""
+        if self.num_engines > 1:
+            with open(os.path.join(bin_dir, "programs_workers.bin"), "rb") as f:
+                worker_bytes = f.read()
         self.program_flops = manifest.get("flops", {})
         addrs = {}
         for name, meta in manifest["programs"].items():
@@ -1719,6 +2510,21 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
             self.dma_write(DMA_DEVICE_H2C, addr, data, len(data))
             self.allocate_program_dram(len(data))
             addrs[name] = addr
+            workers = []
+            for i, wm in enumerate(meta.get("workers", []), start=1):
+                # Worker programs embed absolute addresses (their scratch, their slot): they must land
+                # exactly where they were compiled. Same engine count + same tensor_init order => same.
+                w = self.sched.workers[i - 1]
+                assert w.get_program_dram_addr() == wm["addr"], (
+                    f"{name}: worker {i} program compiled at 0x{wm['addr']:X}, would load at "
+                    f"0x{w.get_program_dram_addr():X}; rebuild without --run-from-bin")
+                wdata = worker_bytes[wm["offset"]:wm["offset"] + wm["size"]]
+                self.dma_write(DMA_DEVICE_H2C, wm["addr"], wdata, len(wdata))
+                w.allocate_program_dram(len(wdata))
+                workers.append((wm["addr"], wm["size"]))
+            if workers:
+                self.worker_progs[addr] = workers
+                self.worker_prog_names[name] = addr
         _original_print(f"  Programs loaded: {len(all_bytes)} bytes from bin")
         return addrs
     # -----------------------------------------------------------------------
@@ -1809,7 +2615,8 @@ def write_run_summary(engine, args, *, audio_path, audio_dur, T_mel, L, L_pad, m
     """
     clock_ns = getattr(engine, "_clock_period_ns", None) or user_dma_core.CLOCK_CYCLE_TIME_NS
     freq_mhz = 1000.0 / clock_ns if clock_ns else 0.0
-    peak = freq_mhz * 128 / 1000.0  # GFLOPS: 128 lanes x 1 core
+    ne = getattr(engine, "num_engines", 1)
+    peak = freq_mhz * 128 / 1000.0 * ne  # GFLOPS: 128 lanes x cores in use (the decoder uses 1 of them)
     try:
         hw = f"0x{engine.user_read_reg32(user_dma_core.UE_FPGA_VERSION_ADDR) & 0xFFFFFFFF:08x}"
     except Exception as exc:  # noqa: BLE001 - the summary states what it could not read
@@ -1847,8 +2654,10 @@ def write_run_summary(engine, args, *, audio_path, audio_dur, T_mel, L, L_pad, m
         f"- **Clock:** {clock_ns:.4f} ns ({freq_mhz:.1f} MHz)",
         f"- **AXI data width:** {user_dma_core.UE_AXI_DATA_WIDTH_BITS} bits",
         f"- **DRAM:** {user_dma_core.AVAILABLE_DRAM_SIZE_GB} GiB",
-        f"- **Cores in use:** 1 of {user_dma_core.ANDROMEDA_CORE_COUNT} reported",
-        f"- **Peak throughput:** {peak:.1f} GFLOPS ({freq_mhz:.1f} MHz x 128 x 1 core)", "",
+        f"- **Cores in use:** {ne} of {user_dma_core.ANDROMEDA_CORE_COUNT} reported"
+        + (" (stem + encoder sharded; the TDT decoder runs on engine 0)" if ne > 1 else ""),
+        f"- **Peak throughput:** {peak:.1f} GFLOPS ({freq_mhz:.1f} MHz x 128 x {ne} core{'s' if ne > 1 else ''})",
+        "",
         "## Weights and programs", "",
         f"- **Weight bin:** `params.bin` - {size('params.bin')}",
         f"- **Programs:** `programs.bin` - {size('programs.bin')} (mel programs compiled per utterance)", "",
@@ -1877,7 +2686,7 @@ def write_run_summary(engine, args, *, audio_path, audio_dur, T_mel, L, L_pad, m
         f"{dec_hw_us / 1e3 / dec_steps:.2f} ms HW per step" if dec_steps else "- **Decoder:** no steps",
         "", "## Output", "", "```", text, "```", "",
     ]
-    out = os.path.join(SCRIPT_DIR, f"parakeet_test_{args.dev}.md")
+    out = os.path.join(SCRIPT_DIR, f"parakeet_test_{args.dev}{f'_e{ne}' if ne > 1 else ''}.md")
     with open(out, "w") as f:
         f.write("\n".join(lines))
     return out
@@ -1891,6 +2700,9 @@ def main():
     parser.add_argument("--run-from-bin", dest="run_from_bin", action="store_true",
                         help="Skip weight staging and compile; load params.bin + programs.bin from parakeet_bin/ "
                              "(error if missing or built for another L_pad). Default: rebuild and recompile.")
+    parser.add_argument("--engines", type=str, default="1",
+                        help="Engines to shard the subsampling stem and encoder over: N or 'max' (default 1, "
+                             "the single-engine programs unchanged). The TDT decoder stays on engine 0.")
     args = parser.parse_args()
 
     global _SILENT_MODE
@@ -1901,6 +2713,10 @@ def main():
     user_dma_core.configure_clock_from_hardware()
     print(f"FPGA profile: device={args.device}")
     print(user_dma_core.hardware_info_summary())
+    num_engines = resolve_engines(args.engines)
+    if num_engines > 1:
+        from multi_engine_decode import reset_engine_queues
+        reset_engine_queues(num_engines)     # a killed run can leave worker queues mid-program
     audio_path = args.audio or os.path.join(SCRIPT_DIR, cfg["defaults"]["default_audio"])
 
     import torchaudio
@@ -1916,7 +2732,10 @@ def main():
     _original_print(f"Parakeet-TDT-0.6B on {user_dma_core.DMA_DEVICE_H2C} ({audio_dur:.1f}s audio)")
 
     # --- Init engine ---
-    engine = Parakeet_UnifiedEngine()
+    engine = Parakeet_UnifiedEngine(engines=num_engines)
+    if num_engines > 1:
+        _original_print(f"  Multi-engine: {num_engines} engines, worker slots "
+                        f"{engine.worker_slot_bytes >> 20} MB at 0x{PARAKEET_WORKER_ARENA_BASE:X}")
 
     # --- Mel spectrogram: power spec on CPU, matmul+log on accelerator, norm on CPU ---
     Parakeet_UnifiedEngine.ensure_model_files()
@@ -1941,7 +2760,8 @@ def main():
     params_loaded = engine.load_params(L_pad) if args.run_from_bin else False
     if args.run_from_bin and not params_loaded:
         _original_print("ERROR: --run-from-bin: parakeet_bin/params.bin + programs.bin missing or built for "
-                        f"another L_pad (need {L_pad}); run without --run-from-bin first")
+                        f"another L_pad / engine count (need L_pad {L_pad}, --engines {num_engines}); "
+                        "run without --run-from-bin first")
         sys.exit(1)
     if not params_loaded:
         _original_print("  Loading weights...", end=" ", flush=True)
@@ -2030,7 +2850,8 @@ def main():
     loaded = engine.load_programs(L_pad) if args.run_from_bin else None
     if args.run_from_bin and not loaded:
         _original_print(f"ERROR: --run-from-bin: parakeet_bin/programs.bin missing or built for another L_pad "
-                        f"(need {L_pad}); run without --run-from-bin first")
+                        f"/ engine count (need L_pad {L_pad}, --engines {num_engines}); "
+                        "run without --run-from-bin first")
         sys.exit(1)
     if loaded:
         im2col_s0 = loaded["im2col_s0"]
@@ -2077,6 +2898,10 @@ def main():
             next_addr = all_progs[i + 1][1] if i + 1 < len(all_progs) else prog_end
             sized[name] = (addr, next_addr - addr)
         engine.dump_programs(sized, L_pad, engine.program_flops)
+        if engine.worker_progs:
+            for name, addr in engine.worker_prog_names.items():
+                _original_print(f"  {name}: worker programs " + ", ".join(
+                    f"{sz / 2**10:.0f} KB" for _, sz in engine.worker_progs[addr]))
     engine.progs = {"pred": (pred_prog, 0), "joint_tok": (tok_prog, 0), "joint_dur": (dur_prog, 0), "state_restore": (restore_prog, 0)}
 
     # --- HW mel pipeline program (always compiled — T_mel varies per utterance) ---
@@ -2119,14 +2944,14 @@ def main():
     # Transpose to (T_mel_padded, 128) at MEL_DRAM
     sub_hw_us += engine.program_execute(engine.mel_transpose_prog)[0]
     engine.dma_to_accelerator_memory(engine.SUB_OUT0_DRAM, torch.zeros(N0 * SC, dtype=torch.bfloat16))
-    sub_hw_us += engine.program_execute(im2col_s0)[0]
-    sub_hw_us += engine.program_execute(prog_s0)[0]
-    sub_hw_us += engine.program_execute(im2col_s1)[0]
-    sub_hw_us += engine.program_execute(prog_s1)[0]
-    sub_hw_us += engine.program_execute(im2col_s2)[0]
-    sub_hw_us += engine.program_execute(prog_s2)[0]
+    sub_hw_us += engine.run_program(im2col_s0)[0]
+    sub_hw_us += engine.run_program(prog_s0)[0]
+    sub_hw_us += engine.run_program(im2col_s1)[0]
+    sub_hw_us += engine.run_program(prog_s1)[0]
+    sub_hw_us += engine.run_program(im2col_s2)[0]
+    sub_hw_us += engine.run_program(prog_s2)[0]
     engine.dma_to_accelerator_memory(engine.INPUT_DRAM, torch.zeros(L_pad * D, dtype=torch.bfloat16))
-    sub_hw_us += engine.program_execute(prog_flatten_lin)[0]
+    sub_hw_us += engine.run_program(prog_flatten_lin)[0]
     if L_pad > H2:
         ef = torch.zeros((L_pad - H2) * D, dtype=torch.bfloat16)
         ef[0::2] = 0.1; ef[1::2] = -0.1
@@ -2134,10 +2959,8 @@ def main():
     t_sub_done = _time.perf_counter()
 
     # --- Encoder ---
-    engine.start_execute_from_dram(enc_prog_addr)
-    engine.wait_queue(120.0)
+    enc_hw_us = engine.run_program(enc_prog_addr, timeout=120.0)[0]
     t_enc_done = _time.perf_counter()
-    enc_hw_us = engine.report_latency_in_us()
 
     # --- Decoder ---
     hw_enc_out = read_dram(engine, engine.INPUT_DRAM, L_pad * D)
@@ -2184,7 +3007,7 @@ def main():
     result = {"decoded_text": hw_text}
     result.update(_shared_report(
         {"audio": audio_path, "length": f"{audio_dur:.2f} s, {T_mel} mel frames, {L} encoder frames"},
-        1,
+        engine.num_engines,
         [("mel+subsampling", sub_hw_us / 1e6,
           (mel_flops + pf["subsampling"]) / 1e9 if "subsampling" in pf else None),
          (f"encoder_{engine.num_layers}L", enc_hw_us / 1e6, pf["encoder"] / 1e9 if "encoder" in pf else None),
