@@ -7,6 +7,8 @@ executed on the Unified Engine accelerator.
 Usage:
     python mobilesam_test.py [--dev xdma0] [--device kintex7] [--cycle 5.15]
     python mobilesam_test.py --run-from-bin   # reuse mobilesam_bin/params.bin + programs.bin
+    python mobilesam_test.py --engines 8      # shard the image encoder over 8 engines (or N|max);
+                                              # the mask decoder stays on engine 0, no bins dumped
 
 Every run rebuilds params from mobile_sam.pt and recompiles, then dumps
 mobilesam_bin/params.bin + programs.bin (params carry the tensor layout the programs
@@ -46,6 +48,7 @@ _warnings.filterwarnings("ignore")
 import torch.nn as _nn
 
 from nn_lib import flash_attention_batched_pbi
+from multi_engine_shard import MultiEngineScheduler, PrivateArena, model_multicore_layout
 
 COMPUTE_DTYPE = torch.bfloat16
 
@@ -121,7 +124,7 @@ _FLOP_PER_ELEMENT_OPS = ("eltwise_add_core", "eltwise_mul_core", "eltwise_sub_co
                          "broadcast_mul", "broadcast_add")
 
 
-def _install_flop_meter(ue) -> dict:
+def _install_flop_meter(ue, meter: dict | None = None) -> dict:
     """Sum the theoretical FLOPs of everything captured on ``ue`` (TEST_RESULT accounting only).
 
     Wraps the op methods on this one engine instance; the instruction stream is untouched.
@@ -133,11 +136,14 @@ def _install_flop_meter(ue) -> dict:
     nothing) is counted as 2*K*N.  Ops outside these lists -- DMA copies, permutes,
     transposes, softmax/exp -- add nothing, exactly as in the other models' counts.
     Read ``meter["flops"]`` before and after compiling a program to get that program's FLOPs.
+    Pass the primary's ``meter`` when installing on a worker engine: the engines emit one at a
+    time, so one shared count sums the work of every engine's stream.
     """
-    meter = getattr(ue, "_flop_meter", None)
-    if meter is not None:
-        return meter
-    meter = {"flops": 0, "depth": 0, "loops": [], "runtime_loops": 0}
+    existing = getattr(ue, "_flop_meter", None)
+    if existing is not None:
+        return existing
+    if meter is None:
+        meter = {"flops": 0, "depth": 0, "loops": [], "runtime_loops": 0}
 
     def _counted(orig, count_of):
         def counted(*args, **kwargs):
@@ -401,22 +407,30 @@ def multihead_reshape_dram_pbi(ue: UnifiedEngine, INPUT_DRAM_ADDR: int,
 
 def multihead_split_heads_pbi(ue: UnifiedEngine, PADDED_DRAM_ADDR: int,
                               OUTPUT_DRAM_ADDR: int, seq_len: int, num_heads: int,
-                              head_dim_pad: int, gpr_pbi: int) -> None:
+                              head_dim_pad: int, gpr_pbi: int,
+                              t0: int = 0, n: int | None = None) -> None:
     """(seq_len, num_heads*head_dim_pad) token-major -> (num_heads, seq_len, head_dim_pad).
 
     The input is ALREADY head-padded: the Q/K/V projection's strip write-back put
     each head's real lanes at the start of its head_dim_pad slot (pad lanes zero), so
     this is the second half of multihead_reshape_dram_pbi with the scatter pass gone.
-    One PBI loop per head, whole 128 B slots per iteration."""
+    One PBI loop per head, whole 128 B slots per iteration.
+
+    ``t0``/``n`` restrict it to token rows [t0, t0+n) (one engine's rows under a
+    multi-engine split); the defaults are the whole sequence."""
+    if n is None:
+        n = seq_len - t0
+    if n <= 0:
+        return
     head_bytes = head_dim_pad * _BPE
     row_bytes = num_heads * head_dim_pad * _BPE
     out_head_stride = seq_len * head_dim_pad * _BPE
     for h in range(num_heads):
         pbi_strided_copy(
             ue, gpr_pbi,
-            src_base=PADDED_DRAM_ADDR + h * head_bytes,
-            dst_base=OUTPUT_DRAM_ADDR + h * out_head_stride,
-            count=seq_len,
+            src_base=PADDED_DRAM_ADDR + t0 * row_bytes + h * head_bytes,
+            dst_base=OUTPUT_DRAM_ADDR + h * out_head_stride + t0 * head_bytes,
+            count=n,
             copy_bytes=head_bytes,
             src_stride=row_bytes,
             dst_stride=head_bytes,
@@ -424,7 +438,8 @@ def multihead_split_heads_pbi(ue: UnifiedEngine, PADDED_DRAM_ADDR: int,
 
 
 def multihead_unpad_dma(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
-                        seq_len: int, num_heads: int, head_dim: int, head_dim_pad: int) -> None:
+                        seq_len: int, num_heads: int, head_dim: int, head_dim_pad: int,
+                        t0: int = 0, n: int | None = None) -> None:
     """(seq_len, num_heads*head_dim_pad) -> (seq_len, num_heads*head_dim): drop each
     head's pad lanes with a periodic strided-read DMA instead of a selection matmul.
 
@@ -440,14 +455,15 @@ def multihead_unpad_dma(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADD
     out_row = num_heads * head_dim
     in_row = num_heads * head_dim_pad
     tokens_per_chunk = max(1, URAM_NEAR_FULL_ELEMENTS // out_row)
-    for t0 in range(0, seq_len, tokens_per_chunk):
-        take = min(tokens_per_chunk, seq_len - t0)
+    end = seq_len if n is None else t0 + n       # token rows [t0, end): one engine's share
+    for tt in range(t0, end, tokens_per_chunk):
+        take = min(tokens_per_chunk, end - tt)
         ue.accelerator_memory_to_sram(
-            INPUT_DRAM_ADDR + t0 * in_row * _BPE, 0x00000, take * out_row,
+            INPUT_DRAM_ADDR + tt * in_row * _BPE, 0x00000, take * out_row,
             stride_bytes_per_chunk=chunk_bytes,
             stride_jump_bytes=head_dim_pad * _BPE)
         ue.sram_to_accelerator_memory(
-            0x00000, OUTPUT_DRAM_ADDR + t0 * out_row * _BPE, take * out_row)
+            0x00000, OUTPUT_DRAM_ADDR + tt * out_row * _BPE, take * out_row)
 
 
 # ===========================================================================
@@ -523,12 +539,15 @@ def _conv3x3_im2col_row_pbi(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, IM2COL_ROW_
 def conv2d_3x3_pbi(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
                    IM2COL_DRAM_ADDR: int, WEIGHT_DRAM_ADDR: int, BIAS_DRAM_ADDR: int,
                    H: int, W: int, C_in: int, C_out: int, stride: int = 1,
-                   gelu_enable: bool = False, gpr: int = _PBI_GPR) -> None:
-    """Regular 3x3/pad-1 conv via PBI im2col + matmul (per output row). HWC; weight (C_out, 9*C_in)."""
+                   gelu_enable: bool = False, gpr: int = _PBI_GPR,
+                   h_range: tuple | None = None) -> None:
+    """Regular 3x3/pad-1 conv via PBI im2col + matmul (per output row). HWC; weight (C_out, 9*C_in).
+    ``h_range=(h0, h1)`` emits only output rows [h0, h1) (one engine's rows); the input is
+    read with its one-row halo, so every input row must be written before this runs."""
     K = 9 * C_in
     H_out = (H - 1) // stride + 1
     W_out = (W - 1) // stride + 1
-    for h_out in range(H_out):
+    for h_out in (range(H_out) if h_range is None else range(*h_range)):
         _pbi_zero_dram(ue, IM2COL_DRAM_ADDR, W_out * K)
         _conv3x3_im2col_row_pbi(ue, INPUT_DRAM_ADDR, IM2COL_DRAM_ADDR, h_out,
                                 H, W, C_in, 0, C_in, stride, gpr)
@@ -546,10 +565,12 @@ def conv2d_3x3_pbi(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: in
 def conv2d_3x3_dw_pbi(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
                       IM2COL_DRAM_ADDR: int, WEIGHT_DRAM_ADDR: int, BIAS_DRAM_ADDR: int,
                       H: int, W: int, C: int, stride: int = 1,
-                      gelu_enable: bool = False, gpr: int = _PBI_GPR) -> None:
+                      gelu_enable: bool = False, gpr: int = _PBI_GPR,
+                      h_range: tuple | None = None) -> None:
     """Depthwise 3x3/pad-1 conv via PBI im2col + block matmul + PBI scatter (per block,row).
     Block weight (per 64-ch block: WEIGHT+blk*64*9*64, shape (64, 9*64)). IM2COL must hold
-    W_out*(9*64 + 64) (im2col row + TEMP) — the existing buffers already do."""
+    W_out*(9*64 + 64) (im2col row + TEMP) — the existing buffers already do.
+    ``h_range=(h0, h1)`` emits only output rows [h0, h1) of every channel block."""
     BLK = 64
     K = 9 * BLK
     n_blocks = C // BLK
@@ -560,7 +581,7 @@ def conv2d_3x3_dw_pbi(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR:
         c_off = blk * BLK
         W_ADDR = WEIGHT_DRAM_ADDR + blk * BLK * K * _BPE
         B_ADDR = BIAS_DRAM_ADDR + c_off * _BPE
-        for h_out in range(H_out):
+        for h_out in (range(H_out) if h_range is None else range(*h_range)):
             _pbi_zero_dram(ue, IM2COL_DRAM_ADDR, W_out * K)
             _conv3x3_im2col_row_pbi(ue, INPUT_DRAM_ADDR, IM2COL_DRAM_ADDR, h_out,
                                     H, W, C, c_off, BLK, stride, gpr)
@@ -713,26 +734,50 @@ def _window_dims(H: int, W: int, ws: int):
     return nH, nW, WIN_PAD
 
 
+def _window_row_span(wh: int, nW: int, full_w: int, rem_w: int, win_range):
+    """Windows of window-row ``wh`` inside ``win_range=(w0, w1)`` (None = all).
+    Returns (lo, n_full, has_rem): first column-window, how many FULL windows from lo, and
+    whether the trailing partial window (column full_w) is included."""
+    win_row = wh * nW
+    w0, w1 = (0, win_row + nW) if win_range is None else win_range
+    lo = max(w0 - win_row, 0)
+    hi = min(w1 - win_row, nW)
+    if lo >= hi:
+        return lo, 0, False
+    n_full = max(0, min(hi, full_w) - lo)
+    has_rem = rem_w > 0 and lo <= full_w < hi
+    return lo, n_full, has_rem
+
+
 def window_partition_pbi(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
-                         H: int, W: int, C: int, ws: int, gpr: int = _PBI_GPR):
-    """(H*W, C) HWC -> (nH*nW, WIN_PAD, C) via PBI loops. Returns (nH, nW, WIN_PAD)."""
+                         H: int, W: int, C: int, ws: int, gpr: int = _PBI_GPR,
+                         win_range: tuple | None = None):
+    """(H*W, C) HWC -> (nH*nW, WIN_PAD, C) via PBI loops. Returns (nH, nW, WIN_PAD).
+    ``win_range=(w0, w1)`` builds (and pre-zeros) only windows [w0, w1): one engine's share
+    of a window-split region. The default is every window, exactly as before."""
     nH, nW, WIN_PAD = _window_dims(H, W, ws)
     cbe = C * _BPE
     full_w = W // ws
     rem_w = W - full_w * ws
-    _pbi_zero_dram(ue, OUTPUT_DRAM_ADDR, nH * nW * WIN_PAD * C)
+    w0, w1 = (0, nH * nW) if win_range is None else win_range
+    if w1 <= w0:
+        return nH, nW, WIN_PAD
+    _pbi_zero_dram(ue, OUTPUT_DRAM_ADDR + w0 * WIN_PAD * cbe, (w1 - w0) * WIN_PAD * C)
     for wh in range(nH):
         win_row = wh * nW
+        lo, n_full, has_rem = _window_row_span(wh, nW, full_w, rem_w, win_range)
+        if n_full == 0 and not has_rem:
+            continue
         for dy in range(ws):
             src_h = wh * ws + dy
             if src_h >= H:
                 continue
-            row_src = INPUT_DRAM_ADDR + (src_h * W) * cbe
-            row_dst = OUTPUT_DRAM_ADDR + (win_row * WIN_PAD + dy * ws) * cbe
-            if full_w >= 1:
-                pbi_strided_copy(ue, gpr, src_base=row_src, dst_base=row_dst, count=full_w,
+            row_src = INPUT_DRAM_ADDR + (src_h * W + lo * ws) * cbe
+            row_dst = OUTPUT_DRAM_ADDR + ((win_row + lo) * WIN_PAD + dy * ws) * cbe
+            if n_full >= 1:
+                pbi_strided_copy(ue, gpr, src_base=row_src, dst_base=row_dst, count=n_full,
                                  copy_bytes=ws * cbe, src_stride=ws * cbe, dst_stride=WIN_PAD * cbe)
-            if rem_w > 0:
+            if has_rem:
                 src = INPUT_DRAM_ADDR + (src_h * W + full_w * ws) * cbe
                 dst = OUTPUT_DRAM_ADDR + ((win_row + full_w) * WIN_PAD + dy * ws) * cbe
                 pbi_strided_copy(ue, gpr, src_base=src, dst_base=dst, count=1,
@@ -742,23 +787,27 @@ def window_partition_pbi(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_AD
 
 def window_reverse_pbi(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
                        H: int, W: int, C: int, ws: int, nH: int, nW: int, WIN_PAD: int,
-                       gpr: int = _PBI_GPR) -> None:
-    """(nH*nW, WIN_PAD, C) -> (H*W, C). Inverse of window_partition_pbi (caller pre-zeros OUTPUT)."""
+                       gpr: int = _PBI_GPR, win_range: tuple | None = None) -> None:
+    """(nH*nW, WIN_PAD, C) -> (H*W, C). Inverse of window_partition_pbi (caller pre-zeros OUTPUT).
+    ``win_range=(w0, w1)`` writes back only windows [w0, w1) (default: every window)."""
     cbe = C * _BPE
     full_w = W // ws
     rem_w = W - full_w * ws
     for wh in range(nH):
         win_row = wh * nW
+        lo, n_full, has_rem = _window_row_span(wh, nW, full_w, rem_w, win_range)
+        if n_full == 0 and not has_rem:
+            continue
         for dy in range(ws):
             src_h = wh * ws + dy
             if src_h >= H:
                 continue
-            row_src = INPUT_DRAM_ADDR + (win_row * WIN_PAD + dy * ws) * cbe
-            row_dst = OUTPUT_DRAM_ADDR + (src_h * W) * cbe
-            if full_w >= 1:
-                pbi_strided_copy(ue, gpr, src_base=row_src, dst_base=row_dst, count=full_w,
+            row_src = INPUT_DRAM_ADDR + ((win_row + lo) * WIN_PAD + dy * ws) * cbe
+            row_dst = OUTPUT_DRAM_ADDR + (src_h * W + lo * ws) * cbe
+            if n_full >= 1:
+                pbi_strided_copy(ue, gpr, src_base=row_src, dst_base=row_dst, count=n_full,
                                  copy_bytes=ws * cbe, src_stride=WIN_PAD * cbe, dst_stride=ws * cbe)
-            if rem_w > 0:
+            if has_rem:
                 src = INPUT_DRAM_ADDR + ((win_row + full_w) * WIN_PAD + dy * ws) * cbe
                 dst = OUTPUT_DRAM_ADDR + (src_h * W + full_w * ws) * cbe
                 pbi_strided_copy(ue, gpr, src_base=src, dst_base=dst, count=1,
@@ -766,11 +815,26 @@ def window_reverse_pbi(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR
 
 
 def bf16_permute_pbi(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
-                     dim_0: int, dim_1: int, dim_2: int, gpr: int = _PBI_GPR) -> None:
+                     dim_0: int, dim_1: int, dim_2: int, gpr: int = _PBI_GPR,
+                     d1_range: tuple | None = None) -> None:
     """(dim_0, dim_1, dim_2) -> (dim_1, dim_0, dim_2). Iterates the smaller of (dim_0,dim_1),
-    PBI-counts the larger -> min(dim_0,dim_1) loops either orientation."""
+    PBI-counts the larger -> min(dim_0,dim_1) loops either orientation.
+
+    ``d1_range=(i1_0, count)`` permutes only dim_1 indices [i1_0, i1_0+count) -- one engine's
+    token rows of a (heads, tokens, hd) -> (tokens, heads, hd) merge. Only the dim_1 > dim_0
+    orientation (one PBI loop per dim_0 index, counting dim_1) takes a range."""
     assert dim_2 % UE_VECTOR_SIZE == 0, f"dim_2={dim_2} must be a multiple of {UE_VECTOR_SIZE}"
     cb = dim_2 * _BPE
+    if d1_range is not None:
+        assert dim_1 > dim_0, "bf16_permute_pbi: d1_range needs dim_1 > dim_0"
+        i1_0, count = d1_range
+        if count <= 0:
+            return
+        for i0 in range(dim_0):
+            pbi_strided_copy(ue, gpr, src_base=INPUT_DRAM_ADDR + (i0 * dim_1 + i1_0) * cb,
+                             dst_base=OUTPUT_DRAM_ADDR + (i1_0 * dim_0 + i0) * cb, count=count,
+                             copy_bytes=cb, src_stride=cb, dst_stride=dim_0 * cb)
+        return
     if dim_1 <= dim_0:
         for i1 in range(dim_1):
             pbi_strided_copy(ue, gpr, src_base=INPUT_DRAM_ADDR + i1 * cb,
@@ -839,11 +903,29 @@ def multihead_reshape_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int,
 def multihead_merge_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int,
                           OUTPUT_DRAM_ADDR: int, TEMP_DRAM_ADDR: int,
                           seq_len: int, num_heads: int,
-                          head_dim: int, head_dim_pad: int) -> None:
+                          head_dim: int, head_dim_pad: int,
+                          t0: int | None = None, n: int | None = None) -> None:
     """(num_heads, seq_len, head_dim_pad) → (seq_len, num_heads*head_dim).
 
     The pad lanes are dropped by a strided-read DMA (multihead_unpad_dma), not by
-    the old (seq, heads*64) x (heads*64, heads*hd) selection matmul."""
+    the old (seq, heads*64) x (heads*64, heads*hd) selection matmul.
+
+    ``t0``/``n`` merge only token rows [t0, t0+n): one engine's rows of a window-split
+    region. That path calls the PBI permute directly (a worker engine is a plain
+    UnifiedEngine without MobileSAM_UE's bf16_permute_core override)."""
+    if t0 is not None:
+        if n <= 0:
+            return
+        bf16_permute_pbi(ue, INPUT_DRAM_ADDR, TEMP_DRAM_ADDR, num_heads, seq_len,
+                         head_dim_pad, d1_range=(t0, n))
+        if head_dim == head_dim_pad:
+            row = num_heads * head_dim
+            dram_copy(ue, TEMP_DRAM_ADDR + t0 * row * _BPE, OUTPUT_DRAM_ADDR + t0 * row * _BPE,
+                      n * row)
+        else:
+            multihead_unpad_dma(ue, TEMP_DRAM_ADDR, OUTPUT_DRAM_ADDR,
+                                seq_len, num_heads, head_dim, head_dim_pad, t0=t0, n=n)
+        return
     ue.bf16_permute_core(dim_0=num_heads, dim_1=seq_len, dim_2=head_dim_pad,
                          INPUT_DRAM_ADDR=INPUT_DRAM_ADDR,
                          OUTPUT_DRAM_ADDR=TEMP_DRAM_ADDR)
@@ -1048,7 +1130,7 @@ def conv2d_3x3_stride1_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM
                              IM2COL_DRAM_ADDR: int, WEIGHT_DRAM_ADDR: int, BIAS_DRAM_ADDR: int,
                              ZERO_PAD_DRAM_ADDR: int,
                              H: int, W: int, C_in: int, C_out: int,
-                             gelu_enable: bool = False) -> None:
+                             gelu_enable: bool = False, h_range: tuple | None = None) -> None:
     """Conv2d(kernel=3, stride=1, pad=1) via row-by-row im2col + matmul. HWC layout.
     Weight pre-reshaped (C_out, 9*C_in). C_in and C_out multiples of 64.
     IM2COL_DRAM needs W*9*C_in elements (reused per row).
@@ -1057,7 +1139,8 @@ def conv2d_3x3_stride1_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM
     if getattr(ue, "_enc_pbi_conv", True):
         return conv2d_3x3_pbi(ue, INPUT_DRAM_ADDR, OUTPUT_DRAM_ADDR, IM2COL_DRAM_ADDR,
                               WEIGHT_DRAM_ADDR, BIAS_DRAM_ADDR, H, W, C_in, C_out,
-                              stride=1, gelu_enable=gelu_enable)
+                              stride=1, gelu_enable=gelu_enable, h_range=h_range)
+    assert h_range is None, "h_range needs the PBI conv path (ENC_PBI_CONV=1)"
     K = 9 * C_in
     W_CHUNK = max(1, URAM_NEAR_FULL_ELEMENTS // K)
     for h in range(H):
@@ -1091,7 +1174,7 @@ def conv2d_3x3_stride2_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM
                              IM2COL_DRAM_ADDR: int, WEIGHT_DRAM_ADDR: int, BIAS_DRAM_ADDR: int,
                              ZERO_PAD_DRAM_ADDR: int,
                              H_in: int, W_in: int, C_in: int, C_out: int,
-                             gelu_enable: bool = False) -> None:
+                             gelu_enable: bool = False, h_range: tuple | None = None) -> None:
     """Conv2d(kernel=3, stride=2, pad=1) via row-by-row im2col + matmul. HWC layout.
     Weight pre-reshaped (C_out, 9*C_in). C_in and C_out multiples of 64.
     IM2COL_DRAM needs W_out*9*C_in elements (reused per row).
@@ -1100,7 +1183,8 @@ def conv2d_3x3_stride2_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM
     if getattr(ue, "_enc_pbi_conv", True):
         return conv2d_3x3_pbi(ue, INPUT_DRAM_ADDR, OUTPUT_DRAM_ADDR, IM2COL_DRAM_ADDR,
                               WEIGHT_DRAM_ADDR, BIAS_DRAM_ADDR, H_in, W_in, C_in, C_out,
-                              stride=2, gelu_enable=gelu_enable)
+                              stride=2, gelu_enable=gelu_enable, h_range=h_range)
+    assert h_range is None, "h_range needs the PBI conv path (ENC_PBI_CONV=1)"
     K = 9 * C_in
     H_out = (H_in - 1) // 2 + 1
     W_out = (W_in - 1) // 2 + 1
@@ -1254,7 +1338,20 @@ class MobileSAM_UE(UnifiedEngine):
         dense_t     : (4096, 256)   — dense prompt (no_mask_embed broadcast)
     """
 
-    def __init__(self, checkpoint_path: str):
+    # Single-engine map (the 1-engine program and every program image use exactly this).
+    # Under --engines N > 1 the whole map shifts up past the engines' private windows.
+    PARAMS_BASE = user_dma_core.DRAM_START_ADDR      # 0x80000000
+    TENSOR_BASE = user_dma_core.DRAM_ACTIVATION_ADDR  # 0xB0000000
+    PROGRAM_BASE = 0xE0000000
+    MODEL_MAP_BYTES = 2 << 30                         # 0x80000000..0x100000000
+    # Per-worker private window (512 MiB, model_multicore_layout): [ params | ISA | tensors ].
+    # Worker params hold only the zero sources the PBI zero-fills allocate (a few MB); the ISA
+    # slice holds that worker's encoder stream (~1/N of the encoder); the tensor slice holds
+    # its private im2col / flash scratch (~14 MB) and the flash staging windows (~9 MB).
+    WORKER_ISA_BYTES = 128 << 20
+    WORKER_TENSOR_BYTES = 64 << 20
+
+    def __init__(self, checkpoint_path: str, engines: int = 1):
         # Tensor region is ~700 MB (base 0xB0000000; the head-padded Q/K/V projection
         # buffers added ~42 MB on top of the old ~0xD7602780 end). Programs MUST sit above
         # the true tensor end: an earlier 0xD3000000 base put tensors ON TOP of the program
@@ -1262,7 +1359,46 @@ class MobileSAM_UE(UnifiedEngine):
         # IOU=0), and 0xD8000000 did the same once the buffers grew (S1B1 drift, S2B0 NaN).
         # compile_encoder asserts the two regions do not overlap. Programs (~55 MB) end
         # ~0xE3800000, well within 4 GB. MobileSAM_UE_Run MUST use the same base.
-        super().__init__(program_dram_base=0xE0000000)
+        assert engines >= 1, f"engines must be >= 1, got {engines}"
+        self.NE = engines
+        self._shard_active = False      # True only while compile_encoder emits the N-engine streams
+        self.enc_worker_progs = []
+        self._flags_cleared = False
+        if engines == 1:
+            super().__init__(program_dram_base=self.PROGRAM_BASE)
+            windows = None
+        else:
+            # Multi-engine map: one 512 MiB private window per engine from address 0, then the
+            # model's own 2 GiB map, shifted as a whole so every offset inside it is unchanged
+            # (params, then tensors at +0x30000000, then programs at +0x60000000).
+            windows, model_base = model_multicore_layout(engines, model_bytes=self.MODEL_MAP_BYTES)
+            shift = model_base - self.PARAMS_BASE
+            super().__init__(params_dram_base=self.PARAMS_BASE + shift,
+                             tensor_dram_base=self.TENSOR_BASE + shift,
+                             program_dram_base=self.PROGRAM_BASE + shift)
+        self._model_end = self._params_dram_base + self.MODEL_MAP_BYTES
+        # Scheduler BEFORE any upload: building the worker engines runs a DRAM self-test that
+        # writes 16 KB at DRAM_START_ADDR (the scheduler guards it, and nothing of ours is in
+        # DRAM yet either way). --engines 1 builds nothing: every helper below passes through.
+        self.arena = None
+        self.sched = None
+        if engines > 1:
+            self.arena = PrivateArena(engines, windows=windows,
+                                      isa_bytes=self.WORKER_ISA_BYTES,
+                                      tensor_bytes=self.WORKER_TENSOR_BYTES)
+            self.sched = MultiEngineScheduler(
+                self, num_engines=engines, arena=self.arena,
+                allow_unaligned_rows=True, handshake="four_phase",
+                region_rendezvous="master_worker", allow_more_than_two_engines=True)
+            for _i, _w in enumerate(self.arena.regions):
+                # Every private window must sit below the shared model map.
+                assert _w.base + self.arena.stride <= self._params_dram_base, (
+                    f"engine {_i} window 0x{_w.base:X} overlaps the model map at "
+                    f"0x{self._params_dram_base:X}")
+            _original_print(self.arena.describe())
+            _original_print(f"  [layout] model map 0x{self._params_dram_base:X} (params) / "
+                            f"0x{self._tensor_dram_base:X} (tensors) / "
+                            f"0x{self._program_dram_base:X} (programs) .. 0x{self._model_end:X}")
         # No explicit init_unified_engine(): like every other model, construction
         # alone is enough (it skips the register dump, the destructive 16 KB DRAM
         # self-test and the hard-coded HW-version assert).
@@ -1283,6 +1419,80 @@ class MobileSAM_UE(UnifiedEngine):
         }
         del sd
         self.tensor_init()
+        if self.sched is not None:
+            self._register_per_engine()
+
+    # ------------------------------------------------------------------
+    # Multi-engine plumbing (--engines N). With N == 1 none of it emits anything:
+    # _region() calls the body once on this engine with the full ranges, which is
+    # exactly the original single-engine stream.
+    # ------------------------------------------------------------------
+
+    def _per_engine_scratch(self) -> list:
+        """(name, primary address, bytes) of every encoder buffer a kernel WRITES as scratch
+        inside a sharded region. Each engine needs its own copy: the conv im2col rows (+ the
+        depthwise TEMP strip after them) and the flash-attention scratch. Sizes are the
+        primary's own allocation sizes (_enc_init), so a worker copy is never smaller."""
+        lc = max(1, URAM_NEAR_FULL_ELEMENTS // (9 * 64 + 64))
+        dw = (lc * 9 * 64 + lc * 64) * _BPE
+        neck = max(1, URAM_NEAR_FULL_ELEMENTS // (9 * 256)) * 9 * 256 * _BPE
+
+        def fscr(nwin, hp, wpad):
+            return nwin * (hp * wpad + wpad * wpad) * _BPE
+        return [
+            ("pe_im2col", self.PE_IM2COL,
+             max(ENC_IN_W // 2, ENC_IN_W // 4) * 9 * max(ENC_CIN_PAD, ENC_C0P) * _BPE),
+            ("s0_im2col", self.S0_IM2COL, dw),
+            ("pm01_im2col", self.PM01_IM2COL_DRAM, dw),
+            ("s1_lc_im2col", self.S1_LC_IM2COL, dw),
+            ("pm12_im2col", self.PM12_IM2COL_DRAM, dw),
+            ("s2_lc_im2col", self.S2_LC_IM2COL, dw),
+            ("pm23_im2col", self.PM23_IM2COL_DRAM, dw),
+            ("s3_lc_im2col", self.S3_LC_IM2COL, dw),
+            ("neck_im2col", self.NECK_IM2COL_DRAM, neck),
+            ("s1_fscr", self.S1_FLASH_SCRATCH, fscr(ENC_S1_NWIN, ENC_S1_HEAD_PAD, ENC_S1_WIN_PAD)),
+            ("s2_fscr", self.S2_FLASH_SCRATCH, fscr(ENC_S2_NWIN, ENC_S2_HEAD_PAD, ENC_S2_WIN_PAD)),
+            ("s3_fscr", self.S3_FLASH_SCRATCH, fscr(ENC_S3_NWIN, ENC_S3_HEAD_PAD, ENC_S3_WIN_PAD)),
+        ]
+
+    def _register_per_engine(self) -> None:
+        """Private zero-filled copies of the written scratch for every worker (the primary
+        keeps the model's buffers). Fresh HBM reads as NaN and kernels over-read into slack,
+        so the copies are zeroed exactly like the model's own."""
+        for name, addr, nbytes in self._per_engine_scratch():
+            self.sched.register_per_engine(
+                name, addr, nbytes, init_tensor=torch.zeros(nbytes // _BPE, dtype=torch.bfloat16))
+
+    def _pe(self, name: str, addr: int, e: int) -> int:
+        """Engine e's copy of a per-engine scratch buffer (the model's own address at N == 1)."""
+        return self.sched.per_engine_addr(name, e) if self._shard_active else addr
+
+    def _ne(self) -> int:
+        """Engines taking part in the stream being emitted (1 outside compile_encoder:
+        --debug-encode stepping, the decoder)."""
+        return self.NE if self._shard_active else 1
+
+    def _part(self, n: int, e: int) -> tuple:
+        """Engine e's contiguous share (start, count) of n items, balanced to within one item.
+        Every caller splits whole spatial rows or whole attention windows, so every row count
+        it produces is a multiple of 64 matrix rows."""
+        ne = self._ne()
+        base, rem = divmod(n, ne)
+        return e * base + min(e, rem), base + (1 if e < rem else 0)
+
+    def _region(self, body, join: bool = True) -> None:
+        """Replay ``body(ue, e)`` once per engine inside one master/worker round.
+
+        The body emits on the engine it is handed (never ``self``), picks its own share with
+        _part(), and reads weights / shared tables at their model addresses. ``join=True`` is
+        a full fence: nothing after it runs until every engine finished the body. Engines with
+        an empty share still take part in the round. At N == 1 (or outside compile_encoder)
+        the body runs once on this engine with the full range: no extra instruction."""
+        if not self._shard_active:
+            body(self, 0)
+            return
+        self.sched.sharded_region(64 * self.NE,
+                                  lambda ctx: body(ctx.unsafe_ue, ctx.engine_idx), join=join)
 
     # ------------------------------------------------------------------
     # DRAM helpers
@@ -2990,391 +3200,283 @@ class MobileSAM_UE(UnifiedEngine):
 
 
 
+    def _stage_cfg(self, stage: int) -> dict:
+        """Geometry + buffers of one TinyViT stage, for _run_vit_block.
+
+        C is the BUFFER width (LayerNorm N, window/residual/conv channels, proj K=N, MLP K/N);
+        QKV_N is the real Q/K/V projection width (HEADS x HEAD_DIM: S2 keeps 160 real lanes in
+        its 192-wide rows)."""
+        if stage == 1:
+            return dict(H=ENC_S1_H, W=ENC_S1_W, C=ENC_S1_C, QKV_N=ENC_S1_C, WS=ENC_S1_WS,
+                        NH=ENC_S1_NH, NW=ENC_S1_NW, NWIN=ENC_S1_NWIN, WPAD=ENC_S1_WIN_PAD,
+                        HEADS=ENC_S1_HEADS, HD=ENC_S1_HEAD_DIM, HP=ENC_S1_HEAD_PAD,
+                        HID=ENC_S1_MLP_HID, s2_merge=False,
+                        LN=self.S1_LN_DRAM, WIN=self.S1_WIN_DRAM,
+                        Q=self.S1_Q_DRAM, K=self.S1_K_DRAM, V=self.S1_V_DRAM,
+                        QH=self.S1_Q_HEAD_DRAM, KH=self.S1_K_HEAD_DRAM, VH=self.S1_V_HEAD_DRAM,
+                        ATTN=self.S1_ATTN_DRAM, FSCR=("s1_fscr", self.S1_FLASH_SCRATCH),
+                        MH_TEMP=self.S1_MH_TEMP, UNPAD=None, MERGED=self.S1_MERGED_DRAM,
+                        PROJ=self.S1_PROJ_DRAM, REV=self.S1_REV_DRAM,
+                        LC=("s1_lc_im2col", self.S1_LC_IM2COL), FC1=self.S1_MLP_FC1_DRAM)
+        if stage == 2:
+            return dict(H=ENC_S2_H, W=ENC_S2_W, C=ENC_S2_C_PAD, QKV_N=ENC_S2_C, WS=ENC_S2_WS,
+                        NH=ENC_S2_NH, NW=ENC_S2_NW, NWIN=ENC_S2_NWIN, WPAD=ENC_S2_WIN_PAD,
+                        HEADS=ENC_S2_HEADS, HD=ENC_S2_HEAD_DIM, HP=ENC_S2_HEAD_PAD,
+                        HID=ENC_S2_MLP_HID, s2_merge=True,
+                        LN=self.S2_LN_DRAM, WIN=self.S2_WIN_DRAM,
+                        Q=self.S2_Q_DRAM, K=self.S2_K_DRAM, V=self.S2_V_DRAM,
+                        QH=self.S2_Q_HEAD_DRAM, KH=self.S2_K_HEAD_DRAM, VH=self.S2_V_HEAD_DRAM,
+                        ATTN=self.S2_ATTN_DRAM, FSCR=("s2_fscr", self.S2_FLASH_SCRATCH),
+                        MH_TEMP=self.S2_MH_TEMP, UNPAD=self.S2_UNPAD_TMP,
+                        MERGED=self.S2_MERGED_DRAM,
+                        PROJ=self.S2_PROJ_DRAM, REV=self.S2_REV_DRAM,
+                        LC=("s2_lc_im2col", self.S2_LC_IM2COL), FC1=self.S2_MLP_FC1_DRAM)
+        assert stage == 3, stage
+        return dict(H=ENC_S3_H, W=ENC_S3_W, C=ENC_S3_C, QKV_N=ENC_S3_C, WS=ENC_S3_WS,
+                    NH=ENC_S3_NH, NW=ENC_S3_NW, NWIN=ENC_S3_NWIN, WPAD=ENC_S3_WIN_PAD,
+                    HEADS=ENC_S3_HEADS, HD=ENC_S3_HEAD_DIM, HP=ENC_S3_HEAD_PAD,
+                    HID=ENC_S3_MLP_HID, s2_merge=False,
+                    LN=self.S3_LN_DRAM, WIN=self.S3_WIN_DRAM,
+                    Q=self.S3_Q_DRAM, K=self.S3_K_DRAM, V=self.S3_V_DRAM,
+                    QH=self.S3_Q_HEAD_DRAM, KH=self.S3_K_HEAD_DRAM, VH=self.S3_V_HEAD_DRAM,
+                    ATTN=self.S3_ATTN_DRAM, FSCR=("s3_fscr", self.S3_FLASH_SCRATCH),
+                    MH_TEMP=self.S3_MH_TEMP, UNPAD=None, MERGED=self.S3_MERGED_DRAM,
+                    PROJ=self.S3_PROJ_DRAM, REV=self.S3_REV_DRAM,
+                    LC=("s3_lc_im2col", self.S3_LC_IM2COL), FC1=self.S3_MLP_FC1_DRAM)
+
     def _run_s1_block(self, w: dict, INPUT_DRAM: int, OUTPUT_DRAM: int,
                       gpr_ntok: int = None, gpr_hw: int = None,
                       gpr_flash: int = None, gpr_pbi: int = None) -> None:
-        """Run one TinyViTBlock: attn → residual → local_conv → mlp+residual."""
-        _HW   = ENC_S1_H * ENC_S1_W
-        _NTOK = ENC_S1_NWIN * ENC_S1_WIN_PAD
-        _WPAD = ENC_S1_WIN_PAD
-        _HP   = ENC_S1_HEAD_PAD
-
-        def _set_ntok():
-            if gpr_ntok is not None:
-                self._isa_reg_counter = gpr_ntok + 1
-                self.reset_inst_ptr_counter()
-                self.generate_instruction_add_set(dst_reg_idx=gpr_ntok, immediate_value=_NTOK)
-
-        def _set_hw():
-            if gpr_hw is not None:
-                self._isa_reg_counter = gpr_hw + 1
-                self.reset_inst_ptr_counter()
-                self.generate_instruction_add_set(dst_reg_idx=gpr_hw, immediate_value=_HW)
-
-        def _ln_hw(src, dst, g, b):
-            _reg = gpr_hw if gpr_hw is not None else 14
-            self._isa_reg_counter = _reg + 1
-            self.reset_inst_ptr_counter()
-            self.generate_instruction_add_set(dst_reg_idx=_reg, immediate_value=_HW)
-            self.layer_norm_core_dram(M=_HW, N=ENC_S1_C, A_DRAM_ADDR=src,
-                OUTPUT_DRAM_ADDR=dst, GAMMA_DRAM_ADDR=g, BETA_DRAM_ADDR=b,
-                gpr_M_reg=_reg, ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[ENC_S1_C],
-                INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[ENC_S1_C])
-
-        # attn norm
-        _ln_hw(INPUT_DRAM, self.S1_LN_DRAM, w["an_g"], w["an_b"])
-
-        def _qkv_strip(src, K_in, W, b, dst):
-            """Q/K/V projection at the REAL width N=ENC_S1_C (= ENC_S1_HEADS x ENC_S1_HEAD_DIM; for the
-            channel-padded weights only the first N rows/bias lanes are read), written
-            head-padded (NTOK, ENC_S1_HEADS*_HP) by the matmul's strip write-back: strip h
-            (head h's ENC_S1_HEAD_DIM columns) lands at column h*_HP. Replaces the old padded-N
-            matmul + multihead_reshape scatter pass. ``dst`` pad lanes are zeroed below."""
-            _set_ntok()
-            stride_reg = self.alloc_isa_reg()
-            self.generate_instruction_add_set(stride_reg, ENC_S1_HEADS * _HP)
-            self.matmat_mul_core(M=_NTOK, K=K_in, N=ENC_S1_C,
-                                 A_DRAM_ADDR=src, B_DRAM_ADDR=W,
-                                 OUTPUT_DRAM_ADDR=dst,
-                                 C_DRAM_ADDR=b, bias_mode="broadcast_N",
-                                 gpr_M_reg=gpr_ntok,
-                                 gpr_out_row_stride_reg=stride_reg,
-                                 strip_cols=ENC_S1_HEAD_DIM, strip_out_stride=_HP)
-            self.release_isa_reg()
-
-        for _dst in (self.S1_Q_DRAM, self.S1_K_DRAM, self.S1_V_DRAM):
-            dram_zero_fill(self, _dst, _NTOK * ENC_S1_HEADS * _HP)
-
-        window_partition_dram(self, self.S1_LN_DRAM, self.S1_WIN_DRAM,
-                              ENC_S1_H, ENC_S1_W, ENC_S1_C, ENC_S1_WS)
-
-        # Q, K, V projections
-        _qkv_strip(self.S1_WIN_DRAM, ENC_S1_C, w["W_q"], w["b_q"], self.S1_Q_DRAM)
-        _qkv_strip(self.S1_WIN_DRAM, ENC_S1_C, w["W_k"], w["b_k"], self.S1_K_DRAM)
-        _qkv_strip(self.S1_WIN_DRAM, ENC_S1_C, w["W_v"], w["b_v"], self.S1_V_DRAM)
-
-        multihead_split_heads_pbi(self, self.S1_Q_DRAM, self.S1_Q_HEAD_DRAM,
-                                  _NTOK, ENC_S1_HEADS, _HP, gpr_pbi)
-        multihead_split_heads_pbi(self, self.S1_K_DRAM, self.S1_K_HEAD_DRAM,
-                                  _NTOK, ENC_S1_HEADS, _HP, gpr_pbi)
-        multihead_split_heads_pbi(self, self.S1_V_DRAM, self.S1_V_HEAD_DRAM,
-                                  _NTOK, ENC_S1_HEADS, _HP, gpr_pbi)
-        broadcast_mul_dram(self, self.S1_Q_HEAD_DRAM, SA_SCALE_CORRECTION,
-                           ENC_S1_HEADS * _NTOK * _HP)
-
-        _head_stride = ENC_S1_NWIN * _WPAD * _HP * _BPE
-        for h in range(ENC_S1_HEADS):
-            flash_attention_batched_pbi(
-                self, num_batches=ENC_S1_NWIN, head_dim=_HP, seq_len=_WPAD,
-                Q_DRAM_ADDR=self.S1_Q_HEAD_DRAM + h * _head_stride,
-                K_DRAM_ADDR=self.S1_K_HEAD_DRAM + h * _head_stride,
-                V_DRAM_ADDR=self.S1_V_HEAD_DRAM + h * _head_stride,
-                OUTPUT_DRAM_ADDR=self.S1_ATTN_DRAM + h * _head_stride,
-                SCRATCH_DRAM_ADDR=self.S1_FLASH_SCRATCH,
-                ATTN_P_DRAM_ADDR=0,
-                IDENTITY_TRANSPOSE_DRAM_ADDR=self.IDENTITY_DRAM,
-                BIAS_DRAM_ADDR=w["bias"] + h * _WPAD * _WPAD * _BPE,
-                bias_shared=True, _silent=True)
-
-        multihead_merge_dram(self, self.S1_ATTN_DRAM, self.S1_MERGED_DRAM, self.S1_MH_TEMP,
-                             _NTOK, ENC_S1_HEADS, ENC_S1_HEAD_DIM, _HP)
-
-        # proj
-        _set_ntok()
-        self.matmat_mul_core(M=_NTOK, K=ENC_S1_C, N=ENC_S1_C,
-                             A_DRAM_ADDR=self.S1_MERGED_DRAM, B_DRAM_ADDR=w["proj_w"],
-                             OUTPUT_DRAM_ADDR=self.S1_PROJ_DRAM,
-                             C_DRAM_ADDR=w["proj_b"], bias_mode="broadcast_N",
-                             gpr_M_reg=gpr_ntok)
-
-        dram_zero_fill(self, self.S1_REV_DRAM, _HW * ENC_S1_C)
-        window_reverse_dram(self, self.S1_PROJ_DRAM, self.S1_REV_DRAM,
-                            ENC_S1_H, ENC_S1_W, ENC_S1_C, ENC_S1_WS,
-                            ENC_S1_NH, ENC_S1_NW, ENC_S1_WIN_PAD)
-
-        eltwise_add_dram(self, INPUT_DRAM, self.S1_REV_DRAM, OUTPUT_DRAM, _HW * ENC_S1_C)
-
-        conv2d_3x3_dw_dram(self, OUTPUT_DRAM, self.S1_REV_DRAM, self.S1_LC_IM2COL,
-                           w["lc_w"], w["lc_b"], w["lc_zero"],
-                           ENC_S1_H, ENC_S1_W, ENC_S1_C)
-
-        # mlp norm
-        _ln_hw(self.S1_REV_DRAM, OUTPUT_DRAM, w["mn_g"], w["mn_b"])
-
-        _set_hw()
-        self.matmat_mul_core(M=_HW, K=ENC_S1_C, N=ENC_S1_MLP_HID,
-                             A_DRAM_ADDR=OUTPUT_DRAM, B_DRAM_ADDR=w["fc1_w"],
-                             OUTPUT_DRAM_ADDR=self.S1_MLP_FC1_DRAM,
-                             C_DRAM_ADDR=w["fc1_b"], bias_mode="broadcast_N",
-                             gelu_enable=True, gpr_M_reg=gpr_hw)
-        _set_hw()
-        self.matmat_mul_core(M=_HW, K=ENC_S1_MLP_HID, N=ENC_S1_C,
-                             A_DRAM_ADDR=self.S1_MLP_FC1_DRAM, B_DRAM_ADDR=w["fc2_w"],
-                             OUTPUT_DRAM_ADDR=OUTPUT_DRAM,
-                             C_DRAM_ADDR=w["fc2_b"], bias_mode="broadcast_N",
-                             gpr_M_reg=gpr_hw)
-        eltwise_add_dram(self, self.S1_REV_DRAM, OUTPUT_DRAM, OUTPUT_DRAM, _HW * ENC_S1_C)
+        """Stage-1 TinyViTBlock (128x128, C=128, 4 heads, ws=7)."""
+        self._run_vit_block(self._stage_cfg(1), w, INPUT_DRAM, OUTPUT_DRAM,
+                            gpr_ntok=gpr_ntok, gpr_hw=gpr_hw, gpr_pbi=gpr_pbi)
 
     def _run_s2_block(self, w: dict, INPUT_DRAM: int, OUTPUT_DRAM: int,
                       gpr_ntok: int = None, gpr_hw: int = None,
                       gpr_flash: int = None, gpr_pbi: int = None) -> None:
-        """Run one Stage-2 TinyViTBlock: C=160 padded to 192, 5 heads, ws=14."""
-        _HW   = ENC_S2_H * ENC_S2_W          # 4096
-        _NTOK = ENC_S2_NWIN * ENC_S2_WIN_PAD  # 6400
-        _WPAD = ENC_S2_WIN_PAD                 # 256
-        _HP   = ENC_S2_HEAD_PAD                # 64
-        _CP   = ENC_S2_C_PAD                   # 192
-
-        def _set_ntok():
-            if gpr_ntok is not None:
-                self._isa_reg_counter = gpr_ntok + 1
-                self.reset_inst_ptr_counter()
-                self.generate_instruction_add_set(dst_reg_idx=gpr_ntok, immediate_value=_NTOK)
-
-        def _set_hw():
-            if gpr_hw is not None:
-                self._isa_reg_counter = gpr_hw + 1
-                self.reset_inst_ptr_counter()
-                self.generate_instruction_add_set(dst_reg_idx=gpr_hw, immediate_value=_HW)
-
-        def _ln_hw(src, dst, g, b):
-            _reg = gpr_hw if gpr_hw is not None else 14
-            self._isa_reg_counter = _reg + 1
-            self.reset_inst_ptr_counter()
-            self.generate_instruction_add_set(dst_reg_idx=_reg, immediate_value=_HW)
-            self.layer_norm_core_dram(M=_HW, N=_CP, A_DRAM_ADDR=src,
-                OUTPUT_DRAM_ADDR=dst, GAMMA_DRAM_ADDR=g, BETA_DRAM_ADDR=b,
-                gpr_M_reg=_reg, ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[_CP],
-                INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[_CP])
-
-        _ln_hw(INPUT_DRAM, self.S2_LN_DRAM, w["an_g"], w["an_b"])
-
-        def _qkv_strip(src, K_in, W, b, dst):
-            """Q/K/V projection at the REAL width N=ENC_S2_C (= ENC_S2_HEADS x ENC_S2_HEAD_DIM; for the
-            channel-padded weights only the first N rows/bias lanes are read), written
-            head-padded (NTOK, ENC_S2_HEADS*_HP) by the matmul's strip write-back: strip h
-            (head h's ENC_S2_HEAD_DIM columns) lands at column h*_HP. Replaces the old padded-N
-            matmul + multihead_reshape scatter pass. ``dst`` pad lanes are zeroed below."""
-            _set_ntok()
-            stride_reg = self.alloc_isa_reg()
-            self.generate_instruction_add_set(stride_reg, ENC_S2_HEADS * _HP)
-            self.matmat_mul_core(M=_NTOK, K=K_in, N=ENC_S2_C,
-                                 A_DRAM_ADDR=src, B_DRAM_ADDR=W,
-                                 OUTPUT_DRAM_ADDR=dst,
-                                 C_DRAM_ADDR=b, bias_mode="broadcast_N",
-                                 gpr_M_reg=gpr_ntok,
-                                 gpr_out_row_stride_reg=stride_reg,
-                                 strip_cols=ENC_S2_HEAD_DIM, strip_out_stride=_HP)
-            self.release_isa_reg()
-
-        for _dst in (self.S2_Q_DRAM, self.S2_K_DRAM, self.S2_V_DRAM):
-            dram_zero_fill(self, _dst, _NTOK * ENC_S2_HEADS * _HP)
-
-        window_partition_dram(self, self.S2_LN_DRAM, self.S2_WIN_DRAM,
-                              ENC_S2_H, ENC_S2_W, _CP, ENC_S2_WS)
-
-        _qkv_strip(self.S2_WIN_DRAM, _CP, w["W_q"], w["b_q"], self.S2_Q_DRAM)
-        _qkv_strip(self.S2_WIN_DRAM, _CP, w["W_k"], w["b_k"], self.S2_K_DRAM)
-        _qkv_strip(self.S2_WIN_DRAM, _CP, w["W_v"], w["b_v"], self.S2_V_DRAM)
-
-        multihead_split_heads_pbi(self, self.S2_Q_DRAM, self.S2_Q_HEAD_DRAM,
-                                  _NTOK, ENC_S2_HEADS, _HP, gpr_pbi)
-        multihead_split_heads_pbi(self, self.S2_K_DRAM, self.S2_K_HEAD_DRAM,
-                                  _NTOK, ENC_S2_HEADS, _HP, gpr_pbi)
-        multihead_split_heads_pbi(self, self.S2_V_DRAM, self.S2_V_HEAD_DRAM,
-                                  _NTOK, ENC_S2_HEADS, _HP, gpr_pbi)
-        broadcast_mul_dram(self, self.S2_Q_HEAD_DRAM, SA_SCALE_CORRECTION,
-                           ENC_S2_HEADS * _NTOK * _HP)
-
-        _head_stride = ENC_S2_NWIN * _WPAD * _HP * _BPE
-        for h in range(ENC_S2_HEADS):
-            flash_attention_batched_pbi(
-                self, num_batches=ENC_S2_NWIN, head_dim=_HP, seq_len=_WPAD,
-                Q_DRAM_ADDR=self.S2_Q_HEAD_DRAM + h * _head_stride,
-                K_DRAM_ADDR=self.S2_K_HEAD_DRAM + h * _head_stride,
-                V_DRAM_ADDR=self.S2_V_HEAD_DRAM + h * _head_stride,
-                OUTPUT_DRAM_ADDR=self.S2_ATTN_DRAM + h * _head_stride,
-                SCRATCH_DRAM_ADDR=self.S2_FLASH_SCRATCH,
-                ATTN_P_DRAM_ADDR=0,
-                IDENTITY_TRANSPOSE_DRAM_ADDR=self.IDENTITY_DRAM,
-                BIAS_DRAM_ADDR=w["bias"] + h * _WPAD * _WPAD * _BPE,
-                bias_shared=True, _silent=True)
-
-        self.bf16_permute_core(dim_0=ENC_S2_HEADS, dim_1=_NTOK, dim_2=_HP,
-                               INPUT_DRAM_ADDR=self.S2_ATTN_DRAM,
-                               OUTPUT_DRAM_ADDR=self.S2_MH_TEMP)
-        # Drop the head pad lanes by DMA: (NTOK, 5*64) -> compact (NTOK, 160), then
-        # re-pitch to the channel-padded (NTOK, 192) rows proj_w contracts over
-        # (K=_CP). The 32 pad columns must be ZERO (not stale), so MERGED is cleared
-        # first; the PBI row copy writes only the 160 real lanes.
-        multihead_unpad_dma(self, self.S2_MH_TEMP, self.S2_UNPAD_TMP,
-                            _NTOK, ENC_S2_HEADS, ENC_S2_HEAD_DIM, _HP)
-        dram_zero_fill(self, self.S2_MERGED_DRAM, _NTOK * _CP)
-        pbi_strided_copy(self, gpr_pbi,
-                         src_base=self.S2_UNPAD_TMP, dst_base=self.S2_MERGED_DRAM,
-                         count=_NTOK, copy_bytes=ENC_S2_C * _BPE,
-                         src_stride=ENC_S2_C * _BPE, dst_stride=_CP * _BPE)
-
-        _set_ntok()
-        self.matmat_mul_core(M=_NTOK, K=_CP, N=_CP,
-                             A_DRAM_ADDR=self.S2_MERGED_DRAM, B_DRAM_ADDR=w["proj_w"],
-                             OUTPUT_DRAM_ADDR=self.S2_PROJ_DRAM,
-                             C_DRAM_ADDR=w["proj_b"], bias_mode="broadcast_N",
-                             gpr_M_reg=gpr_ntok)
-
-        dram_zero_fill(self, self.S2_REV_DRAM, _HW * _CP)
-        window_reverse_dram(self, self.S2_PROJ_DRAM, self.S2_REV_DRAM,
-                            ENC_S2_H, ENC_S2_W, _CP, ENC_S2_WS,
-                            ENC_S2_NH, ENC_S2_NW, ENC_S2_WIN_PAD)
-
-        eltwise_add_dram(self, INPUT_DRAM, self.S2_REV_DRAM, OUTPUT_DRAM, _HW * _CP)
-
-        # debug bisect: snapshot post-attention-residual (A) before local_conv
-        # overwrites the flow. S2_REV_DRAM keeps post-local-conv (B) to the end.
-        if getattr(self, "_s2_dbg_a", None):
-            self.accelerator_memcpy(OUTPUT_DRAM, self._s2_dbg_a, _HW * _CP * _BPE)
-
-        conv2d_3x3_dw_dram(self, OUTPUT_DRAM, self.S2_REV_DRAM, self.S2_LC_IM2COL,
-                           w["lc_w"], w["lc_b"], w["lc_zero"],
-                           ENC_S2_H, ENC_S2_W, _CP)
-
-        _ln_hw(self.S2_REV_DRAM, OUTPUT_DRAM, w["mn_g"], w["mn_b"])
-
-        _set_hw()
-        self.matmat_mul_core(M=_HW, K=_CP, N=ENC_S2_MLP_HID,
-                             A_DRAM_ADDR=OUTPUT_DRAM, B_DRAM_ADDR=w["fc1_w"],
-                             OUTPUT_DRAM_ADDR=self.S2_MLP_FC1_DRAM,
-                             C_DRAM_ADDR=w["fc1_b"], bias_mode="broadcast_N",
-                             gelu_enable=True, gpr_M_reg=gpr_hw)
-        _set_hw()
-        self.matmat_mul_core(M=_HW, K=ENC_S2_MLP_HID, N=_CP,
-                             A_DRAM_ADDR=self.S2_MLP_FC1_DRAM, B_DRAM_ADDR=w["fc2_w"],
-                             OUTPUT_DRAM_ADDR=OUTPUT_DRAM,
-                             C_DRAM_ADDR=w["fc2_b"], bias_mode="broadcast_N",
-                             gpr_M_reg=gpr_hw)
-        eltwise_add_dram(self, self.S2_REV_DRAM, OUTPUT_DRAM, OUTPUT_DRAM, _HW * _CP)
+        """Stage-2 TinyViTBlock: C=160 padded to 192, 5 heads, ws=14."""
+        self._run_vit_block(self._stage_cfg(2), w, INPUT_DRAM, OUTPUT_DRAM,
+                            gpr_ntok=gpr_ntok, gpr_hw=gpr_hw, gpr_pbi=gpr_pbi)
 
     def _run_s3_block(self, w: dict, INPUT_DRAM: int, OUTPUT_DRAM: int,
                       gpr_ntok: int = None, gpr_hw: int = None,
                       gpr_flash: int = None, gpr_pbi: int = None) -> None:
-        """Run one Stage-3 TinyViTBlock: C=320, 10 heads, ws=7. No padding needed."""
-        _HW   = ENC_S3_H * ENC_S3_W           # 4096
-        _NTOK = ENC_S3_NWIN * ENC_S3_WIN_PAD   # 6400
-        _WPAD = ENC_S3_WIN_PAD                  # 64
-        _HP   = ENC_S3_HEAD_PAD                 # 64
-        _C    = ENC_S3_C                        # 320
+        """Stage-3 TinyViTBlock: C=320, 10 heads, ws=7. No padding needed."""
+        self._run_vit_block(self._stage_cfg(3), w, INPUT_DRAM, OUTPUT_DRAM,
+                            gpr_ntok=gpr_ntok, gpr_hw=gpr_hw, gpr_pbi=gpr_pbi)
 
-        def _set_ntok():
+    def _run_vit_block(self, cfg: dict, w: dict, INPUT_DRAM: int, OUTPUT_DRAM: int,
+                       gpr_ntok: int = None, gpr_hw: int = None, gpr_pbi: int = None) -> None:
+        """One TinyViTBlock: attn -> residual -> local_conv -> mlp+residual.
+
+        Five rounds; at --engines 1 they run back to back on this engine and emit the original
+        single-engine stream op for op. Under N engines:
+
+          R1  rows   attn LayerNorm (+ pre-zero this engine's REV rows)
+          R2  windows  zero Q/K/V, window partition, Q/K/V proj, head split, Q scale, flash,
+                       head merge, proj, window reverse -- all on THIS engine's windows, so
+                       the whole attention chain needs no rendezvous inside it
+          R3  rows   attention residual            (reverse wrote windows, not rows: fence)
+          R4  rows   local 3x3 depthwise conv      (reads a one-row halo of R3's output)
+          R5  rows   MLP LayerNorm, fc1, fc2, residual (overwrites rows R4 read as halo)
+
+        "rows" = whole spatial rows (H split over the engines: W pixels each, a multiple of 64
+        matrix rows); "windows" = whole attention windows (NWIN split over the engines)."""
+        H, W, C = cfg["H"], cfg["W"], cfg["C"]
+        HW = H * W
+        NWIN, WPAD = cfg["NWIN"], cfg["WPAD"]
+        HEADS, HD, HP = cfg["HEADS"], cfg["HD"], cfg["HP"]
+        QKV_N, HID = cfg["QKV_N"], cfg["HID"]
+        NTOK = NWIN * WPAD
+        QROW = HEADS * HP                       # head-padded Q/K/V row (elements)
+        head_stride = NTOK * HP * _BPE          # one head of the (heads, NTOK, HP) buffers
+        sharded = self._shard_active
+        LN, WIN, REV, PROJ, MERGED, FC1 = (cfg["LN"], cfg["WIN"], cfg["REV"], cfg["PROJ"],
+                                           cfg["MERGED"], cfg["FC1"])
+
+        def _rows(e):          # this engine's pixel rows: (first pixel, pixel count)
+            h0, nh = self._part(H, e)
+            return h0 * W, nh * W
+
+        def _set_ntok(ue, n):
             if gpr_ntok is not None:
-                self._isa_reg_counter = gpr_ntok + 1
-                self.reset_inst_ptr_counter()
-                self.generate_instruction_add_set(dst_reg_idx=gpr_ntok, immediate_value=_NTOK)
+                ue._isa_reg_counter = gpr_ntok + 1
+                ue.reset_inst_ptr_counter()
+                ue.generate_instruction_add_set(dst_reg_idx=gpr_ntok, immediate_value=n)
 
-        def _set_hw():
+        def _set_hw(ue, n):
             if gpr_hw is not None:
-                self._isa_reg_counter = gpr_hw + 1
-                self.reset_inst_ptr_counter()
-                self.generate_instruction_add_set(dst_reg_idx=gpr_hw, immediate_value=_HW)
+                ue._isa_reg_counter = gpr_hw + 1
+                ue.reset_inst_ptr_counter()
+                ue.generate_instruction_add_set(dst_reg_idx=gpr_hw, immediate_value=n)
 
-        def _ln_hw(src, dst, g, b):
+        def _ln_hw(ue, src, dst, g, b, p0, n):
             _reg = gpr_hw if gpr_hw is not None else 14
-            self._isa_reg_counter = _reg + 1
-            self.reset_inst_ptr_counter()
-            self.generate_instruction_add_set(dst_reg_idx=_reg, immediate_value=_HW)
-            self.layer_norm_core_dram(M=_HW, N=_C, A_DRAM_ADDR=src,
-                OUTPUT_DRAM_ADDR=dst, GAMMA_DRAM_ADDR=g, BETA_DRAM_ADDR=b,
-                gpr_M_reg=_reg, ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[_C],
-                INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[_C])
+            ue._isa_reg_counter = _reg + 1
+            ue.reset_inst_ptr_counter()
+            ue.generate_instruction_add_set(dst_reg_idx=_reg, immediate_value=n)
+            ue.layer_norm_core_dram(M=n, N=C, A_DRAM_ADDR=src + p0 * C * _BPE,
+                OUTPUT_DRAM_ADDR=dst + p0 * C * _BPE, GAMMA_DRAM_ADDR=g, BETA_DRAM_ADDR=b,
+                gpr_M_reg=_reg, ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[C],
+                INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[C])
 
-        _ln_hw(INPUT_DRAM, self.S3_LN_DRAM, w["an_g"], w["an_b"])
+        # ---- R1: attn norm ----
+        def r1(ue, e):
+            p0, n = _rows(e)
+            if n == 0:
+                return
+            _ln_hw(ue, INPUT_DRAM, LN, w["an_g"], w["an_b"], p0, n)
+            if sharded:
+                # REV is pre-zeroed before the window reverse. Single-engine does it right
+                # before the reverse; split by windows the reverse writes scattered pixel
+                # runs, so the rows are zeroed here, a full fence earlier.
+                dram_zero_fill(ue, REV + p0 * C * _BPE, n * C)
+        self._region(r1)
 
-        def _qkv_strip(src, K_in, W, b, dst):
-            """Q/K/V projection at the REAL width N=ENC_S3_C (= ENC_S3_HEADS x ENC_S3_HEAD_DIM; for the
-            channel-padded weights only the first N rows/bias lanes are read), written
-            head-padded (NTOK, ENC_S3_HEADS*_HP) by the matmul's strip write-back: strip h
-            (head h's ENC_S3_HEAD_DIM columns) lands at column h*_HP. Replaces the old padded-N
-            matmul + multihead_reshape scatter pass. ``dst`` pad lanes are zeroed below."""
-            _set_ntok()
-            stride_reg = self.alloc_isa_reg()
-            self.generate_instruction_add_set(stride_reg, ENC_S3_HEADS * _HP)
-            self.matmat_mul_core(M=_NTOK, K=K_in, N=ENC_S3_C,
-                                 A_DRAM_ADDR=src, B_DRAM_ADDR=W,
-                                 OUTPUT_DRAM_ADDR=dst,
-                                 C_DRAM_ADDR=b, bias_mode="broadcast_N",
-                                 gpr_M_reg=gpr_ntok,
-                                 gpr_out_row_stride_reg=stride_reg,
-                                 strip_cols=ENC_S3_HEAD_DIM, strip_out_stride=_HP)
-            self.release_isa_reg()
+        # ---- R2: the attention chain on this engine's windows ----
+        def r2(ue, e):
+            w0, nw = self._part(NWIN, e)
+            if nw == 0:
+                return
+            t0, nt = w0 * WPAD, nw * WPAD
 
-        for _dst in (self.S3_Q_DRAM, self.S3_K_DRAM, self.S3_V_DRAM):
-            dram_zero_fill(self, _dst, _NTOK * ENC_S3_HEADS * _HP)
+            def _qkv_strip(src, K_in, Wt, b, dst):
+                """Q/K/V projection at the REAL width N=QKV_N (for the channel-padded weights
+                only the first QKV_N rows/bias lanes are read), written head-padded
+                (NTOK, HEADS*HP) by the matmul's strip write-back: strip h (head h's HD columns)
+                lands at column h*HP. ``dst`` pad lanes are zeroed below."""
+                _set_ntok(ue, nt)
+                stride_reg = ue.alloc_isa_reg()
+                ue.generate_instruction_add_set(stride_reg, QROW)
+                ue.matmat_mul_core(M=nt, K=K_in, N=QKV_N,
+                                   A_DRAM_ADDR=src + t0 * K_in * _BPE, B_DRAM_ADDR=Wt,
+                                   OUTPUT_DRAM_ADDR=dst + t0 * QROW * _BPE,
+                                   C_DRAM_ADDR=b, bias_mode="broadcast_N",
+                                   gpr_M_reg=gpr_ntok,
+                                   gpr_out_row_stride_reg=stride_reg,
+                                   strip_cols=HD, strip_out_stride=HP)
+                ue.release_isa_reg()
 
-        window_partition_dram(self, self.S3_LN_DRAM, self.S3_WIN_DRAM,
-                              ENC_S3_H, ENC_S3_W, _C, ENC_S3_WS)
+            for _dst in (cfg["Q"], cfg["K"], cfg["V"]):
+                dram_zero_fill(ue, _dst + t0 * QROW * _BPE, nt * QROW)
 
-        _qkv_strip(self.S3_WIN_DRAM, _C, w["W_q"], w["b_q"], self.S3_Q_DRAM)
-        _qkv_strip(self.S3_WIN_DRAM, _C, w["W_k"], w["b_k"], self.S3_K_DRAM)
-        _qkv_strip(self.S3_WIN_DRAM, _C, w["W_v"], w["b_v"], self.S3_V_DRAM)
+            window_partition_dram(ue, LN, WIN, H, W, C, cfg["WS"],
+                                  **({"win_range": (w0, w0 + nw)} if sharded else {}))
 
-        multihead_split_heads_pbi(self, self.S3_Q_DRAM, self.S3_Q_HEAD_DRAM,
-                                  _NTOK, ENC_S3_HEADS, _HP, gpr_pbi)
-        multihead_split_heads_pbi(self, self.S3_K_DRAM, self.S3_K_HEAD_DRAM,
-                                  _NTOK, ENC_S3_HEADS, _HP, gpr_pbi)
-        multihead_split_heads_pbi(self, self.S3_V_DRAM, self.S3_V_HEAD_DRAM,
-                                  _NTOK, ENC_S3_HEADS, _HP, gpr_pbi)
-        broadcast_mul_dram(self, self.S3_Q_HEAD_DRAM, SA_SCALE_CORRECTION,
-                           ENC_S3_HEADS * _NTOK * _HP)
+            _qkv_strip(WIN, C, w["W_q"], w["b_q"], cfg["Q"])
+            _qkv_strip(WIN, C, w["W_k"], w["b_k"], cfg["K"])
+            _qkv_strip(WIN, C, w["W_v"], w["b_v"], cfg["V"])
 
-        _head_stride = ENC_S3_NWIN * _WPAD * _HP * _BPE
-        for h in range(ENC_S3_HEADS):
-            flash_attention_batched_pbi(
-                self, num_batches=ENC_S3_NWIN, head_dim=_HP, seq_len=_WPAD,
-                Q_DRAM_ADDR=self.S3_Q_HEAD_DRAM + h * _head_stride,
-                K_DRAM_ADDR=self.S3_K_HEAD_DRAM + h * _head_stride,
-                V_DRAM_ADDR=self.S3_V_HEAD_DRAM + h * _head_stride,
-                OUTPUT_DRAM_ADDR=self.S3_ATTN_DRAM + h * _head_stride,
-                SCRATCH_DRAM_ADDR=self.S3_FLASH_SCRATCH,
-                ATTN_P_DRAM_ADDR=0,
-                IDENTITY_TRANSPOSE_DRAM_ADDR=self.IDENTITY_DRAM,
-                BIAS_DRAM_ADDR=w["bias"] + h * _WPAD * _WPAD * _BPE,
-                bias_shared=True, _silent=True)
+            for _src, _dst in ((cfg["Q"], cfg["QH"]), (cfg["K"], cfg["KH"]), (cfg["V"], cfg["VH"])):
+                multihead_split_heads_pbi(ue, _src, _dst, NTOK, HEADS, HP, gpr_pbi, t0=t0, n=nt)
+            if not sharded:
+                broadcast_mul_dram(ue, cfg["QH"], SA_SCALE_CORRECTION, HEADS * NTOK * HP)
+            else:
+                for h in range(HEADS):
+                    broadcast_mul_dram(ue, cfg["QH"] + h * head_stride + t0 * HP * _BPE,
+                                       SA_SCALE_CORRECTION, nt * HP)
 
-        multihead_merge_dram(self, self.S3_ATTN_DRAM, self.S3_MERGED_DRAM, self.S3_MH_TEMP,
-                             _NTOK, ENC_S3_HEADS, ENC_S3_HEAD_DIM, _HP)
+            fscr_name, fscr_addr = cfg["FSCR"]
+            for h in range(HEADS):
+                off = h * head_stride + t0 * HP * _BPE
+                flash_attention_batched_pbi(
+                    ue, num_batches=nw, head_dim=HP, seq_len=WPAD,
+                    Q_DRAM_ADDR=cfg["QH"] + off,
+                    K_DRAM_ADDR=cfg["KH"] + off,
+                    V_DRAM_ADDR=cfg["VH"] + off,
+                    OUTPUT_DRAM_ADDR=cfg["ATTN"] + off,
+                    SCRATCH_DRAM_ADDR=self._pe(fscr_name, fscr_addr, e),
+                    ATTN_P_DRAM_ADDR=0,
+                    IDENTITY_TRANSPOSE_DRAM_ADDR=self.IDENTITY_DRAM,
+                    BIAS_DRAM_ADDR=w["bias"] + h * WPAD * WPAD * _BPE,
+                    bias_shared=True, _silent=True)
 
-        _set_ntok()
-        self.matmat_mul_core(M=_NTOK, K=_C, N=_C,
-                             A_DRAM_ADDR=self.S3_MERGED_DRAM, B_DRAM_ADDR=w["proj_w"],
-                             OUTPUT_DRAM_ADDR=self.S3_PROJ_DRAM,
-                             C_DRAM_ADDR=w["proj_b"], bias_mode="broadcast_N",
-                             gpr_M_reg=gpr_ntok)
+            if not cfg["s2_merge"]:
+                multihead_merge_dram(ue, cfg["ATTN"], MERGED, cfg["MH_TEMP"],
+                                     NTOK, HEADS, HD, HP,
+                                     **({"t0": t0, "n": nt} if sharded else {}))
+            else:
+                if not sharded:
+                    ue.bf16_permute_core(dim_0=HEADS, dim_1=NTOK, dim_2=HP,
+                                         INPUT_DRAM_ADDR=cfg["ATTN"],
+                                         OUTPUT_DRAM_ADDR=cfg["MH_TEMP"])
+                else:
+                    bf16_permute_pbi(ue, cfg["ATTN"], cfg["MH_TEMP"], HEADS, NTOK, HP,
+                                     d1_range=(t0, nt))
+                # Drop the head pad lanes by DMA: (NTOK, 5*64) -> compact (NTOK, 160), then
+                # re-pitch to the channel-padded (NTOK, 192) rows proj_w contracts over
+                # (K=C). The 32 pad columns must be ZERO (not stale), so MERGED is cleared
+                # first; the PBI row copy writes only the 160 real lanes.
+                multihead_unpad_dma(ue, cfg["MH_TEMP"], cfg["UNPAD"],
+                                    NTOK, HEADS, HD, HP, t0=t0, n=nt)
+                dram_zero_fill(ue, MERGED + t0 * C * _BPE, nt * C)
+                pbi_strided_copy(ue, gpr_pbi,
+                                 src_base=cfg["UNPAD"] + t0 * QKV_N * _BPE,
+                                 dst_base=MERGED + t0 * C * _BPE,
+                                 count=nt, copy_bytes=QKV_N * _BPE,
+                                 src_stride=QKV_N * _BPE, dst_stride=C * _BPE)
 
-        dram_zero_fill(self, self.S3_REV_DRAM, _HW * _C)
-        window_reverse_dram(self, self.S3_PROJ_DRAM, self.S3_REV_DRAM,
-                            ENC_S3_H, ENC_S3_W, _C, ENC_S3_WS,
-                            ENC_S3_NH, ENC_S3_NW, ENC_S3_WIN_PAD)
+            # proj
+            _set_ntok(ue, nt)
+            ue.matmat_mul_core(M=nt, K=C, N=C,
+                               A_DRAM_ADDR=MERGED + t0 * C * _BPE, B_DRAM_ADDR=w["proj_w"],
+                               OUTPUT_DRAM_ADDR=PROJ + t0 * C * _BPE,
+                               C_DRAM_ADDR=w["proj_b"], bias_mode="broadcast_N",
+                               gpr_M_reg=gpr_ntok)
 
-        eltwise_add_dram(self, INPUT_DRAM, self.S3_REV_DRAM, OUTPUT_DRAM, _HW * _C)
+            if not sharded:
+                dram_zero_fill(ue, REV, HW * C)
+            window_reverse_dram(ue, PROJ, REV, H, W, C, cfg["WS"],
+                                cfg["NH"], cfg["NW"], WPAD,
+                                **({"win_range": (w0, w0 + nw)} if sharded else {}))
+        self._region(r2)
 
-        conv2d_3x3_dw_dram(self, OUTPUT_DRAM, self.S3_REV_DRAM, self.S3_LC_IM2COL,
-                           w["lc_w"], w["lc_b"], w["lc_zero"],
-                           ENC_S3_H, ENC_S3_W, _C)
+        # ---- R3: attention residual ----
+        def r3(ue, e):
+            p0, n = _rows(e)
+            if n == 0:
+                return
+            off = p0 * C * _BPE
+            eltwise_add_dram(ue, INPUT_DRAM + off, REV + off, OUTPUT_DRAM + off, n * C)
+            # debug bisect (stage 2 only): snapshot post-attention-residual (A) before
+            # local_conv overwrites the flow. REV keeps post-local-conv (B) to the end.
+            if cfg["s2_merge"] and getattr(self, "_s2_dbg_a", None):
+                ue.accelerator_memcpy(OUTPUT_DRAM + off, self._s2_dbg_a + off, n * C * _BPE)
+        self._region(r3)
 
-        _ln_hw(self.S3_REV_DRAM, OUTPUT_DRAM, w["mn_g"], w["mn_b"])
+        # ---- R4: local conv (depthwise 3x3) ----
+        lc_name, lc_addr = cfg["LC"]
 
-        _set_hw()
-        self.matmat_mul_core(M=_HW, K=_C, N=ENC_S3_MLP_HID,
-                             A_DRAM_ADDR=OUTPUT_DRAM, B_DRAM_ADDR=w["fc1_w"],
-                             OUTPUT_DRAM_ADDR=self.S3_MLP_FC1_DRAM,
-                             C_DRAM_ADDR=w["fc1_b"], bias_mode="broadcast_N",
-                             gelu_enable=True, gpr_M_reg=gpr_hw)
-        _set_hw()
-        self.matmat_mul_core(M=_HW, K=ENC_S3_MLP_HID, N=_C,
-                             A_DRAM_ADDR=self.S3_MLP_FC1_DRAM, B_DRAM_ADDR=w["fc2_w"],
-                             OUTPUT_DRAM_ADDR=OUTPUT_DRAM,
-                             C_DRAM_ADDR=w["fc2_b"], bias_mode="broadcast_N",
-                             gpr_M_reg=gpr_hw)
-        eltwise_add_dram(self, self.S3_REV_DRAM, OUTPUT_DRAM, OUTPUT_DRAM, _HW * _C)
+        def r4(ue, e):
+            h0, nh = self._part(H, e)
+            if nh == 0:
+                return
+            conv2d_3x3_dw_dram(ue, OUTPUT_DRAM, REV, self._pe(lc_name, lc_addr, e),
+                               w["lc_w"], w["lc_b"], w["lc_zero"], H, W, C,
+                               **({"h_range": (h0, h0 + nh)} if sharded else {}))
+        self._region(r4)
+
+        # ---- R5: MLP + residual ----
+        def r5(ue, e):
+            p0, n = _rows(e)
+            if n == 0:
+                return
+            _ln_hw(ue, REV, OUTPUT_DRAM, w["mn_g"], w["mn_b"], p0, n)
+            _set_hw(ue, n)
+            ue.matmat_mul_core(M=n, K=C, N=HID,
+                               A_DRAM_ADDR=OUTPUT_DRAM + p0 * C * _BPE, B_DRAM_ADDR=w["fc1_w"],
+                               OUTPUT_DRAM_ADDR=FC1 + p0 * HID * _BPE,
+                               C_DRAM_ADDR=w["fc1_b"], bias_mode="broadcast_N",
+                               gelu_enable=True, gpr_M_reg=gpr_hw)
+            _set_hw(ue, n)
+            ue.matmat_mul_core(M=n, K=HID, N=C,
+                               A_DRAM_ADDR=FC1 + p0 * HID * _BPE, B_DRAM_ADDR=w["fc2_w"],
+                               OUTPUT_DRAM_ADDR=OUTPUT_DRAM + p0 * C * _BPE,
+                               C_DRAM_ADDR=w["fc2_b"], bias_mode="broadcast_N",
+                               gpr_M_reg=gpr_hw)
+            off = p0 * C * _BPE
+            eltwise_add_dram(ue, REV + off, OUTPUT_DRAM + off, OUTPUT_DRAM + off, n * C)
+        self._region(r5)
 
     def compile_encoder(self) -> int:
         """Compile all encoder instructions into a single DRAM program. Returns prog addr."""
@@ -3383,24 +3485,76 @@ class MobileSAM_UE(UnifiedEngine):
             f"0x{self._program_dram_base:X}: raise program_dram_base in MobileSAM_UE "
             f"(and MobileSAM_UE_Run)")
         self.start_capture()
-        # GPR 1: Stage-0 M=ENC_S0_H*ENC_S0_W=65536 (1x1 convs + identity matmuls)
-        # GPR 2: Stage 1-3 NTOK (window tokens)
-        # GPR 3: Stage 1-3 HW (spatial after window merge)
-        # GPR 4: flash attention bucket index (1=seq64, 4=seq256)
-        # GPR 5: PBI loop counter for multihead_reshape_dram_pbi
-        gpr_s0    = self.alloc_isa_reg()
-        gpr_ntok  = self.alloc_isa_reg()
-        gpr_hw    = self.alloc_isa_reg()
-        gpr_flash = self.alloc_isa_reg()
-        gpr_pbi   = self.alloc_isa_reg()
-        self._encoder_ops(lambda: None, gpr_s0=gpr_s0, gpr_ntok=gpr_ntok, gpr_hw=gpr_hw, gpr_flash=gpr_flash, gpr_pbi=gpr_pbi)
+        if self.sched is not None:
+            # Every encoder kernel has a row-range form only on the PBI paths.
+            for flag in ("_enc_pbi_conv", "_enc_pbi_dw", "_enc_pbi_win", "_dec_pbi_reshape"):
+                assert getattr(self, flag, True), (
+                    f"--engines {self.NE}: {flag}=False (legacy path) has no multi-engine "
+                    f"split; unset the ENC_PBI_*/DEC_PBI_RESHAPE override or use --engines 1")
+            self.sched.begin_program()
+            self._shard_active = True
+        try:
+            # GPR 1: Stage-0 M=ENC_S0_H*ENC_S0_W=65536 (1x1 convs + identity matmuls)
+            # GPR 2: Stage 1-3 NTOK (window tokens)
+            # GPR 3: Stage 1-3 HW (spatial after window merge)
+            # GPR 4: flash attention bucket index (1=seq64, 4=seq256)
+            # GPR 5: PBI loop counter for multihead_reshape_dram_pbi
+            # Under N engines every engine uses the SAME register numbers, each primed with its
+            # own row count right before use (the _set_* helpers move the register counter
+            # above them, so nothing a kernel allocates lands on a live one).
+            gpr_s0    = self.alloc_isa_reg()
+            gpr_ntok  = self.alloc_isa_reg()
+            gpr_hw    = self.alloc_isa_reg()
+            gpr_flash = self.alloc_isa_reg()
+            gpr_pbi   = self.alloc_isa_reg()
+            if self.sched is not None:
+                # begin_program reset each worker's counter to 1: reserve the same fixed
+                # registers there, and give the workers the primary's kernel-path flags
+                # (the PBI helpers read them off the engine they emit on).
+                for wk in self.sched.workers:
+                    wk._isa_reg_counter = self._isa_reg_counter
+                    for flag in ("_enc_pbi_conv", "_enc_pbi_dw", "_enc_pbi_win",
+                                 "_conv_mreg", "_dw_mreg"):
+                        setattr(wk, flag, getattr(self, flag, True))
+            self._encoder_ops(lambda: None, gpr_s0=gpr_s0, gpr_ntok=gpr_ntok, gpr_hw=gpr_hw, gpr_flash=gpr_flash, gpr_pbi=gpr_pbi)
+            if self.sched is not None:
+                self.enc_worker_progs = self.sched.finalize()   # closes the last round, HALTs
+                self._check_worker_bounds()
+        except Exception:
+            if self.sched is not None:
+                self.sched.abort_program()
+            raise
+        finally:
+            self._shard_active = False
         self.stop_capture()
         self.generate_instruction_halt()
         prog = self.get_program_dram_addr()
         self.write_captured_instructions_to_dram(prog)
         self.allocate_program_dram(self.get_capture_instruction_size_bytes())
         self.clear_capture_buffer()
+        self._check_program_bounds()
         return prog
+
+    def _check_program_bounds(self) -> None:
+        """The primary's programs must end inside the model map (multi-engine: below the top
+        of the shifted 2 GiB map; single-engine: below 0x100000000, as before)."""
+        end = self.get_program_dram_addr()
+        assert end <= self._model_end, (
+            f"program region end 0x{end:X} runs past the model map end 0x{self._model_end:X}")
+
+    def _check_worker_bounds(self) -> None:
+        """Each worker's compile-time params (PBI zero sources) and tensors (private scratch,
+        flash staging) must stay inside its own window slices. finalize() already checks the
+        ISA slice."""
+        for i, wk in enumerate(self.sched.workers, start=1):
+            r = self.arena.region(i)
+            p_end = wk.get_params_dram_addr()
+            t_end = wk.get_tensor_dram_addr()
+            assert p_end <= r.weight_limit, (
+                f"worker {i} params end 0x{p_end:X} runs into its ISA slice 0x{r.weight_limit:X}")
+            assert t_end <= r.tensor_base + self.arena.tensor_bytes, (
+                f"worker {i} tensors end 0x{t_end:X} run past its tensor slice "
+                f"0x{r.tensor_base:X}+0x{self.arena.tensor_bytes:X}")
 
     def software_reset(self, run_dram_self_test: bool = True):
         """Reset pulse only. The base-class version re-runs init_unified_engine()
@@ -3419,6 +3573,15 @@ class MobileSAM_UE(UnifiedEngine):
         # encoder's many back-to-back PBI sections intermittently emit NaN/Inf that
         # depend on whatever the device ran last (see "buggy NaN on consecutive run").
         self.software_reset()
+        if self.sched is not None:
+            # The workers run the same back-to-back PBI sections: give them the same
+            # reset pulse (register write only -- no DRAM self-test), then clear every
+            # engine's rendezvous flag so the first round cannot pass on a stale level.
+            for wk in self.sched.workers:
+                wk.write_reg32(user_dma_core.UE_QUEUE_CTRL_ADDR, 0x80008000)
+                wk.wait_queue(1.0)
+                wk._inst_id = 0
+            self.sched.preclear_flags()
         img_hwc = image_t[0].permute(1, 2, 0).contiguous()
         img_pad = torch.zeros(ENC_IN_H * ENC_IN_W, ENC_CIN_PAD, dtype=torch.bfloat16)
         img_pad[:, :3] = img_hwc.reshape(-1, 3)
@@ -3432,12 +3595,26 @@ class MobileSAM_UE(UnifiedEngine):
         import threading as _th
         _timer = _th.Thread(target=_roll_timer, daemon=True)
         _timer.start()
+        if self.sched is not None:
+            self.sched.start_workers(self.enc_worker_progs)   # workers first, every run
         self.start_execute_from_dram(prog)
         self.wait_queue(600.0)
         self.last_encoder_hw_us = self.report_latency_in_us()  # device latency counter of this run
+        if self.sched is not None:
+            # Every engine must be done before any readback (the primary's last round
+            # already waited for them; this also surfaces a worker that never halted).
+            for _i, wk in enumerate(self.sched.workers, start=1):
+                wk.wait_queue(600.0)
+                assert not wk.is_queue_busy(), f"encoder: worker engine {_i} did not halt"
         _stop_timer = True
         _timer.join()
         _original_print(f"\r  Executing encoder: {time.perf_counter() - _t0:.1f}s")
+        if self.sched is not None:
+            # The sharded encoder is checked stage by stage against the CPU golden (>= 40 dB,
+            # MOBILESAM_SNR_GATE) on every run: --debug-encode's stepping runs single-engine
+            # and cannot see a sharding bug.
+            self.check_encoder_stages()
+            return
         _HW1 = ENC_S1_H * ENC_S1_W
         _HW2 = ENC_S2_H * ENC_S2_W
         _HW3 = ENC_S3_H * ENC_S3_W
@@ -3450,6 +3627,36 @@ class MobileSAM_UE(UnifiedEngine):
         self._assert_no_nan("S3B0", self.S3B0_OUT_DRAM, _HW3 * ENC_S3_C)
         self._assert_no_nan("S3B1", self.S3B1_OUT_DRAM, _HW3 * ENC_S3_C)
         self._assert_no_nan("NECK", self.NECK_OUT_DRAM, _HW3 * 256)
+
+    def check_encoder_stages(self) -> None:
+        """NaN/Inf check + CPU-golden SNR gate (>= 40 dB, _golden_check) of every end-of-stage
+        buffer of ONE full encoder run. Each buffer below is written once per run and never
+        reused, so after the run it still holds that stage's output. Uses the debug_encode
+        labels, which are the ones mapped to cpu_golden.npz keys."""
+        _HW0 = ENC_S0_H * ENC_S0_W
+        _HW1 = ENC_S1_H * ENC_S1_W
+        _HW2 = ENC_S2_H * ENC_S2_W
+        _HW3 = ENC_S3_H * ENC_S3_W
+        _CP2 = ENC_S2_C_PAD
+        checks = [
+            ("patch_embed conv2 (PE_OUT)", self.PE_OUT_DRAM, _HW0 * ENC_C0P),
+            ("S0B0_OUT", self.S0B0_OUT_DRAM, _HW0 * ENC_C0P),
+            ("S0B1_OUT", self.S0B1_OUT_DRAM, _HW0 * ENC_C0P),
+            ("PM01_OUT", self.PM01_OUT_DRAM, _HW1 * ENC_S1_C),
+            ("S1B0_OUT", self.S1B0_OUT_DRAM, _HW1 * ENC_S1_C),
+            ("S1B1_OUT", self.S1B1_OUT_DRAM, _HW1 * ENC_S1_C),
+            ("PM12_OUT", self.PM12_OUT_DRAM, _HW2 * _CP2),
+        ]
+        checks += [(f"S2B{_bi}_OUT", getattr(self, f"S2B{_bi}_OUT_DRAM"), _HW2 * _CP2)
+                   for _bi in range(6)]
+        checks += [
+            ("PM23_OUT", self.PM23_OUT_DRAM, _HW3 * ENC_S3_C),
+            ("S3B0_OUT", self.S3B0_OUT_DRAM, _HW3 * ENC_S3_C),
+            ("S3B1_OUT", self.S3B1_OUT_DRAM, _HW3 * ENC_S3_C),
+            ("neck_conv2+ln2", self.NECK_OUT_DRAM, _HW3 * 256),
+        ]
+        for label, addr, n in checks:
+            self._assert_no_nan(label, addr, n)
 
     def encode(self, image_t: torch.Tensor):
         """Compile + execute in one call — single instruction stream."""
@@ -4228,6 +4435,7 @@ class MobileSAM_UE(UnifiedEngine):
         Program sizes are inferred from sequential DRAM layout
         (encoder compiled first, decoder second).
         """
+        assert self.NE == 1, "programs.bin is a single-engine image (no worker programs)"
         os.makedirs(bin_dir, exist_ok=True)
         bin_path = os.path.join(bin_dir, "programs.bin")
         meta_path = os.path.join(bin_dir, "programs.json")
@@ -4239,7 +4447,7 @@ class MobileSAM_UE(UnifiedEngine):
             ("decoder", dec_prog_addr, dec_size),
         ]
         # "flops": counted theoretical FLOPs per program, so a run from bins can report them.
-        manifest = {"artifact_version": MOBILESAM_ARTIFACT_VERSION, "programs": {},
+        manifest = {"artifact_version": MOBILESAM_ARTIFACT_VERSION, "engines": int(self.NE), "programs": {},
                     "flops": dict(getattr(self, "program_flops", {}) or {})}
         all_bytes = bytearray()
         CHUNK = 1 * 1024 * 1024
@@ -4264,127 +4472,173 @@ class MobileSAM_UE(UnifiedEngine):
     def _encoder_ops(self, flush, gpr_s0: int = None,
                      gpr_ntok: int = None, gpr_hw: int = None, gpr_flash: int = None,
                      gpr_pbi: int = None):
-        """All encoder instruction ops."""
+        """All encoder instruction ops.
 
-        def _set_s0():
+        Every op runs inside a _region(): at --engines 1 the bodies run back to back on this
+        engine with the full ranges (the original single-engine stream, op for op). Under N
+        engines each body is replayed per engine on its own share -- whole output rows for
+        convs / norms / matmuls / residuals, whole windows for attention (_run_vit_block) --
+        and each region ends in a full fence. A fence is needed wherever the next op reads
+        rows another engine wrote (3x3 conv halos, window partition) or overwrites rows
+        another engine still reads; the regions below are cut exactly there."""
+        sharded = self._shard_active
+        _C0, _EXP = ENC_C0P, ENC_S0_C_EXP
+
+        def _set_s0(ue, n):
             if gpr_s0 is not None:
-                self._isa_reg_counter = gpr_s0 + 1
-                self.reset_inst_ptr_counter()
-                self.generate_instruction_add_set(
-                    dst_reg_idx=gpr_s0, immediate_value=ENC_S0_H * ENC_S0_W)
+                ue._isa_reg_counter = gpr_s0 + 1
+                ue.reset_inst_ptr_counter()
+                ue.generate_instruction_add_set(
+                    dst_reg_idx=gpr_s0, immediate_value=n)
+
+        def _hr(n_rows, e):
+            """kwargs restricting a 3x3 conv to engine e's output rows (none at N == 1)."""
+            if not sharded:
+                return {}
+            h0, nh = self._part(n_rows, e)
+            return {"h_range": (h0, h0 + nh)}
 
         # conv0: (1024×1024, 64) → (512×512, 64)  [Conv-BN-GELU]
-        conv2d_3x3_stride2_dram(
-            self, self.PE_IN_DRAM, self.PE_MID_DRAM, self.PE_IM2COL,
-            self.PE_W0_DRAM, self.PE_B0_DRAM, self.PE_ZERO_DRAM,
-            ENC_IN_H, ENC_IN_W, ENC_CIN_PAD, ENC_C0P, gelu_enable=True)
+        def _conv0(ue, e):
+            conv2d_3x3_stride2_dram(
+                ue, self.PE_IN_DRAM, self.PE_MID_DRAM, self._pe("pe_im2col", self.PE_IM2COL, e),
+                self.PE_W0_DRAM, self.PE_B0_DRAM, self.PE_ZERO_DRAM,
+                ENC_IN_H, ENC_IN_W, ENC_CIN_PAD, ENC_C0P, gelu_enable=True,
+                **_hr(ENC_IN_H // 2, e))
+        self._region(_conv0)
 
-        # conv2: (512×512, 64) → (256×256, 64)  [Conv-BN]
-        conv2d_3x3_stride2_dram(
-            self, self.PE_MID_DRAM, self.PE_OUT_DRAM, self.PE_IM2COL,
-            self.PE_W2_DRAM, self.PE_B2_DRAM, self.PE_ZERO_DRAM,
-            ENC_IN_H // 2, ENC_IN_W // 2, ENC_C0P, ENC_C0P)
-
-        flush()
-
-        # Stage 0 Block 0 conv1: 1×1 expand (256×256, 64) → (256×256, 256) + GELU
-        _set_s0()
-        conv2d_1x1_dram(self, self.PE_OUT_DRAM, self.S0_EXP_DRAM,
-                        self.S0B0_C1W, self.S0B0_C1B,
-                        ENC_S0_H, ENC_S0_W, ENC_C0P, ENC_S0_C_EXP,
-                        gelu_enable=True, gpr_M_reg=gpr_s0)
-
-        # Stage 0 Block 0 conv2: depthwise 3×3 (256×256, 256→256) + GELU
-        conv2d_3x3_dw_dram(
-            self, self.S0_EXP_DRAM, self.S0_DW_DRAM, self.S0_IM2COL,
-            self.S0B0_C2W, self.S0B0_C2B, self.S0_ZERO_DRAM,
-            ENC_S0_H, ENC_S0_W, ENC_S0_C_EXP, gelu_enable=True,
-            gpr_M_reg=gpr_s0, ZERO_ROW_DRAM_ADDR=self.S0_ZERO_ROW_DRAM)
+        # conv2: (512×512, 64) → (256×256, 64)  [Conv-BN]   (reads conv0's row halo)
+        def _conv2(ue, e):
+            conv2d_3x3_stride2_dram(
+                ue, self.PE_MID_DRAM, self.PE_OUT_DRAM, self._pe("pe_im2col", self.PE_IM2COL, e),
+                self.PE_W2_DRAM, self.PE_B2_DRAM, self.PE_ZERO_DRAM,
+                ENC_IN_H // 2, ENC_IN_W // 2, ENC_C0P, ENC_C0P,
+                **_hr(ENC_S0_H, e))
+        self._region(_conv2)
 
         flush()
 
-        # Stage 0 Block 0 conv3: 1×1 project (256×256, 256→64)
-        _set_s0()
-        conv2d_1x1_dram(self, self.S0_DW_DRAM, self.S0B0_OUT_DRAM,
-                        self.S0B0_C3W, self.S0B0_C3B,
-                        ENC_S0_H, ENC_S0_W, ENC_S0_C_EXP, ENC_C0P,
-                        gpr_M_reg=gpr_s0)
+        # ---- Stage 0: 2× MBConv ----
+        _s0_blocks = [
+            (self.PE_OUT_DRAM, self.S0B0_OUT_DRAM,
+             self.S0B0_C1W, self.S0B0_C1B, self.S0B0_C2W, self.S0B0_C2B, self.S0B0_C3W, self.S0B0_C3B),
+            (self.S0B0_OUT_DRAM, self.S0B1_OUT_DRAM,
+             self.S0B1_C1W, self.S0B1_C1B, self.S0B1_C2W, self.S0B1_C2B, self.S0B1_C3W, self.S0B1_C3B),
+        ]
+        for _in, _out, c1w, c1b, c2w, c2b, c3w, c3b in _s0_blocks:
+            # conv1: 1×1 expand (256×256, 64) → (256×256, 256) + GELU   [own pixel rows]
+            def _c1(ue, e, _in=_in, c1w=c1w, c1b=c1b):
+                h0, nh = self._part(ENC_S0_H, e)
+                if nh == 0:
+                    return
+                p0 = h0 * ENC_S0_W
+                _set_s0(ue, nh * ENC_S0_W)
+                conv2d_1x1_dram(ue, _in + p0 * _C0 * _BPE, self.S0_EXP_DRAM + p0 * _EXP * _BPE,
+                                c1w, c1b,
+                                nh, ENC_S0_W, _C0, _EXP,
+                                gelu_enable=True, gpr_M_reg=gpr_s0)
+            self._region(_c1)
 
-        # residual add + GELU via identity matmul
-        eltwise_add_dram(self, self.PE_OUT_DRAM, self.S0B0_OUT_DRAM,
-                         self.S0B0_OUT_DRAM, ENC_S0_H * ENC_S0_W * ENC_C0P)
-        _set_s0()
-        self.matmat_mul_core(
-            M=ENC_S0_H * ENC_S0_W, K=ENC_C0P, N=ENC_C0P,
-            A_DRAM_ADDR=self.S0B0_OUT_DRAM,
-            B_DRAM_ADDR=self.IDENTITY_DRAM,
-            OUTPUT_DRAM_ADDR=self.S0B0_OUT_DRAM,
-            gelu_enable=True, gpr_M_reg=gpr_s0)
-
-        flush()
-
-        # ---- Stage 0 Block 1 ----
-        _set_s0()
-        conv2d_1x1_dram(self, self.S0B0_OUT_DRAM, self.S0_EXP_DRAM,
-                        self.S0B1_C1W, self.S0B1_C1B,
-                        ENC_S0_H, ENC_S0_W, ENC_C0P, ENC_S0_C_EXP,
-                        gelu_enable=True, gpr_M_reg=gpr_s0)
-        conv2d_3x3_dw_dram(self, self.S0_EXP_DRAM, self.S0_DW_DRAM, self.S0_IM2COL,
-                           self.S0B1_C2W, self.S0B1_C2B, self.S0_ZERO_DRAM,
-                           ENC_S0_H, ENC_S0_W, ENC_S0_C_EXP, gelu_enable=True,
-                           gpr_M_reg=gpr_s0, ZERO_ROW_DRAM_ADDR=self.S0_ZERO_ROW_DRAM)
-        _set_s0()
-        conv2d_1x1_dram(self, self.S0_DW_DRAM, self.S0B1_OUT_DRAM,
-                        self.S0B1_C3W, self.S0B1_C3B,
-                        ENC_S0_H, ENC_S0_W, ENC_S0_C_EXP, ENC_C0P,
-                        gpr_M_reg=gpr_s0)
-        eltwise_add_dram(self, self.S0B0_OUT_DRAM, self.S0B1_OUT_DRAM,
-                         self.S0B1_OUT_DRAM, ENC_S0_H * ENC_S0_W * ENC_C0P)
-        _set_s0()
-        self.matmat_mul_core(
-            M=ENC_S0_H * ENC_S0_W, K=ENC_C0P, N=ENC_C0P,
-            A_DRAM_ADDR=self.S0B1_OUT_DRAM,
-            B_DRAM_ADDR=self.IDENTITY_DRAM,
-            OUTPUT_DRAM_ADDR=self.S0B1_OUT_DRAM,
-            gelu_enable=True, gpr_M_reg=gpr_s0)
-        flush()
+            # conv2: depthwise 3×3 + GELU (reads conv1's row halo), conv3: 1×1 project,
+            # residual add, GELU via identity matmul -- all on this engine's rows.
+            def _c2(ue, e, _in=_in, _out=_out, c2w=c2w, c2b=c2b, c3w=c3w, c3b=c3b):
+                h0, nh = self._part(ENC_S0_H, e)
+                if nh == 0:
+                    return
+                p0, n = h0 * ENC_S0_W, nh * ENC_S0_W
+                conv2d_3x3_dw_dram(
+                    ue, self.S0_EXP_DRAM, self.S0_DW_DRAM,
+                    self._pe("s0_im2col", self.S0_IM2COL, e),
+                    c2w, c2b, self.S0_ZERO_DRAM,
+                    ENC_S0_H, ENC_S0_W, _EXP, gelu_enable=True,
+                    gpr_M_reg=gpr_s0, ZERO_ROW_DRAM_ADDR=self.S0_ZERO_ROW_DRAM,
+                    **_hr(ENC_S0_H, e))
+                flush()
+                _set_s0(ue, n)
+                conv2d_1x1_dram(ue, self.S0_DW_DRAM + p0 * _EXP * _BPE, _out + p0 * _C0 * _BPE,
+                                c3w, c3b,
+                                nh, ENC_S0_W, _EXP, _C0,
+                                gpr_M_reg=gpr_s0)
+                # residual add + GELU via identity matmul
+                off = p0 * _C0 * _BPE
+                eltwise_add_dram(ue, _in + off, _out + off, _out + off, n * _C0)
+                _set_s0(ue, n)
+                ue.matmat_mul_core(
+                    M=n, K=_C0, N=_C0,
+                    A_DRAM_ADDR=_out + off,
+                    B_DRAM_ADDR=self.IDENTITY_DRAM,
+                    OUTPUT_DRAM_ADDR=_out + off,
+                    gelu_enable=True, gpr_M_reg=gpr_s0)
+            self._region(_c2)
+            flush()
 
         # ---- PatchMerging 0→1 ----
-        _set_s0()
-        conv2d_1x1_dram(self, self.S0B1_OUT_DRAM, self.PM01_EXP_DRAM,
-                        self.PM01_W1_DRAM, self.PM01_B1_DRAM,
-                        ENC_S0_H, ENC_S0_W, ENC_C0P, ENC_S1_C,
-                        gelu_enable=True, gpr_M_reg=gpr_s0)
-        conv2d_3x3_dw_stride2_dram(
-            self, self.PM01_EXP_DRAM, self.PM01_DW_DRAM, self.PM01_IM2COL_DRAM,
-            self.PM01_W2_DRAM, self.PM01_B2_DRAM, self.PM01_ZERO_DRAM,
-            ENC_S0_H, ENC_S0_W, ENC_S1_C, gelu_enable=True,
-            gpr_M_reg=gpr_s0)
-        conv2d_1x1_dram(self, self.PM01_DW_DRAM, self.PM01_OUT_DRAM,
-                        self.PM01_W3_DRAM, self.PM01_B3_DRAM,
-                        ENC_S1_H, ENC_S1_W, ENC_S1_C, ENC_S1_C)
+        def _pm01_c1(ue, e):
+            h0, nh = self._part(ENC_S0_H, e)
+            if nh == 0:
+                return
+            p0 = h0 * ENC_S0_W
+            _set_s0(ue, nh * ENC_S0_W)
+            conv2d_1x1_dram(ue, self.S0B1_OUT_DRAM + p0 * _C0 * _BPE,
+                            self.PM01_EXP_DRAM + p0 * ENC_S1_C * _BPE,
+                            self.PM01_W1_DRAM, self.PM01_B1_DRAM,
+                            nh, ENC_S0_W, _C0, ENC_S1_C,
+                            gelu_enable=True, gpr_M_reg=gpr_s0)
+        self._region(_pm01_c1)
+
+        def _pm01_c23(ue, e):
+            h0, nh = self._part(ENC_S1_H, e)          # stride-2 output rows
+            if nh == 0:
+                return
+            p0 = h0 * ENC_S1_W
+            conv2d_3x3_dw_stride2_dram(
+                ue, self.PM01_EXP_DRAM, self.PM01_DW_DRAM,
+                self._pe("pm01_im2col", self.PM01_IM2COL_DRAM, e),
+                self.PM01_W2_DRAM, self.PM01_B2_DRAM, self.PM01_ZERO_DRAM,
+                ENC_S0_H, ENC_S0_W, ENC_S1_C, gelu_enable=True,
+                gpr_M_reg=gpr_s0, **_hr(ENC_S1_H, e))
+            conv2d_1x1_dram(ue, self.PM01_DW_DRAM + p0 * ENC_S1_C * _BPE,
+                            self.PM01_OUT_DRAM + p0 * ENC_S1_C * _BPE,
+                            self.PM01_W3_DRAM, self.PM01_B3_DRAM,
+                            nh, ENC_S1_W, ENC_S1_C, ENC_S1_C)
+        self._region(_pm01_c23)
         flush()
 
         # ---- Stage 1: 2× TinyViTBlock ----
-        _HW1 = ENC_S1_H * ENC_S1_W
         self._run_s1_block(self.S1B[0], self.PM01_OUT_DRAM, self.S1B0_OUT_DRAM, gpr_ntok=gpr_ntok, gpr_hw=gpr_hw, gpr_flash=gpr_flash, gpr_pbi=gpr_pbi)
         flush()
         self._run_s1_block(self.S1B[1], self.S1B0_OUT_DRAM, self.S1B1_OUT_DRAM, gpr_ntok=gpr_ntok, gpr_hw=gpr_hw, gpr_flash=gpr_flash, gpr_pbi=gpr_pbi)
         flush()
 
         # ---- PatchMerging 1→2 ----
-        _HW2 = ENC_S2_H * ENC_S2_W
         _CP  = ENC_S2_C_PAD
-        conv2d_1x1_dram(self, self.S1B1_OUT_DRAM, self.PM12_EXP_DRAM,
-                        self.PM12_W1_DRAM, self.PM12_B1_DRAM,
-                        ENC_S1_H, ENC_S1_W, ENC_S1_C, _CP, gelu_enable=True)
-        conv2d_3x3_dw_stride2_dram(self, self.PM12_EXP_DRAM, self.PM12_DW_DRAM,
-                                   self.PM12_IM2COL_DRAM,
-                                   self.PM12_W2_DRAM, self.PM12_B2_DRAM, self.PM12_ZERO_DRAM,
-                                   ENC_S1_H, ENC_S1_W, _CP, gelu_enable=True)
-        conv2d_1x1_dram(self, self.PM12_DW_DRAM, self.PM12_OUT_DRAM,
-                        self.PM12_W3_DRAM, self.PM12_B3_DRAM,
-                        ENC_S2_H, ENC_S2_W, _CP, _CP, gelu_enable=False)
+
+        def _pm12_c1(ue, e):
+            h0, nh = self._part(ENC_S1_H, e)
+            if nh == 0:
+                return
+            p0 = h0 * ENC_S1_W
+            conv2d_1x1_dram(ue, self.S1B1_OUT_DRAM + p0 * ENC_S1_C * _BPE,
+                            self.PM12_EXP_DRAM + p0 * _CP * _BPE,
+                            self.PM12_W1_DRAM, self.PM12_B1_DRAM,
+                            nh, ENC_S1_W, ENC_S1_C, _CP, gelu_enable=True)
+        self._region(_pm12_c1)
+
+        def _pm12_c23(ue, e):
+            h0, nh = self._part(ENC_S2_H, e)          # stride-2 output rows
+            if nh == 0:
+                return
+            p0 = h0 * ENC_S2_W
+            conv2d_3x3_dw_stride2_dram(ue, self.PM12_EXP_DRAM, self.PM12_DW_DRAM,
+                                       self._pe("pm12_im2col", self.PM12_IM2COL_DRAM, e),
+                                       self.PM12_W2_DRAM, self.PM12_B2_DRAM, self.PM12_ZERO_DRAM,
+                                       ENC_S1_H, ENC_S1_W, _CP, gelu_enable=True,
+                                       **_hr(ENC_S2_H, e))
+            conv2d_1x1_dram(ue, self.PM12_DW_DRAM + p0 * _CP * _BPE,
+                            self.PM12_OUT_DRAM + p0 * _CP * _BPE,
+                            self.PM12_W3_DRAM, self.PM12_B3_DRAM,
+                            nh, ENC_S2_W, _CP, _CP, gelu_enable=False)
+        self._region(_pm12_c23)
         flush()
 
         # ---- Stage 2: 6× TinyViTBlock ----
@@ -4402,20 +4656,36 @@ class MobileSAM_UE(UnifiedEngine):
 
         # ---- PatchMerging 2→3 ----
         _C23 = ENC_S3_C
-        conv2d_1x1_dram(self, self.S2B5_OUT_DRAM, self.PM23_EXP_DRAM,
-                        self.PM23_W1_DRAM, self.PM23_B1_DRAM,
-                        ENC_S2_H, ENC_S2_W, _CP, _C23, gelu_enable=True)
-        conv2d_3x3_dw_dram(self, self.PM23_EXP_DRAM, self.PM23_DW_DRAM, self.PM23_IM2COL_DRAM,
-                           self.PM23_W2_DRAM, self.PM23_B2_DRAM, self.PM23_ZERO_DRAM,
-                           ENC_S2_H, ENC_S2_W, _C23, gelu_enable=True)
-        conv2d_1x1_dram(self, self.PM23_DW_DRAM, self.PM23_OUT_DRAM,
-                        self.PM23_W3_DRAM, self.PM23_B3_DRAM,
-                        ENC_S2_H, ENC_S2_W, _C23, _C23, gelu_enable=False)
+
+        def _pm23_c1(ue, e):
+            h0, nh = self._part(ENC_S2_H, e)
+            if nh == 0:
+                return
+            p0 = h0 * ENC_S2_W
+            conv2d_1x1_dram(ue, self.S2B5_OUT_DRAM + p0 * _CP * _BPE,
+                            self.PM23_EXP_DRAM + p0 * _C23 * _BPE,
+                            self.PM23_W1_DRAM, self.PM23_B1_DRAM,
+                            nh, ENC_S2_W, _CP, _C23, gelu_enable=True)
+        self._region(_pm23_c1)
+
+        def _pm23_c23(ue, e):
+            h0, nh = self._part(ENC_S2_H, e)
+            if nh == 0:
+                return
+            p0 = h0 * ENC_S2_W
+            conv2d_3x3_dw_dram(ue, self.PM23_EXP_DRAM, self.PM23_DW_DRAM,
+                               self._pe("pm23_im2col", self.PM23_IM2COL_DRAM, e),
+                               self.PM23_W2_DRAM, self.PM23_B2_DRAM, self.PM23_ZERO_DRAM,
+                               ENC_S2_H, ENC_S2_W, _C23, gelu_enable=True,
+                               **_hr(ENC_S2_H, e))
+            conv2d_1x1_dram(ue, self.PM23_DW_DRAM + p0 * _C23 * _BPE,
+                            self.PM23_OUT_DRAM + p0 * _C23 * _BPE,
+                            self.PM23_W3_DRAM, self.PM23_B3_DRAM,
+                            nh, ENC_S2_W, _C23, _C23, gelu_enable=False)
+        self._region(_pm23_c23)
         flush()
 
         # ---- Stage 3: 2× TinyViTBlock ----
-        _C3  = ENC_S3_C
-        _HW3 = ENC_S3_H * ENC_S3_W
         self._run_s3_block(self.S3B[0], self.PM23_OUT_DRAM, self.S3B0_OUT_DRAM, gpr_ntok=gpr_ntok, gpr_hw=gpr_hw, gpr_flash=gpr_flash, gpr_pbi=gpr_pbi)
         flush()
         self._run_s3_block(self.S3B[1], self.S3B0_OUT_DRAM, self.S3B1_OUT_DRAM, gpr_ntok=gpr_ntok, gpr_hw=gpr_hw, gpr_flash=gpr_flash, gpr_pbi=gpr_pbi)
@@ -4425,57 +4695,59 @@ class MobileSAM_UE(UnifiedEngine):
         _NECK_C_IN  = ENC_S3_C    # 320
         _NECK_C_OUT = 256
         _NECK_H = _NECK_W = ENC_S3_H   # 64
-        _NECK_HW = _NECK_H * _NECK_W   # 4096
 
-        # neck.0: Conv1x1(320→256), no bias
-        self.matmat_mul_core(
-            M=_NECK_HW, K=_NECK_C_IN, N=_NECK_C_OUT,
-            A_DRAM_ADDR=self.S3B1_OUT_DRAM,
-            B_DRAM_ADDR=self.NECK_C1_W,
-            OUTPUT_DRAM_ADDR=self.NECK_BUF1_DRAM,
-        )
-        # neck.1: LayerNorm2d(256) — normalizes over 256 channels per pixel
-        self._isa_reg_counter = gpr_hw + 1
-        self.reset_inst_ptr_counter()
-        self.generate_instruction_add_set(dst_reg_idx=gpr_hw, immediate_value=_NECK_HW)
-        self.layer_norm_core_dram(
-            M=_NECK_HW, N=_NECK_C_OUT,
-            A_DRAM_ADDR=self.NECK_BUF1_DRAM,
-            OUTPUT_DRAM_ADDR=self.NECK_BUF1_DRAM,
-            GAMMA_DRAM_ADDR=self.NECK_LN1_G,
-            BETA_DRAM_ADDR=self.NECK_LN1_B,
-            gpr_M_reg=gpr_hw,
-            ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[_NECK_C_OUT],
-            INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[_NECK_C_OUT],
-        )
+        def _neck_ln(ue, buf, g, b, p0, n):
+            ue._isa_reg_counter = gpr_hw + 1
+            ue.reset_inst_ptr_counter()
+            ue.generate_instruction_add_set(dst_reg_idx=gpr_hw, immediate_value=n)
+            ue.layer_norm_core_dram(
+                M=n, N=_NECK_C_OUT,
+                A_DRAM_ADDR=buf + p0 * _NECK_C_OUT * _BPE,
+                OUTPUT_DRAM_ADDR=buf + p0 * _NECK_C_OUT * _BPE,
+                GAMMA_DRAM_ADDR=g,
+                BETA_DRAM_ADDR=b,
+                gpr_M_reg=gpr_hw,
+                ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[_NECK_C_OUT],
+                INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[_NECK_C_OUT],
+            )
+
+        # neck.0: Conv1x1(320→256), no bias; neck.1: LayerNorm2d(256) over channels per pixel
+        def _neck_a(ue, e):
+            h0, nh = self._part(_NECK_H, e)
+            if nh == 0:
+                return
+            p0, n = h0 * _NECK_W, nh * _NECK_W
+            ue.matmat_mul_core(
+                M=n, K=_NECK_C_IN, N=_NECK_C_OUT,
+                A_DRAM_ADDR=self.S3B1_OUT_DRAM + p0 * _NECK_C_IN * _BPE,
+                B_DRAM_ADDR=self.NECK_C1_W,
+                OUTPUT_DRAM_ADDR=self.NECK_BUF1_DRAM + p0 * _NECK_C_OUT * _BPE,
+            )
+            _neck_ln(ue, self.NECK_BUF1_DRAM, self.NECK_LN1_G, self.NECK_LN1_B, p0, n)
+        self._region(_neck_a)
         flush()
 
-        # neck.2: Conv3x3(256→256, pad=1), no bias
-        conv2d_3x3_stride1_dram(
-            self,
-            INPUT_DRAM_ADDR=self.NECK_BUF1_DRAM,
-            OUTPUT_DRAM_ADDR=self.NECK_OUT_DRAM,
-            IM2COL_DRAM_ADDR=self.NECK_IM2COL_DRAM,
-            WEIGHT_DRAM_ADDR=self.NECK_C3_W,
-            BIAS_DRAM_ADDR=self.NECK_ZERO,
-            ZERO_PAD_DRAM_ADDR=self.NECK_ZERO,
-            H=_NECK_H, W=_NECK_W, C_in=_NECK_C_OUT, C_out=_NECK_C_OUT,
-        )
-        # neck.3: LayerNorm2d(256)
-        self._isa_reg_counter = gpr_hw + 1
-        self.reset_inst_ptr_counter()
-        self.generate_instruction_add_set(dst_reg_idx=gpr_hw, immediate_value=_NECK_HW)
-        self.layer_norm_core_dram(
-            M=_NECK_HW, N=_NECK_C_OUT,
-            A_DRAM_ADDR=self.NECK_OUT_DRAM,
-            OUTPUT_DRAM_ADDR=self.NECK_OUT_DRAM,
-            GAMMA_DRAM_ADDR=self.NECK_LN2_G,
-            BETA_DRAM_ADDR=self.NECK_LN2_B,
-            gpr_M_reg=gpr_hw,
-            ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[_NECK_C_OUT],
-            INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[_NECK_C_OUT],
-        )
+        # neck.2: Conv3x3(256→256, pad=1), no bias (reads neck.1's row halo); neck.3: LayerNorm2d
+        def _neck_b(ue, e):
+            h0, nh = self._part(_NECK_H, e)
+            if nh == 0:
+                return
+            p0, n = h0 * _NECK_W, nh * _NECK_W
+            conv2d_3x3_stride1_dram(
+                ue,
+                INPUT_DRAM_ADDR=self.NECK_BUF1_DRAM,
+                OUTPUT_DRAM_ADDR=self.NECK_OUT_DRAM,
+                IM2COL_DRAM_ADDR=self._pe("neck_im2col", self.NECK_IM2COL_DRAM, e),
+                WEIGHT_DRAM_ADDR=self.NECK_C3_W,
+                BIAS_DRAM_ADDR=self.NECK_ZERO,
+                ZERO_PAD_DRAM_ADDR=self.NECK_ZERO,
+                H=_NECK_H, W=_NECK_W, C_in=_NECK_C_OUT, C_out=_NECK_C_OUT,
+                **_hr(_NECK_H, e),
+            )
+            _neck_ln(ue, self.NECK_OUT_DRAM, self.NECK_LN2_G, self.NECK_LN2_B, p0, n)
+        self._region(_neck_b)
         flush()
+
 
 
 
@@ -4507,7 +4779,8 @@ def conv2d_3x3_dw_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR
                         H: int, W: int, C: int,
                         gelu_enable: bool = False,
                         gpr_M_reg: int | None = None,
-                        ZERO_ROW_DRAM_ADDR: int | None = None) -> None:
+                        ZERO_ROW_DRAM_ADDR: int | None = None,
+                        h_range: tuple | None = None) -> None:
     """Depthwise Conv2d(kernel=3, stride=1, pad=1, groups=C). HWC layout.
     C must be a multiple of 64. Block-diagonal matmul per 64-channel block.
     If ZERO_ROW_DRAM_ADDR is provided (W*64 zeros), uses the fast full-row SRAM approach:
@@ -4518,7 +4791,8 @@ def conv2d_3x3_dw_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR
     if getattr(ue, "_enc_pbi_dw", True):
         return conv2d_3x3_dw_pbi(ue, INPUT_DRAM_ADDR, OUTPUT_DRAM_ADDR, IM2COL_DRAM_ADDR,
                                  WEIGHT_DRAM_ADDR, BIAS_DRAM_ADDR, H, W, C,
-                                 stride=1, gelu_enable=gelu_enable)
+                                 stride=1, gelu_enable=gelu_enable, h_range=h_range)
+    assert h_range is None, "h_range needs the PBI depthwise path (ENC_PBI_DW=1)"
     BLK = 64
     K   = 9 * BLK
     n_blocks = C // BLK
@@ -4659,7 +4933,8 @@ def conv2d_3x3_dw_stride2_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_D
                                 ZERO_PAD_DRAM_ADDR: int,
                                 H_in: int, W_in: int, C: int,
                                 gelu_enable: bool = False,
-                                gpr_M_reg: int | None = None) -> None:
+                                gpr_M_reg: int | None = None,
+                                h_range: tuple | None = None) -> None:
     """Depthwise Conv2d(kernel=3, stride=2, pad=1, groups=C). HWC layout.
     C must be a multiple of 64. Block-diagonal matmul + strided scatter, same as
     conv2d_3x3_dw_dram but with stride=2 in the spatial gather loop.
@@ -4669,7 +4944,8 @@ def conv2d_3x3_dw_stride2_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_D
     if getattr(ue, "_enc_pbi_dw", True):
         return conv2d_3x3_dw_pbi(ue, INPUT_DRAM_ADDR, OUTPUT_DRAM_ADDR, IM2COL_DRAM_ADDR,
                                  WEIGHT_DRAM_ADDR, BIAS_DRAM_ADDR, H_in, W_in, C,
-                                 stride=2, gelu_enable=gelu_enable)
+                                 stride=2, gelu_enable=gelu_enable, h_range=h_range)
+    assert h_range is None, "h_range needs the PBI depthwise path (ENC_PBI_DW=1)"
     BLK = 64
     K   = 9 * BLK
     H_out = (H_in - 1) // 2 + 1
@@ -4723,11 +4999,14 @@ def conv2d_3x3_dw_stride2_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_D
 
 
 def window_partition_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
-                          H: int, W: int, C: int, ws: int) -> tuple:
+                          H: int, W: int, C: int, ws: int,
+                          win_range: tuple | None = None) -> tuple:
     """(H*W, C) HWC → (nH*nW, WIN_PAD, C). Returns (nH, nW, WIN_PAD)."""
     # --- PBI delegation (legacy body below retained but unreachable) ---
     if getattr(ue, "_enc_pbi_win", True):
-        return window_partition_pbi(ue, INPUT_DRAM_ADDR, OUTPUT_DRAM_ADDR, H, W, C, ws)
+        return window_partition_pbi(ue, INPUT_DRAM_ADDR, OUTPUT_DRAM_ADDR, H, W, C, ws,
+                                    win_range=win_range)
+    assert win_range is None, "win_range needs the PBI window path (ENC_PBI_WIN=1)"
     pad_h  = (ws - H % ws) % ws
     pad_w  = (ws - W % ws) % ws
     pH, pW = H + pad_h, W + pad_w
@@ -4765,11 +5044,14 @@ def window_partition_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_A
 
 
 def window_reverse_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
-                        H: int, W: int, C: int, ws: int, nH: int, nW: int, WIN_PAD: int) -> None:
+                        H: int, W: int, C: int, ws: int, nH: int, nW: int, WIN_PAD: int,
+                        win_range: tuple | None = None) -> None:
     """(nH*nW, WIN_PAD, C) → (H*W, C). Clips boundary windows."""
     # --- PBI delegation (legacy body below retained but unreachable) ---
     if getattr(ue, "_enc_pbi_win", True):
-        return window_reverse_pbi(ue, INPUT_DRAM_ADDR, OUTPUT_DRAM_ADDR, H, W, C, ws, nH, nW, WIN_PAD)
+        return window_reverse_pbi(ue, INPUT_DRAM_ADDR, OUTPUT_DRAM_ADDR, H, W, C, ws, nH, nW, WIN_PAD,
+                                  win_range=win_range)
+    assert win_range is None, "win_range needs the PBI window path (ENC_PBI_WIN=1)"
     for wh in range(nH):
         for ww in range(nW):
             win_idx = wh * nW + ww
@@ -4813,6 +5095,10 @@ def main():
     parser.add_argument("--run-from-bin", dest="run_from_bin", action="store_true",
                         help="Skip compile; load params.bin + programs.bin from mobilesam_bin/ "
                              "(error if missing or stale). Default: rebuild params and recompile.")
+    parser.add_argument("--engines", default="1", metavar="N|max",
+                        help="engines the image encoder is sharded across (default 1 = the "
+                             "single-engine program; 'max' = every core HW_INFO reports). "
+                             "The mask decoder always runs on engine 0.")
     args = parser.parse_args()
 
     set_dma_device("efinix" if args.device == "efinix" else args.dev)
@@ -4822,6 +5108,27 @@ def main():
     user_dma_core.configure_clock_from_hardware()
     _original_print(f"FPGA profile: device={args.device}")
     _original_print(user_dma_core.hardware_info_summary())
+
+    # HW_INFO is the authority on how many cores the bitstream has: a worker that does not
+    # exist never raises its flag and the primary spins forever at the first barrier.
+    _cores = user_dma_core.ANDROMEDA_CORE_COUNT
+    if str(args.engines).lower() == "max":
+        assert _cores is not None, "--engines max: HW_INFO reports no core count"
+        engines = int(_cores)
+    else:
+        engines = int(args.engines)
+    assert engines >= 1, f"--engines {engines}: need at least 1"
+    assert _cores is None or engines <= int(_cores), \
+        f"--engines {engines} but the bitstream reports {_cores} core(s)"
+    if engines > 1 and args.run_from_bin:
+        _original_print(f"ERROR: --run-from-bin supports --engines 1 only: the dumped image "
+                        f"(params.bin + programs.bin) holds the single-engine encoder and no "
+                        f"worker programs. Drop --run-from-bin to compile for {engines} engines.")
+        sys.exit(1)
+    if engines > 1:
+        from multi_engine_decode import reset_engine_queues
+        reset_engine_queues(engines)
+    _original_print(f"  Encoder engines: {engines}")
 
     if not os.path.exists(WEIGHTS):
         import urllib.request
@@ -4871,7 +5178,8 @@ def main():
         except (OSError, ValueError):
             return False
         return (params_meta.get("artifact_version") == MOBILESAM_ARTIFACT_VERSION
-                and programs_meta.get("artifact_version") == MOBILESAM_ARTIFACT_VERSION)
+                and programs_meta.get("artifact_version") == MOBILESAM_ARTIFACT_VERSION
+                and programs_meta.get("engines", 1) == 1)
 
     bins_exist = args.run_from_bin
     if bins_exist and not _artifacts_current():
@@ -4948,7 +5256,7 @@ def main():
                 time.sleep(0.2)
         _timer = _th.Thread(target=_roll_timer, daemon=True)
         _timer.start()
-        ue = MobileSAM_UE(WEIGHTS)
+        ue = MobileSAM_UE(WEIGHTS, engines=engines)
         ue._dec_pbi_reshape = os.environ.get("DEC_PBI_RESHAPE", "1") == "1"
         ue._dec_pbi_convt = os.environ.get("DEC_PBI_CONVT", "1") == "1"
         # conv/dw PBI proven correct on hardware (user_hw_test: 54-55 dB at model
@@ -4962,21 +5270,33 @@ def main():
         _original_print(f"  [bisect] reshape={ue._dec_pbi_reshape} convt={ue._dec_pbi_convt} "
                         f"conv={ue._enc_pbi_conv} dw={ue._enc_pbi_dw} win={ue._enc_pbi_win}")
         _flop_meter = _install_flop_meter(ue)
+        if ue.sched is not None:
+            # Workers emit their shards of the encoder: count their FLOPs into the same meter
+            # so "encoder" stays the whole model's work, not engine 0's share.
+            for _wk in ue.sched.workers:
+                _install_flop_meter(_wk, _flop_meter)
         _f0 = _flop_meter["flops"]
         enc_prog = ue.compile_encoder()
         _f1 = _flop_meter["flops"]
-        _original_print(f"\r  Encoder: 1 program  ({time.perf_counter() - _t0:.1f}s)")
+        _original_print(f"\r  Encoder: 1 program x {ue.NE} engine(s)  ({time.perf_counter() - _t0:.1f}s)")
         dec_prog = ue.compile_decoder()
+        ue._check_program_bounds()
         ue.program_flops = {"encoder": int(_f1 - _f0), "decoder": int(_flop_meter["flops"] - _f1)}
         _stop_timer = True
         _timer.join()
         _original_print(f"  Decoder: done  ({time.perf_counter() - _t0:.1f}s total)")
 
         # ---- Save bins ----
-        _original_print("\nSaving bins …")
-        ue.dump_params_to_file(BIN_DIR)
-        ue.dump_programs_to_file(enc_prog, dec_prog, BIN_DIR)
-        _original_print("  Done saving bins.")
+        if ue.NE > 1:
+            # The dump-DRAM image is single-engine only (no worker programs or worker
+            # windows in it); leave any existing --engines 1 image untouched.
+            _original_print(f"\nNot saving bins: --engines {ue.NE} (the run-from-bin image "
+                            f"is single-engine only)")
+        else:
+            _original_print("\nSaving bins …")
+            ue.dump_params_to_file(BIN_DIR)
+            ue.dump_programs_to_file(enc_prog, dec_prog, BIN_DIR)
+            _original_print("  Done saving bins.")
 
     def _test_result(decoded_text: str, output: str, extra: dict = None) -> str:
         """TEST_RESULT line. hw_s is the device latency counter read after each program run, gflop the
@@ -4989,7 +5309,8 @@ def main():
         result = {"decoded_text": decoded_text}
         result.update(_shared_report(
             {"image": "test_samples/vette.jpg",
-             "size": f"{_img_orig_wh[0]}x{_img_orig_wh[1]}, resized to {ENC_IN_W}x{ENC_IN_H}"}, 1,
+             "size": f"{_img_orig_wh[0]}x{_img_orig_wh[1]}, resized to {ENC_IN_W}x{ENC_IN_H}"},
+            getattr(ue, "NE", 1),
             [("image_encoder", enc_us / 1e6 if enc_us is not None else None,
               enc_f / 1e9 if enc_f is not None else None),
              (f"mask_decoder_x{len(dec_log)}", sum(dec_log) / 1e6 if dec_log else None,
@@ -5004,6 +5325,10 @@ def main():
     if args.debug_encode:
         if bins_exist:
             _original_print("--debug-encode requires a fresh compile (drop --run-from-bin and re-run)")
+        elif ue.NE > 1:
+            # debug_encode steps single-engine programs and cannot see a sharding bug: run the
+            # sharded encoder once and gate every end-of-stage buffer against the CPU golden.
+            ue.execute_encoder(enc_prog, image_t)
         else:
             ue.software_reset()
             ue.debug_encode(image_t)
