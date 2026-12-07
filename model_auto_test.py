@@ -822,7 +822,7 @@ TESTS = [
     # the signature matches. Runs at the run's engine count (--engines); the sharded
     # stem/encoder was first HW-checked on 2 engines on 2026-11-21.
     {"name": "moonshine", "script": "models/moonshine/moonshine_test.py",      "pass_check": _check_moonshine},
-    {"name": "mobilesam", "script": "models/mobilesam/mobilesam_test.py",      "max_engines": 1, "pass_check": _check_nonempty,
+    {"name": "mobilesam", "script": "models/mobilesam/mobilesam_test.py",      "program_image_max_engines": 1, "pass_check": _check_nonempty,
      "warning": "mobilesam LEAVES NaN / inf IN DRAM (measured on a zeroed 8 GiB board: 21,248 NaN "
                 "elements at 0xE0000000.., 785,713 inf at 0x80000000.. and 0xD8000000..): a model "
                 "that reads uninitialised DRAM after it (parakeet) breaks."},
