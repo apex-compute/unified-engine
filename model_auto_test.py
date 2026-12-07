@@ -797,7 +797,9 @@ TESTS = [
     # behind it decoded only '!' and found no boxes (2026-11-21 single-engine pass at
     # 132af58); on zeroed DRAM it passes. Until its setup is fixed the harness zeroes
     # DRAM before it, and says so loudly.
-    {"name": "locateanything_3b", "script": "models/locateanything_3b/locateanything_3b_test.py",            "max_engines": 1, "pass_check": _check_locateanything,
+    # Runs at the board's engine count (--engines); above one engine it writes no
+    # program image (worker programs are not in programs.bin).
+    {"name": "locateanything_3b", "script": "models/locateanything_3b/locateanything_3b_test.py",            "program_image_max_engines": 1, "pass_check": _check_locateanything,
      "clear_dram_zero": True,
      "warning": "locateanything_3b INITIALIZATION IS INCOMPLETE: it reads DRAM it never writes. "
                 "The harness zero-fills DRAM before it; without that it fails on NaN leftovers."},
