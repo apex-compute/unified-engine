@@ -26,6 +26,7 @@ them together with stage goldens from NVIDIA's implementation.
 import argparse
 import json
 import math
+import os
 import time
 from pathlib import Path
 
@@ -124,7 +125,10 @@ class Alpamayo2EdgeRef:
             for name in list(tensors):
                 t = tensors.pop(name)
                 if prefixes is None or name.startswith(tuple(prefixes)):
-                    self.w[name] = t.to(self.dev, dtype)
+                    # A2E_REF_EMBED_CPU=1: the token table (lookups only, 554 MB) stays in host memory,
+                    # so the model fits a 12 GB GPU next to the AlpaSim renderer. Same values.
+                    cpu = name == LM + "embed_tokens.weight" and os.environ.get("A2E_REF_EMBED_CPU") == "1"
+                    self.w[name] = t.to("cpu" if cpu else self.dev, dtype)
 
     # ------------------------------------------------------------------ vision + projector
 
@@ -268,7 +272,8 @@ class Alpamayo2EdgeRef:
         return rms_norm(x, self.w[LM + "norm.weight"], self.rms_eps)
 
     def embed_prompt(self, input_ids, image_embeds):
-        e = self.w[LM + "embed_tokens.weight"][input_ids.to(self.dev)]
+        emb = self.w[LM + "embed_tokens.weight"]
+        e = emb[input_ids.to(emb.device)].to(self.dev)
         is_image = (input_ids == self.image_token).to(self.dev)
         assert int(is_image.sum()) == image_embeds.shape[0], "image tokens != projected patches"
         e[is_image] = image_embeds.to(e.dtype)
@@ -300,7 +305,7 @@ class Alpamayo2EdgeRef:
         emb, head = self.w[LM + "embed_tokens.weight"], self.w["vlm.lm_head.weight"]
         tok, out, top_ids, top_vals = int(last_token), [], [], []
         while True:
-            h = self.lm_forward(emb[tok][None], torch.full((3, 1), index + delta), cache)
+            h = self.lm_forward(emb[tok][None].to(self.dev), torch.full((3, 1), index + delta), cache)
             if out and out[-1] == self.anchor:
                 break
             if len(out) >= max_new or (mode == "teacher" and len(out) >= len(teacher)):
@@ -563,7 +568,7 @@ def selfcheck(m, args):
     pos, delta = m.mrope_positions(inp["tokenized_data.mm_token_type_ids"][0], inp["tokenized_data.image_grid_thw"])
     L = pos.shape[1]
     pos = torch.cat([pos, (torch.arange(L, len(ids)) + delta).expand(3, -1)], 1)
-    embeds = m.w[LM + "embed_tokens.weight"][ids.to(m.dev)]
+    embeds = m.w[LM + "embed_tokens.weight"][ids.to(m.w[LM + "embed_tokens.weight"].device)].to(m.dev)
     embeds[: L] = m.embed_prompt(ids[:L], stages["image_embeds"])
     full = KVCache(m.n_lm, m.kv_heads, len(ids), m.hd, m.dev, m.dt)
     m.lm_forward(embeds, pos, full)

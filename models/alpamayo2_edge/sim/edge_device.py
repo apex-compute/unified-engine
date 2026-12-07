@@ -128,7 +128,7 @@ class DeviceRunner:
         # prompt: text rows from the host table, image rows scattered on the device; pad rows repeat text rows
         pos, delta = ref.mrope_positions(types, grid)
         is_img = ids == ref.image_token
-        x = self.emb_table[ids.to(ref.dev)].float().cpu()
+        x = self.emb_table[ids.to(self.emb_table.device)].float().cpu()
         x[is_img] = 0
         text_rows = torch.nonzero(~is_img[:P]).flatten()
         x_pad = torch.cat([x[:P], x[text_rows[torch.arange(S - P) % len(text_rows)]]])

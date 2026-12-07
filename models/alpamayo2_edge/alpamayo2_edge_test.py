@@ -841,6 +841,203 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
         im = self.images[i]
         return self.dma_from_accelerator_memory(self.buf["OUT"] + im["out_off"] * VH * BPE, (im["n"], VH)).float()
 
+    # ---------------------------------------------------------------- vision: sharded (every image split across engines)
+    # Whole images per engine leave engines idle when one image dominates: with the frame cache at
+    # 10 Hz a plan's new frames are 1 front tele (768 rows) + 1 front wide + 4 small ones, and the
+    # tele frame alone set the round (13.3 s while the other engines finished in 1-2 s). The
+    # sharded stream treats the set's images as ONE row space (image k at rows [off_k, off_k + N_k),
+    # pad rows included) and runs the tower the way the prefill runs the LM, two rounds a layer:
+    #   A  row shard   equal 64-row slices: the previous layer's tail (o_proj, norm2, MLP, adapter,
+    #                  residual) + this layer's norm1 and q / k (token-major, shared SQ / SK) and the
+    #                  slice's V^T COLUMNS (shared SVVT, N-shard write with the image's row pitch)
+    #   B  query shard equal-cost query-row slices (cost ~ rows x the image's key count), all heads:
+    #                  gather the head's Q rows and K, scores + P.V -> shared SATTN rows
+    # then one more A (the last tail + post-norm -> the real rows of OUT) and one projector round
+    # (tokens split evenly). An engine only ever writes whole rows (SQ / SK / SATTN / OUT rows are
+    # whole 128-byte lines) or V^T column blocks of 64 elements at 64-element offsets, so no two
+    # engines share a DRAM line inside a round, and everything read across engines was written in
+    # an earlier round. The private IO buffers keep an engine's rows from one layer to the next.
+    SH_ROWS, SH_QROWS, SH_CHUNK = 64, 32, 640       # round A slice unit, round B block, rows per op call (Strassen holds 720)
+
+    def vision_shard_init(self):
+        """Shared and private buffers of the sharded stream, sized for every image at once."""
+        if "SQ" in self.buf:
+            return
+        R = sum(im["N"] for im in self.images)
+        for name, n in (("SQ", R * VN * VDP), ("SK", R * VN * VDP), ("SATTN", R * VOW), ("SVVT", VN * VD * R)):
+            self.buf[name] = self._alloc(n, zero=True)          # zero: the 64 pad lanes of a q / k slot stay 0
+        self.sh_rows_max = -(-R // (self.SH_ROWS * self.NE)) * self.SH_ROWS
+        for name in ("SIO_A", "SIO_B"):
+            self._palloc(name, self.sh_rows_max * VH)
+        assert self.get_tensor_dram_addr() <= self.tensor_limit
+        print(f"vision shard buffers: {4 * R * VN * VDP + 2 * R * VOW + 2 * VN * VD * R >> 20} MB shared, "
+              f"{2 * self.sh_rows_max * VH * BPE >> 20} MB per engine")
+
+    def plan_vision_shards(self, image_ids):
+        """image_ids -> the plan emit_vision_sharded runs: row space, row slices, query slices, projector ranges."""
+        ims = [self.images[i] for i in image_ids]
+        offs, g = [], 0
+        for im in ims:
+            offs.append(g)
+            g += im["N"]
+        R = g
+        rows = self._split(R, self.SH_ROWS)
+        # round B: query blocks of real rows, weighted by keys (+ a fixed per-row part), cut into NE runs
+        blocks = [(k, q0, min(self.SH_QROWS, im["n"] - q0)) for k, im in enumerate(ims) for q0 in range(0, im["n"], self.SH_QROWS)]
+        w = [qn * (ims[k]["N"] + 2 * VDP) for k, _, qn in blocks]
+        total, acc, attn = sum(w), 0.0, [[] for _ in range(self.NE)]
+        for (k, q0, qn), wt in zip(blocks, w):
+            e = min(self.NE - 1, int((acc + wt / 2) * self.NE / total))
+            acc += wt
+            items = attn[e]
+            if items and items[-1][0] == k and items[-1][2] == q0:
+                items[-1][2] = q0 + qn
+            else:
+                items.append([k, q0, q0 + qn])
+        loads = [sum((q1 - q0) * (ims[k]["N"] + 2 * VDP) for k, q0, q1 in a) for a in attn]
+        # projector: every token of the set, split evenly (a call stays inside one image)
+        ranges = [self.image_tokens(i) for i in image_ids]
+        base, rem = divmod(sum(n for _, n in ranges), self.NE)
+        pj, e, room = [[] for _ in range(self.NE)], 0, base + (rem > 0)
+        for t0, n in ranges:
+            while n:
+                take = min(n, room)
+                if take:
+                    pj[e].append((t0, take))
+                t0, n, room = t0 + take, n - take, room - take
+                if room == 0 and e + 1 < self.NE:
+                    e += 1
+                    room = base + (e < rem)
+        return dict(ids=list(image_ids), ims=ims, offs=offs, R=R, rows=rows, attn=attn, pj=pj,
+                    balance=(max(c for _, c in rows) * self.NE / R, max(loads) * self.NE / total))
+
+    @staticmethod
+    def _segments(plan, g0, g1):
+        """Global rows [g0, g1) -> [(image k, first row in the image, end row, offset in the range)]."""
+        out = []
+        for k, (im, off) in enumerate(zip(plan["ims"], plan["offs"])):
+            a, b = max(g0, off), min(g1, off + im["N"])
+            if a < b:
+                out.append((k, a - off, b - off, a - g0))
+        return out
+
+    def emit_vision_sharded(self, plan):
+        assert self.sh_rows_max >= max(c for _, c in plan["rows"])
+        for li in range(VDEPTH + 1):
+            self._round(lambda E, li=li: self._shard_rows(E, plan, li))
+            if li < VDEPTH:
+                self._round(lambda E, li=li: self._shard_attn(E, plan, li))
+        self._round(lambda E: [self.emit_projector(E, t0, n) for t0, n in plan["pj"][E.e]])
+
+    def _shard_rows(self, E, plan, li):
+        """Round A of layer li (li == VDEPTH: the last tail + post-norm + copy-out) on E's row slice."""
+        g0, cnt = plan["rows"][E.e]
+        if cnt == 0:
+            return
+        b, sb, ue = self.pbuf[E.e], self.buf, E.ue
+        self._prime(E, min(cnt, self.SH_CHUNK))
+        r_vm, r_vs = ue.alloc_isa_reg(), ue.alloc_isa_reg()
+        ue.generate_instruction_add_set(r_vm, VN * VD)
+        IO = (b["SIO_A"], b["SIO_B"])
+        for c0 in range(0, cnt, self.SH_CHUNK):
+            n, G = min(self.SH_CHUNK, cnt - c0), g0 + c0
+            segs = self._segments(plan, G, G + n)
+            if li == 0:                                                     # patch embed + position table
+                for k, a, _e, c in segs:
+                    im, sn = plan["ims"][k], _e - a
+                    ue.generate_instruction_add_set(E.r_M, sn)
+                    self._mm(E, sn, PATCH_DIM, VH, sb["PIX"] + (im["pix_off"] + a) * PATCH_DIM * BPE,
+                             self.vw["patch_w"], b["EMB"] + c * VH * BPE, self.vw["patch_b"])
+                    eltwise_add_core_dram(ue, size=sn * VH, A_DRAM_ADDR=b["EMB"] + c * VH * BPE,
+                                          B_DRAM_ADDR=self.vw["pos"][im["key"]] + a * VH * BPE,
+                                          OUTPUT_DRAM_ADDR=IO[0] + (c0 + c) * VH * BPE)
+            ue.generate_instruction_add_set(E.r_M, n)
+            if li > 0:
+                self._shard_tail(E, li - 1, n, G, IO[(li - 1) % 2] + c0 * VH * BPE, IO[li % 2] + c0 * VH * BPE)
+            h = IO[li % 2] + c0 * VH * BPE
+            if li == VDEPTH:                                                # post-norm, real rows -> OUT
+                ue.layer_norm_core_dram(M=n, N=VH, A_DRAM_ADDR=h, OUTPUT_DRAM_ADDR=b["POST"],
+                                        GAMMA_DRAM_ADDR=self.vw["post_w"], BETA_DRAM_ADDR=self.vw["post_b"])
+                for k, a, _e, c in segs:
+                    im = plan["ims"][k]
+                    for r0 in range(a, min(_e, im["n"]), 128):
+                        take = min(128, im["n"] - r0, _e - r0)
+                        ue.accelerator_memory_to_sram(accelerator_dram_address=b["POST"] + (c + r0 - a) * VH * BPE,
+                                                      sram_address=0x00000, element_size=take * VH)
+                        ue.sram_to_accelerator_memory(sram_address=0x00000, element_size=take * VH,
+                                                      accelerator_dram_address=sb["OUT"] + (im["out_off"] + r0) * VH * BPE)
+                continue
+            la = self.vw["layers"][li]
+            ue.layer_norm_core_dram(M=n, N=VH, A_DRAM_ADDR=h, OUTPUT_DRAM_ADDR=b["NORM"],
+                                    GAMMA_DRAM_ADDR=la["ln1_w"], BETA_DRAM_ADDR=la["ln1_b"])
+            for pj in "qk":
+                self._mm(E, n, VH, VN * VD, b["NORM"], la[pj], sb["S" + pj.upper()] + G * VN * VDP * BPE, la[pj + "_b"], strip=True)
+            for k, a, _e, c in segs:                    # V^T columns [a, _e) of image k: rows of the image's pitch apart
+                im, off = plan["ims"][k], plan["offs"][k]
+                ue.generate_instruction_add_set(r_vs, im["N"])
+                self._flops_acc += 2 * VN * VD * VH * (_e - a)
+                ue.matmat_mul_core(M=VN * VD, K=VH, N=_e - a, A_DRAM_ADDR=la["v"], B_DRAM_ADDR=b["NORM"] + c * VH * BPE,
+                                   OUTPUT_DRAM_ADDR=sb["SVVT"] + (VN * VD * off + a) * BPE, C_DRAM_ADDR=None,
+                                   bias_mode="broadcast_N", gpr_M_reg=r_vm, gpr_out_row_stride_reg=r_vs)
+        ue.release_isa_reg()
+        ue.release_isa_reg()
+
+    def _shard_tail(self, E, li, n, G, h_in, h_out):
+        """Layer li after attention on n rows (global G..): o_proj, norm2 + residual, MLP, adapter, residual -> h_out.
+        The ops of _encoder_steps on a row slice; the MLP parts sit n rows apart."""
+        b, ue, la = self.pbuf[E.e], E.ue, self.vw["layers"][li]
+        o_mm = lambda rows, a, o: self._mm(E, rows, VOW, VH, a, la["o"], o, la["o_b"])
+        fc2_mm = lambda rows, a, o: self._mm(E, rows, VIP, VH, a, la["fc2"][0], o, la["fc2_b"])
+        if la["st_o"]:
+            o_mm = lambda rows, a, o, f=o_mm: self._st_rows(E, rows, VOW, VH, a, la["st_o"], o, f)
+        if la["st_fc2"]:
+            fc2_mm = lambda rows, a, o, f=fc2_mm: self._st_rows(E, rows, VIP, VH, a, la["st_fc2"], o, f)
+        o_mm(n, self.buf["SATTN"] + G * VOW * BPE, b["O_PROJ"])
+        layer_norm_core_dram_post_add(ue, M=n, N=VH, A_DRAM_ADDR=h_in, B_DRAM_ADDR=b["O_PROJ"],
+                                      ADDOUTPUT_DRAM_ADDR=b["RESID"], NORMOUTPUT_DRAM_ADDR=b["NORM"],
+                                      GAMMA_DRAM_ADDR=la["ln2_w"], BETA_DRAM_ADDR=la["ln2_b"])
+        parts = la["mlp_parts"]
+        KP = VIP // parts
+        for j in range(parts):
+            self._mm(E, n, VH, KP, b["NORM"], la["fc1"] + j * KP * VH * BPE, b["MLP"] + j * n * KP * BPE,
+                     la["fc1_b"] + j * KP * BPE, gelu=True)
+        if parts == 1:
+            fc2_mm(n, b["MLP"], b["MLP_OUT"])
+        else:
+            acc = b["MLP_OUT"] if parts % 2 else b["NORM"]
+            self._mm(E, n, KP, VH, b["MLP"], la["fc2"][0], acc, la["fc2_b"])
+            for j in range(1, parts):
+                nxt = b["NORM"] if acc == b["MLP_OUT"] else b["MLP_OUT"]
+                self._mm(E, n, KP, VH, b["MLP"] + j * n * KP * BPE, la["fc2"][j], b["O_PROJ"], None)
+                eltwise_add_core_dram(ue, size=n * VH, A_DRAM_ADDR=acc, B_DRAM_ADDR=b["O_PROJ"], OUTPUT_DRAM_ADDR=nxt)
+                acc = nxt
+        tail = b["MLP_OUT"]
+        ad = la.get("ad")
+        if ad:
+            ue.layer_norm_core_dram(M=n, N=VH, A_DRAM_ADDR=h_in, OUTPUT_DRAM_ADDR=b["NORM"],
+                                    GAMMA_DRAM_ADDR=ad["ln_w"], BETA_DRAM_ADDR=ad["ln_b"])
+            self._mm(E, n, VH, ad["rank"], b["NORM"], ad["down"], b["MLP"], ad["down_b"], gelu=True)
+            self._mm(E, n, ad["rank"], VH, b["MLP"], ad["up"], b["O_PROJ"], ad["up_b"])
+            eltwise_add_core_dram(ue, size=n * VH, A_DRAM_ADDR=b["MLP_OUT"], B_DRAM_ADDR=b["O_PROJ"], OUTPUT_DRAM_ADDR=b["NORM"])
+            tail = b["NORM"]
+        eltwise_add_core_dram(ue, size=n * VH, A_DRAM_ADDR=b["RESID"], B_DRAM_ADDR=tail, OUTPUT_DRAM_ADDR=h_out)
+
+    def _shard_attn(self, E, plan, li):
+        """Round B of layer li: E's query slices, every head: gather Q rows / K, scores + P.V -> SATTN rows."""
+        b, sb, ue = self.pbuf[E.e], self.buf, E.ue
+        ue.reset_isa_reg_counter()
+        row = VN * VDP * BPE                            # bytes between two tokens in SQ / SK
+        for k, q0, q1 in plan["attn"][E.e]:
+            im, off = plan["ims"][k], plan["offs"][k]
+            N, m = im["N"], q1 - q0
+            for h in range(VN):
+                for src, dst, rows in ((sb["SQ"] + (off + q0) * row, b["Q_HM"], m), (sb["SK"] + off * row, b["K_HM"], N)):
+                    ue.accelerator_memory_to_sram(accelerator_dram_address=src + h * VDP * BPE, sram_address=0x00000,
+                                                  element_size=rows * VDP, stride_bytes_per_chunk=VDP * BPE, stride_jump_bytes=row)
+                    ue.sram_to_accelerator_memory(sram_address=0x00000, accelerator_dram_address=dst, element_size=rows * VDP)
+                self._attention_head(E, m, N, b["Q_HM"], b["K_HM"], sb["SVVT"] + (VN * VD * off + h * VD * N) * BPE,
+                                     self.mask[im["key"]], sb["SATTN"] + ((off + q0) * VOW + h * VD) * BPE, out_row_stride=VOW)
+
     # ---------------------------------------------------------------- projector
 
     def projector_init(self, ref):

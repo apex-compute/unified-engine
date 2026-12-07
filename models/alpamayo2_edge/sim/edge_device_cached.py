@@ -29,6 +29,12 @@ on), so one is compiled the first time a set of new frames appears and reused af
 
   A2E_VISION_CACHE_PLANS   plans a frame's tokens are kept after their last use (default 24)
   A2E_VISION_CACHE_SETS    most programs to compile for sets of new frames (default 6)
+  A2E_VISION_SHARD         1 (default): a set of new frames runs the sharded stream (every image's
+                           rows and query rows split across all engines, ue.emit_vision_sharded);
+                           0: whole frames per engine (ue.plan_images), which leaves engines idle when
+                           one large frame dominates the set (1 front tele of 6 new frames at 10 Hz)
+  A2E_VISION_SHARD_CHECK   N: the first N sharded plans also run the whole-frame programs on the same
+                           frames and print the SNR of the new frames' image tokens (default 0)
 
   python models/alpamayo2_edge/sim/edge_device_cached.py replay <dump dir> [plan indices]
 """
@@ -51,6 +57,8 @@ class CachedDeviceRunner(DeviceRunner):
         self.tokens = {}            # frame key -> [image tokens (n, 2048) bf16, plan of last use]
         self.sets = {}              # new image slots (tuple) -> name of the board program for them
         self.plan = 0
+        self.shard = os.environ.get("A2E_VISION_SHARD", "1") == "1"
+        self.checks = int(os.environ.get("A2E_VISION_SHARD_CHECK", 0)) if self.shard else 0
         super().__init__(*args, **kwargs)
 
     # ---------------------------------------------------------------- program memory
@@ -82,18 +90,26 @@ class CachedDeviceRunner(DeviceRunner):
         if len(self.sets) >= self.max_sets or self._free() < self.full_cost + LM_RESERVE:
             return None
         ue, t0 = self.ue, time.time()
-        assign, early, late = ue.plan_images(new)
-
-        def emit():
-            ue.emit_vision(assign, early)
-            if any(late):
-                ue.emit_late(late)
-
         name = f"vision_new{len(self.sets)}"
-        ue._compile(name, emit, parallel=True)
+        if self.shard:
+            ue.vision_shard_init()
+            plan = ue.plan_vision_shards(new)
+            ue._compile(name, lambda: ue.emit_vision_sharded(plan), parallel=True)
+            where = (f"sharded over {ue.NE} engines, {plan['R']} rows; busiest engine x{plan['balance'][0]:.2f} rows, "
+                     f"x{plan['balance'][1]:.2f} attention of the mean")
+        else:
+            assign, early, late = ue.plan_images(new)
+
+            def emit():
+                ue.emit_vision(assign, early)
+                if any(late):
+                    ue.emit_late(late)
+
+            ue._compile(name, emit, parallel=True)
+            where = "on the engines: " + " | ".join(",".join(map(str, a)) or "-" for a in assign)
         self.sets[new] = name
         print(f"[device] vision program for {len(new)} new frames (slots {','.join(map(str, new))}) compiled in "
-              f"{time.time() - t0:.0f} s; on the engines: " + " | ".join(",".join(map(str, a)) or "-" for a in assign), flush=True)
+              f"{time.time() - t0:.0f} s; {where}", flush=True)
         return name
 
     # ---------------------------------------------------------------- one plan's image tokens
@@ -126,6 +142,19 @@ class CachedDeviceRunner(DeviceRunner):
             t = ue.dma_from_accelerator_memory(img + t0 * row, (n, T.PJ_OUT)).to(torch.bfloat16)
             assert not bool(torch.isnan(t.float()).any()), "NaN image tokens from the device"
             self.tokens[keys[i]] = [t.contiguous(), self.plan]
+        if self.checks and name is not None and new:      # the sharded stream vs the whole-frame programs, same frames
+            self.checks -= 1
+            super()._vision(packed, {})
+            got, want = [], []
+            for i in new:
+                t0, n = ue.image_tokens(i)
+                want.append(ue.dma_from_accelerator_memory(img + t0 * row, (n, T.PJ_OUT)).float())
+                got.append(self.tokens[keys[i]][0].float())
+                ue.dma_to_accelerator_memory(img + t0 * row, self.tokens[keys[i]][0].flatten())    # the plan goes on with the sharded tokens
+            per = [T.snr_db(w, g) for w, g in zip(want, got)]
+            print(f"[device] sharded vision check, {len(new)} new frames vs whole-frame programs: image tokens "
+                  f"{T.snr_db(torch.cat(want), torch.cat(got)):.1f} dB (worst frame {min(per):.1f} dB), "
+                  f"cos {T.cos_sim(torch.cat(want), torch.cat(got)):.5f}", flush=True)
         for i in sorted(set(range(len(keys))) - set(new)):      # the rest come from the cache
             entry = self.tokens[keys[i]]
             entry[1] = self.plan
