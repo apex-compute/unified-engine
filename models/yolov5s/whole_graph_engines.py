@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import bisect
 import hashlib
+import struct
 import time
 
 import torch
@@ -147,7 +148,9 @@ class EngineGroup:
     def __init__(self, primary, num_engines: int, *, make_engine,
                  worker_scratch_bytes: int = 0,
                  arena_base: int = WORKER_ARENA_BASE,
-                 arena_limit: int = WORKER_ARENA_LIMIT):
+                 arena_limit: int = WORKER_ARENA_LIMIT,
+                 slots: list[dict] | None = None,
+                 flag_clear_address: int | None = None):
         num_engines = int(num_engines)
         if not 1 <= num_engines <= MAX_ENGINES:
             raise ValueError(f"engines must be 1..{MAX_ENGINES}, got {num_engines}")
@@ -163,6 +166,26 @@ class EngineGroup:
         self.primary_only_ops = 0
         self._programs: list[bytes] = []
         if num_engines == 1:
+            return
+        if slots is not None:
+            # Caller-placed slots (BigCodec): the caller owns the disjointness
+            # checks against its own arenas. Programs may be emitted at a
+            # provisional address and moved later with :meth:`place`.
+            if len(slots) != num_engines - 1:
+                raise ValueError("one explicit slot per worker engine is required")
+            keys = ("engine", "scratch_address", "scratch_bytes",
+                    "program_address", "program_limit")
+            self.slots = [{key: int(slot[key]) for key in keys} for slot in slots]
+            if [slot["engine"] for slot in self.slots] != list(range(1, num_engines)):
+                raise ValueError("explicit slots must list engines 1..N-1 in order")
+            workers = [make_engine(slot["program_address"]) for slot in self.slots]
+            from multi_engine_shard import MultiEngineScheduler
+            self.sched = MultiEngineScheduler(
+                primary, num_engines=num_engines, workers=workers,
+                allow_unaligned_rows=True, allow_more_than_two_engines=True,
+                handshake="four_phase", region_rendezvous="master_worker")
+            self.flag_clear_address = (self.arena_base if flag_clear_address is None
+                                       else int(flag_clear_address))
             return
         if self.arena_base < user_dma_core.DRAM_INSTRUCTION_ADDR or \
                 self.arena_limit > WORKER_ARENA_LIMIT:
@@ -240,6 +263,33 @@ class EngineGroup:
                 raise RuntimeError(
                     f"worker {slot['engine']} program ({len(blob)} B) overruns its slot")
             self._programs.append(bytes(blob))
+
+    @property
+    def program_sizes(self) -> list[int]:
+        """Worker program sizes in bytes (after :meth:`finish`)."""
+        return [len(blob) for blob in self._programs]
+
+    def place(self, program_addresses, *, flag_clear_address: int,
+              arena_base: int, arena_limit: int) -> None:
+        """Move finished worker programs to their final addresses (after :meth:`finish`).
+
+        Only absolute jump immediates depend on a program's address; they are
+        rewritten by :func:`relocate_program`. Every address keeps its offset
+        modulo 64, so the emitter's jump-alignment NOPs stay valid.
+        """
+        if self.sched is None:
+            return
+        program_addresses = [int(address) for address in program_addresses]
+        if len(program_addresses) != len(self._programs):
+            raise ValueError("one final address per worker program is required")
+        moved = []
+        for slot, blob, address in zip(self.slots, self._programs, program_addresses):
+            moved.append(relocate_program(blob, slot["program_address"], address))
+            slot["program_address"] = address
+            slot["program_limit"] = address + len(blob)
+        self._programs = moved
+        self.flag_clear_address = int(flag_clear_address)
+        self.arena_base, self.arena_limit = int(arena_base), int(arena_limit)
 
     # ------------------------------------------------------------ emission
     def on_primary(self, emit) -> None:
@@ -322,6 +372,46 @@ class EngineGroup:
             "primary_only_ops": self.primary_only_ops,
             "images": images,
         }
+
+
+def relocate_program(blob: bytes, old_base: int, new_base: int) -> bytes:
+    """Rebase a closed program: rewrite every absolute jump target by the move.
+
+    Relative jumps, data addresses and every other instruction are unchanged.
+    Register-indirect jumps cannot be rebased and are refused, as is any
+    absolute jump that leaves the program.
+    """
+    old_base, new_base = int(old_base), int(new_base)
+    if old_base % 64 or new_base % 64:
+        raise ValueError("program bases must be 64-byte aligned")
+    size = len(blob)
+    if size % user_dma_core.INSTRUCTION_SIZE_BYTES:
+        raise ValueError("program is not a whole number of instructions")
+    if old_base == new_base:
+        return bytes(blob)
+    absolute = (user_dma_core.JUMP_MODE_ABSOLUTE, user_dma_core.JUMP_MODE_JNZ,
+                user_dma_core.JUMP_MODE_JZ)
+    indirect = (user_dma_core.JUMP_MODE_REG_ABS, user_dma_core.JUMP_MODE_REG_RELA)
+    data = bytearray(blob)
+    for offset in range(0, size, user_dma_core.INSTRUCTION_SIZE_BYTES):
+        word0, word1, word2 = struct.unpack_from("<3I", data, offset)
+        if (word0 >> 8) & 0xF != user_dma_core.INSTRUCTION_JUMP:
+            continue
+        mode = word1 & 0xF
+        if mode in indirect:
+            raise ValueError("register-indirect jumps cannot be relocated")
+        if mode not in absolute:
+            continue
+        target = (((word1 >> 22) & 0x3FF) | ((word2 & 0x3FFFFF) << 10)) << 3
+        if not old_base <= target < old_base + size:
+            raise ValueError(f"absolute jump to {target:#x} leaves the program")
+        immediate = (target - old_base + new_base) >> 3
+        if immediate >> 32:
+            raise ValueError("relocated jump target exceeds the immediate field")
+        word1 = (word1 & ~(0x3FF << 22) & 0xFFFFFFFF) | ((immediate & 0x3FF) << 22)
+        word2 = (word2 & ~0x3FFFFF & 0xFFFFFFFF) | (immediate >> 10)
+        struct.pack_into("<2I", data, offset + 4, word1, word2)
+    return bytes(data)
 
 
 def _image_entry(address: int, blob: bytes) -> dict:

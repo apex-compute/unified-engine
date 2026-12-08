@@ -1210,7 +1210,9 @@ def _require_terminal_halt(program: bytes, name: str) -> None:
 
 
 def validate_engine_programs(multi, primary_program: bytes,
-                             primary_address: int, *, model: str = "whole-graph") -> None:
+                             primary_address: int, *, model: str = "whole-graph",
+                             arena_floor: int | None = None,
+                             reserved: Sequence = ()) -> None:
     """Validate the multi-engine record of a whole-graph section.
 
     ``multi is None`` (one engine) only checks that the primary carries no
@@ -1219,6 +1221,11 @@ def validate_engine_programs(multi, primary_program: bytes,
     counted: the primary's SET/CHECK_SET/CLEAR/CHECK_CLEAR per worker and each
     worker's CHECK_SET(0)/SET/CHECK_CLEAR(0)/CLEAR must describe the same
     number of rounds, or the engines would deadlock.
+
+    ``arena_floor`` (default: this file's TENSOR_LIMIT) is the lowest address a
+    worker region may use. Models whose worker regions share the window with
+    their own arenas (BigCodec) pass a lower floor plus ``reserved``:
+    ``(start, end, label)`` ranges no worker image or scratch may overlap.
     """
     primary_flags = _flag_ops(primary_program)
     if multi is None:
@@ -1238,9 +1245,11 @@ def validate_engine_programs(multi, primary_program: bytes,
             or multi["engine_base_stride"] != wge.ENGINE_BASE_STRIDE):
         raise RuntimeError(f"{model} multi-engine ABI/engine count is invalid; rebuild the bin")
     arena_base, arena_limit = multi["arena_base"], multi["arena_limit"]
-    if not (TENSOR_LIMIT <= arena_base < arena_limit <= wge.WORKER_ARENA_LIMIT):
+    floor = TENSOR_LIMIT if arena_floor is None else int(arena_floor)
+    if not (floor <= arena_base < arena_limit <= wge.WORKER_ARENA_LIMIT):
         raise RuntimeError(f"{model} worker arena overlaps the model/tensor arenas")
     spans = []
+    blocked = [(int(start), int(end), str(label)) for start, end, label in reserved]
 
     def claim(address, size, what):
         address, size = int(address), int(size)
@@ -1249,6 +1258,9 @@ def validate_engine_programs(multi, primary_program: bytes,
             raise RuntimeError(f"{model} {what} lies outside the worker arena")
         if any(address < old_end and old_start < end for old_start, old_end in spans):
             raise RuntimeError(f"{model} {what} overlaps another worker region")
+        for start, stop, label in blocked:
+            if address < stop and start < end:
+                raise RuntimeError(f"{model} {what} overlaps the {label}")
         spans.append((address, end))
 
     images = {}

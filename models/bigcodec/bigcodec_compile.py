@@ -19,14 +19,17 @@ import torch
 
 from bigcodec_common import CHECKPOINT_SHA256, DEFAULT_CHECKPOINT, HOP_LENGTH, SAMPLE_RATE, load_models, read_audio, sha256_file
 from bigcodec_device import aligned, channels, elementwise, shared, udc, zero
-from bigcodec_activation import SNAKE_ARGUMENT_LIMIT, activation_scratch_bytes, prepare_activation, emit_activation
+from bigcodec_activation import (SNAKE_ARGUMENT_LIMIT, ACTIVATION_STAGES, activation_scratch_bytes,
+                                 activation_tiles, prepare_activation, emit_activation)
 from bigcodec_conv import (
     conv1d_output_shape, conv1d_padding_bytes, conv_transpose1d_output_shape,
     conv_transpose1d_padding_bytes, packed_bytes, prepare_conv1d,
     prepare_conv_transpose1d, emit_conv1d, emit_conv_transpose1d,
+    _emit_subplans, _validate_emit_workspaces, stage_window_rows,
 )
 from bigcodec_lstm import scratch_bytes as lstm_scratch_bytes, prepare_lstm, emit_lstm, tanh_identity, tanh_scratch_bytes, TANH_ARGUMENT_LIMIT, TANH_CHUNK_ELEMENTS, _tanh_sram
-from bigcodec_quantizer import quantizer_scratch_bytes, prepare_quantizer, emit_quantizer
+from bigcodec_quantizer import (quantizer_scratch_bytes, quantizer_frame_scratch_bytes,
+                                private_quantizer_scratch, prepare_quantizer, emit_quantizer)
 from bigcodec_layout import MemoryLayout, LEGACY_LAYOUT, EXTENDED_LAYOUT, LARGE_PROGRAM_LAYOUT, LAYOUTS
 
 FORMAT = "andromeda.bigcodec.whole-utterance-v1"
@@ -218,13 +221,16 @@ def _waveform_tanh(graph, operation):
 
 
 def emit_waveform_tanh(engine, source, destination, rows, identity_address,
-                       zero_address, mask_address):
+                       zero_address, mask_address, tile_range=None):
     """Evaluate mono Tanh in SRAM while preserving complete pad64 sample rows.
 
     Native strided writes with 32/64-byte chunks advance by a full 128-byte SRAM
     row on RK 0x40519e0a, so sub-row scattering corrupts the sample sequence.
     Full-row contiguous transfers preserve the layout. A mask retains each
     row's first lane and zeros its padding; no DRAM scratch is needed.
+
+    ``tile_range=(first, stop)`` emits only those WAVEFORM_TILE_ROWS tiles and
+    zero-fills only their rows (multi-engine); ``None`` emits everything.
     """
     if not isinstance(rows, int) or isinstance(rows, bool) or rows <= 0:
         raise ValueError('Waveform tanh needs a positive row count')
@@ -233,12 +239,20 @@ def emit_waveform_tanh(engine, source, destination, rows, identity_address,
                    (source, destination, identity_address, zero_address, mask_address))
             or source < destination + size and destination < source + size):
         raise ValueError('Waveform tanh needs aligned, disjoint pad64 tensors')
-    zero(engine, destination, size, zero_address)
+    tiles = range(0, rows, WAVEFORM_TILE_ROWS)
+    if tile_range is None:
+        zero(engine, destination, size, zero_address)
+    else:
+        tiles = tiles[tile_range[0]:tile_range[1]]
+        if not tiles:
+            return
+        low, high = tiles[0], min(rows, tiles[-1] + WAVEFORM_TILE_ROWS)
+        zero(engine, destination + low * 128, (high - low) * 128, zero_address)
     engine.accelerator_memory_to_sram(identity_address, 0x80000, 64 * 64)
     # _tanh_sram uses B[0x80000:0x82000] and B[0x90000:0x96000].
     mask_sram = 0xB0000
     engine.accelerator_memory_to_sram(mask_address, mask_sram, TANH_CHUNK_ELEMENTS)
-    for first in range(0, rows, WAVEFORM_TILE_ROWS):
+    for first in tiles:
         take = min(WAVEFORM_TILE_ROWS, rows - first)
         elements = take * WAVEFORM_ROW_LANES
         shared._copy_contiguous_or_strided_read(engine,
@@ -469,11 +483,279 @@ def emit_operation(engine, graph, operation, identity_address, zero_address):
         raise AssertionError(operation.op)
 
 
+
+# ---------------------------------------------------------------- multi-engine
+# With --engines N > 1 the primary still emits the whole-utterance program into
+# its fixed address in the model arena and ends in one HALT; engines 1..N-1 each
+# run a worker program. Every row-local operation is one or more four-phase
+# rounds (``wge.EngineGroup.parallel``, each closed with a full fence), split
+# along time rows; the LSTM recurrence stays on the primary while the workers
+# wait in CHECK_SET. ``--engines 1`` never reaches this section.
+WORKER_ALIGN = 4096
+_PROVISIONAL_PROGRAM_BASE = udc.DRAM_START_ADDR
+_PROVISIONAL_PROGRAM_STRIDE = 1 << 20
+
+
+def _wge():
+    return shared.wge
+
+
+def worker_scratch_bytes(graph: Graph) -> int:
+    """Private scratch per worker: OC32 scatter (IF8 convs) or quantizer frame buffers."""
+    need = quantizer_frame_scratch_bytes()
+    if graph.conv_precision == "if8":
+        need = max(need, CONV_SCATTER_BYTES)
+    return aligned(need, 1 << 20)
+
+
+def _each_engine(group, emit):
+    """One round in which every engine runs ``emit(engine, index)`` (possibly nothing)."""
+    group.parallel(group.num_engines, lambda engine, index, _items: emit(engine, index))
+
+
+def _ranges(weights, engines):
+    return _wge().partition(list(weights), engines)
+
+
+def _even_rows(rows, engines):
+    """Contiguous, near-equal row ranges, one per engine (some may be empty)."""
+    return [(rows * k // engines, rows * (k + 1) // engines) for k in range(engines)]
+
+
+def _zero_rows(engine, address, row_bytes, rows, zero_address):
+    low, high = rows
+    if high > low:
+        zero(engine, address + low * row_bytes, (high - low) * row_bytes, zero_address)
+
+
+def _conv_windows(operation):
+    """``(window, subplans, phase, output_step)`` per staged window, in emission order."""
+    plan = operation.plan
+    if operation.op == "conv_transpose1d":
+        return [(phase, phase["subplans"], phase["phase"], plan["stride"]) for phase in plan["phases"]]
+    if "dilation_phases" in plan:
+        return [(phase, phase["subplans"], phase["phase"], plan["output_step"])
+                for phase in plan["dilation_phases"]]
+    return [(plan, plan["subplans"], 0, 1)]
+
+
+def _shard_conv(group, graph, operation, zero_address):
+    """Stage rounds split the padded window by rows; conv rounds split output tiles.
+
+    The first stage round also zero-fills the output, each engine its own rows.
+    A staged window is shared read-only input of the next round, so staging and
+    convolution of every window are separate rounds. IF8 tiles split per
+    subplan (64 output channels), so both OC32 halves of a line stay on one
+    engine; BF16 tiles own whole output rows.
+    """
+    output = graph.tensors[operation.output]
+    out_row_bytes = packed_bytes((1, output.shape[1]))
+    engines = group.num_engines
+    out_rows = _even_rows(output.shape[0], engines)
+    plan = operation.plan
+    bf16 = graph.conv_precision == "bf16"
+    if bf16:
+        conv_bf16 = _bf16_convolutions()
+        windows = [(phase, None, phase["phase"], plan["output_step"]) for phase in plan["phases"]]
+        row_bytes = packed_bytes((1, plan["input_shape"][1]))
+    else:
+        windows = _conv_windows(operation)
+        if plan["scatter_scratch_bytes"] > group.scratch_bytes(1):
+            raise RuntimeError(f"{operation.name}: OC32 scatter exceeds the worker scratch")
+    staged = plan["input_address"] != plan["padded_input_address"]
+    for number, (window, subplans, phase, output_step) in enumerate(windows):
+        stage_rows = _even_rows(window["input_length"], engines) if staged else None
+        if number == 0 or staged:
+            def stage(engine, index, window=window, stage_rows=stage_rows, first=number == 0):
+                if first:
+                    _zero_rows(engine, output.address, out_row_bytes, out_rows[index], zero_address)
+                if stage_rows is not None:
+                    low, high = stage_rows[index]
+                    stage_window_rows(engine, plan, window, zero_address, low, high)
+            _each_engine(group, stage)
+        if bf16:
+            tiles = conv_bf16.sram_phase_tiles(plan, window, row_bytes)
+            parts = _ranges([take for _residue, _first, take in tiles], engines)
+
+            def convolve(engine, index, window=window, parts=parts):
+                low, high = parts[index]
+                if high > low:
+                    conv_bf16._emit_sram_phase(engine, plan, window, row_bytes,
+                                               select=lambda tile: low <= tile < high)
+        else:
+            parts = [_ranges([tile[3] for tile in subplan["tiles"]], engines)
+                     for subplan in subplans]
+
+            def convolve(engine, index, subplans=subplans, phase=phase,
+                         output_step=output_step, parts=parts):
+                chosen = [part[index] for part in parts]
+                if all(high <= low for low, high in chosen):
+                    return
+                scatter = group.scratch(index, operation.scatter_address)
+                _validate_emit_workspaces(plan, zero_address, scatter)
+                _emit_subplans(engine, subplans, output_shape=plan["output_shape"],
+                               output_address=plan["output_address"], phase=phase,
+                               output_step=output_step, zero_address=zero_address,
+                               scratch_address=scatter,
+                               select=lambda subplan, tile: (
+                                   chosen[subplan][0] <= tile < chosen[subplan][1]))
+        _each_engine(group, convolve)
+
+
+def _shard_activation(group, operation):
+    plan = operation.plan
+    if plan.filter_accumulation == "matrix":
+        # The matrix FIR's counted interior loop is not tiled; keep it whole.
+        group.on_primary(lambda engine: emit_activation(engine, plan))
+        return
+    tiles = activation_tiles(plan)
+    for stage in ACTIVATION_STAGES:
+        parts = _ranges(tiles[stage], group.num_engines)
+
+        def emit(engine, index, stage=stage, parts=parts):
+            low, high = parts[index]
+            if high > low:
+                emit_activation(engine, plan, stage=stage,
+                                select=lambda tile: low <= tile < high)
+        _each_engine(group, emit)
+
+
+def _shard_add(group, graph, operation):
+    source, other = (graph.tensors[name] for name in operation.inputs)
+    output = graph.tensors[operation.output]
+    lines = _even_rows(output.size_bytes // 128, group.num_engines)
+
+    def emit(engine, index):
+        low, high = lines[index]
+        if high > low:
+            elementwise(engine, udc.UE_MODE.ELTWISE_ADD, source.address + low * 128,
+                        other.address + low * 128, output.address + low * 128,
+                        (high - low) * 64)
+    _each_engine(group, emit)
+
+
+def _shard_waveform_tanh(group, graph, operation, identity_address, zero_address):
+    source = graph.tensors[operation.inputs[0]]
+    output = graph.tensors[operation.output]
+    rows = source.shape[0]
+    tiles = [min(WAVEFORM_TILE_ROWS, rows - first) for first in range(0, rows, WAVEFORM_TILE_ROWS)]
+    parts = _ranges(tiles, group.num_engines)
+
+    def emit(engine, index):
+        if parts[index][1] > parts[index][0]:
+            emit_waveform_tanh(engine, source.address, output.address, rows, identity_address,
+                               zero_address, operation.plan["mask_address"],
+                               tile_range=parts[index])
+    _each_engine(group, emit)
+
+
+def _shard_quantizer(group, operation):
+    """Frames are independent: each engine scores a contiguous frame range end to end.
+
+    This replaces a column split of the 8192-wide score matmul plus an argmin
+    combine: no per-frame rendezvous, and the tournament (the expensive part)
+    is split too. Frame-row buffers are shared; per-frame work buffers are the
+    engine's own.
+    """
+    plan = operation.plan
+    frames = _even_rows(plan.frames, group.num_engines)
+
+    def emit(engine, index):
+        if frames[index][1] <= frames[index][0]:
+            return
+        scratch = (plan.scratch if index == 0 else
+                   private_quantizer_scratch(plan, group.scratch(index, plan.scratch_address)))
+        emit_quantizer(engine, plan, frame_range=frames[index], scratch=scratch)
+    _each_engine(group, emit)
+
+
+def emit_operation_sharded(group, graph, operation, identity_address, zero_address):
+    """Multi-engine counterpart of :func:`emit_operation` (``group`` has N > 1 engines)."""
+    if operation.op in ("conv1d", "conv_transpose1d"):
+        if graph.conv_precision == "bf16" and not operation.plan.get("use_sram", True):
+            group.on_primary(lambda engine: emit_operation(
+                engine, graph, operation, identity_address, zero_address))
+        else:
+            _shard_conv(group, graph, operation, zero_address)
+    elif operation.op == "activation":
+        _shard_activation(group, operation)
+    elif operation.op == "quantizer":
+        _shard_quantizer(group, operation)
+    elif operation.op == "add":
+        _shard_add(group, graph, operation)
+    elif operation.op == "tanh" and _waveform_tanh(graph, operation):
+        _shard_waveform_tanh(group, graph, operation, identity_address, zero_address)
+    else:
+        # The LSTM recurrence is a chain of M=1 steps; any split needs one
+        # rendezvous per timestep, so it runs on the primary alone.
+        group.on_primary(lambda engine: emit_operation(
+            engine, graph, operation, identity_address, zero_address))
+
+
+def _worker_group(engine, graph, engines):
+    """EngineGroup with provisional worker program addresses and real private scratch.
+
+    Worker scratch sits just above the tensor high-water mark (tensor_end), in
+    window space no layout uses. Programs are emitted at provisional addresses
+    and moved by :func:`_place_workers` once their sizes are known.
+    """
+    scratch = worker_scratch_bytes(graph)
+    base = aligned(graph.tensor_end, 1 << 20)
+    end = base + (engines - 1) * scratch
+    if end > _wge().WORKER_ARENA_LIMIT:
+        raise ValueError(f"{engines} engines need {(end - base) >> 20} MiB of worker scratch above "
+                         f"the tensors (0x{base:x}); "
+                         f"{max(0, _wge().WORKER_ARENA_LIMIT - base) >> 20} MiB remain")
+    slots = [{"engine": index, "scratch_address": base + (index - 1) * scratch,
+              "scratch_bytes": scratch,
+              "program_address": (_PROVISIONAL_PROGRAM_BASE
+                                  + (index - 1) * _PROVISIONAL_PROGRAM_STRIDE),
+              "program_limit": 1 << 40} for index in range(1, engines)]
+    group = _wge().EngineGroup(engine, engines, make_engine=shared._WorkerEmitter, slots=slots)
+    return group, end
+
+
+def _place_workers(group, graph, layout, image_end, scratch_end, program_address, program_size):
+    """Put the flag stub and worker programs in DRAM nothing else uses; return the manifest.
+
+    Free spans, in order of preference: the model arena above the primary
+    program, the window above the worker scratch, the input arena above the
+    waveform. Largest program first, first fit. A miss raises the model
+    capacity error, so compile_models retries with a larger model arena.
+    """
+    spans = [[aligned(image_end, WORKER_ALIGN), layout.model_limit],
+             [aligned(scratch_end, WORKER_ALIGN), _wge().WORKER_ARENA_LIMIT],
+             [aligned(layout.input_base + graph.tensors["input"].size_bytes, WORKER_ALIGN),
+              layout.input_limit]]
+    sizes = group.program_sizes
+    items = sorted(range(len(sizes)), key=lambda index: -sizes[index]) + [None]
+    placed = {}
+    for item in items:
+        size = 64 if item is None else sizes[item]
+        for span in spans:
+            if span[0] + size <= span[1]:
+                placed[item] = span[0]
+                span[0] = aligned(span[0] + size, WORKER_ALIGN)
+                break
+        else:
+            free = sum(max(0, high - low) for low, high in spans)
+            raise _ModelCapacityError(
+                f"BigCodec worker programs ({sum(sizes)} bytes) do not fit the free DRAM "
+                f"({free} bytes) of the {layout.name} layout", layout)
+    stub = placed.pop(None)
+    addresses = [placed[index] for index in range(len(sizes))]
+    scratch_base = min(slot["scratch_address"] for slot in group.slots)
+    group.place(addresses, flag_clear_address=stub,
+                arena_base=min([stub, scratch_base] + addresses),
+                arena_limit=_wge().WORKER_ARENA_LIMIT)
+    return group.manifest(program_address, program_size)
+
+
 def compile_models(encoder, decoder, *, samples: int, conv_precision="if8", lstm_precision="bf16",
                    lstm_cell_precision="bf16", lstm_tanh_precision="bf16", lstm_math_scope="both",
                    lstm_fused_gates=False, center_quantizer_scores=False, compensated_codebook=False,
                    filter_accumulation="serial", filter_math_scope="both", filter_stage="both",
-                   memory_layout=None) -> dict:
+                   memory_layout=None, engines=1) -> dict:
     if memory_layout is not None and memory_layout not in LAYOUTS:
         raise ValueError("Unsupported BigCodec memory layout")
     layout = memory_layout
@@ -487,7 +769,7 @@ def compile_models(encoder, decoder, *, samples: int, conv_precision="if8", lstm
                 compensated_codebook=compensated_codebook,
                 filter_accumulation=filter_accumulation, filter_math_scope=filter_math_scope,
                 filter_stage=filter_stage,
-                memory_layout=layout)
+                memory_layout=layout, engines=engines)
         except _ModelCapacityError as error:
             if memory_layout is not None:
                 raise
@@ -507,7 +789,10 @@ def _compile_models(encoder, decoder, *, samples: int, conv_precision="if8",
                     lstm_math_scope="both", lstm_fused_gates=False, center_quantizer_scores=False,
                     compensated_codebook=False,
                     filter_accumulation="serial", filter_math_scope="both", filter_stage="both",
-                    memory_layout=None) -> dict:
+                    memory_layout=None, engines=1) -> dict:
+    engines = int(engines)
+    if not 1 <= engines <= shared.wge.MAX_ENGINES:
+        raise ValueError(f"engines must be 1..{shared.wge.MAX_ENGINES}")
     if encoder.training or decoder.training:
         raise ValueError("Compile eval models loaded with remove_weight_norm=True")
     if any(name.endswith(("weight_g", "weight_v"))
@@ -530,6 +815,7 @@ def _compile_models(encoder, decoder, *, samples: int, conv_precision="if8",
     identity_address = image.allocate(torch.eye(64, dtype=torch.bfloat16), alignment=128)
     previous_axi_width = udc.UE_AXI_DATA_WIDTH_BITS
     previous_capture_limit = udc.MAX_DECODER_INSTRUCTIONS
+    group = None
     try:
         udc.UE_AXI_DATA_WIDTH_BITS = 256
         # The shared emitter's 768 MiB default predates these long programs.
@@ -541,11 +827,17 @@ def _compile_models(encoder, decoder, *, samples: int, conv_precision="if8",
         parameter_bytes = len(image.data)
         program_address = image.align(128)
         engine = shared._WholeGraphEngine(program_address)
+        group, worker_scratch_end = (None, None) if engines == 1 else _worker_group(engine, graph, engines)
         engine.start_capture()
+        if group is not None:
+            group.begin()
         operations = []
         for operation in graph.operations:
             start = engine.capture_count
-            emit_operation(engine, graph, operation, identity_address, zero_address)
+            if group is None:
+                emit_operation(engine, graph, operation, identity_address, zero_address)
+            else:
+                emit_operation_sharded(group, graph, operation, identity_address, zero_address)
             stop = engine.capture_count
             if stop <= start:
                 raise RuntimeError(f"{operation.name}: no instructions were emitted")
@@ -559,6 +851,9 @@ def _compile_models(encoder, decoder, *, samples: int, conv_precision="if8",
                 raise _ModelCapacityError(f"BigCodec model/program image exceeds {layout.model_limit - layout.model_base} bytes at {operation.name}; "
                     f"parameters={parameter_bytes}, captured_instructions={stop}, "
                     f"instructions_by_type={dict(counts)}", layout)
+        if group is not None:
+            # Closes every worker program (HALT) before the primary's own HALT.
+            group.finish()
         halt_index = engine.capture_count
         engine.generate_instruction_halt()
         engine.stop_capture()
@@ -573,6 +868,13 @@ def _compile_models(encoder, decoder, *, samples: int, conv_precision="if8",
         if not program or len(program) % 64:
             raise RuntimeError("BigCodec program is not aligned for instruction fetch")
         image.write(program_address, program)
+        multi = None if group is None else _place_workers(
+            group, graph, layout, layout.model_base + len(image.data), worker_scratch_end,
+            program_address, len(program))
+    except BaseException:
+        if group is not None:
+            group.abort()
+        raise
     finally:
         udc.UE_AXI_DATA_WIDTH_BITS = previous_axi_width
         udc.MAX_DECODER_INSTRUCTIONS = previous_capture_limit
@@ -596,6 +898,7 @@ def _compile_models(encoder, decoder, *, samples: int, conv_precision="if8",
         "tensor_end": graph.tensor_end, "scratch_address": graph.scratch_address,
         "scratch_bytes": graph.scratch_bytes, "identity_address": identity_address,
         "zero_address": zero_address, "operations": operations,
+        **({} if multi is None else {"multi_engine": multi}),
         "tensors": {name: {"shape": list(tensor.shape), "padded_channels": channels(tensor.shape[1]),
             "address": tensor.address, "bytes": tensor.size_bytes,
             "first": tensor.first, "last": tensor.last} for name, tensor in graph.tensors.items()},
@@ -688,10 +991,18 @@ def main():
                         help="Select resampling stages for matrix FIR; remaining stages use legacy FIR")
     parser.add_argument("--memory-layout", choices=("auto", *(layout.name for layout in LAYOUTS)),
                         default="auto", help="Auto replans larger programs; an explicit arena avoids retrying compilation")
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--output", type=Path,
+                        help="default: bigcodec_bin/bigcodec-andromeda[_e<N>].bin")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--cpu-core", type=int)
+    parser.add_argument("--engines", type=shared.wge.parse_engines, default=1,
+                        help="shard the program across N engines, or max (asks the board); "
+                             "default 1 is the single-engine program")
     args = parser.parse_args()
+    engines = shared.wge.resolve_engines(args.engines)
+    if args.output is None:
+        args.output = DEFAULT_OUTPUT.with_name(
+            DEFAULT_OUTPUT.stem + shared.wge.engine_suffix(engines) + DEFAULT_OUTPUT.suffix)
     if args.output.exists() and not args.force:
         parser.error(f"output exists: {args.output}; pass --force to replace it")
     inputs = [p for p in (args.checkpoint, args.input) if p is not None]
@@ -722,7 +1033,8 @@ def main():
                                  compensated_codebook=args.compensated_codebook,
                                  filter_accumulation=args.filter_accumulation, filter_math_scope=args.filter_math_scope,
                                  filter_stage=args.filter_stage,
-                                 memory_layout=next((layout for layout in LAYOUTS if layout.name == args.memory_layout), None))
+                                 memory_layout=next((layout for layout in LAYOUTS if layout.name == args.memory_layout), None),
+                                 engines=engines)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary_name = tempfile.mkstemp(prefix="bigcodec-", suffix=".tmp", dir=args.output.parent)
     os.close(fd)
@@ -749,7 +1061,13 @@ def main():
         "operations": len(hardware["operations"]), "instructions": hardware["instructions"],
         "program_bytes": hardware["program_size"], "parameter_bytes": hardware["parameter_bytes"],
         "resident_bytes": hardware["model_image"].numel(), "scratch_bytes": hardware["scratch_bytes"],
-        "compile_s": time.perf_counter() - started}
+        "engines": engines, "compile_s": time.perf_counter() - started}
+    multi = hardware.get("multi_engine")
+    if multi is not None:
+        report.update(engine_rounds=multi["regions"], primary_only_ops=multi["primary_only_ops"],
+                      worker_program_bytes=[worker["program_size"] for worker in multi["workers"]],
+                      worker_program_addresses=[f"0x{worker['program_address']:x}"
+                                                for worker in multi["workers"]])
     print("TEST_RESULT " + json.dumps(report, sort_keys=True))
 
 
