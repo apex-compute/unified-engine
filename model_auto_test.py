@@ -757,7 +757,7 @@ TESTS = [
     {"name": "gemma4_e4b",  "script": "models/gemma4_e4b/gemma4_e4b_test.py",           "pass_check": _check_gemma4_e4b_vlm, "extra_args": ["--image", "--max-new-tokens", "32"], "mode": "VLM", "image": "test_samples/yosemite.jpg", "prompt_desc": "Describe this image in detail. (default)", "no_device": True, "multi_core_max": 8},
     {"name": "gemma4_e4b_run_from_bin", "follows": "gemma4_e4b", "script": "models/gemma4_e4b/gemma4_e4b_test.py", "pass_check": _check_gemma4_e2b_vette, "run_from_bin": True, "extra_args": ["--image", "test_samples/vette.jpg", "--max-new-tokens", "32"], "mode": "VLM/bin reuse", "image": "test_samples/vette.jpg", "prompt_desc": "Describe this image in detail. (default)", "no_device": True, "multi_core_max": 8},
     {"name": "llama3.2_1b", "script": "models/llama3.2_1b/llama3.2_1b_test.py",  "replay_max_engines": 1, "prompt": MATH_PROMPT, "pass_check": _check_x_equals_2, "multi_core_max": 8},
-    {"name": "llama3.2_3b", "script": "models/llama3.2_3b/llama3.2_3b_test.py", "prompt": MATH_PROMPT, "max_engines": 1, "pass_check": _check_x_equals_2},
+    {"name": "llama3.2_3b", "script": "models/llama3.2_3b/llama3.2_3b_test.py", "replay_max_engines": 1, "prompt": MATH_PROMPT, "pass_check": _check_x_equals_2},
     {"name": "qwen3_0.6b",  "script": "models/qwen3_0.6b/qwen3_0.6b_test.py",    "replay_max_engines": 1, "prompt": MATH_PROMPT, "pass_check": _check_math_opening, "extra_args": ["--max-new-tokens", "32"], "multi_core_max": 8,
      "multi_engine_warning": "qwen3_0.6b PREFILL RUNS ON ONE ENGINE: only decode is sharded, so --multi-core N speeds up decode alone (2 engines on kintex7: prefill 1.00x, decode 1.44x)."},
     # qwen3_1.7b / qwen3_4b run at the board's engine count (--engines): prefill rows and

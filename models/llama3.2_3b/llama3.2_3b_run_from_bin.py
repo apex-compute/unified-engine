@@ -357,6 +357,7 @@ class Llama32_3b_RunFromBin(UnifiedEngine):
                     f"  build it with:  python llama3.2_3b_test.py")
         with open(meta_path, "r") as f:
             meta = json.load(f)
+        _refuse_multi_engine_meta(meta_path, meta)
 
         self.load_program_instructions_from_file(os.path.join(self.script_dir, meta["instruction_bin"]))
         preamble_addr = self.get_program_dram_addr()
@@ -506,6 +507,18 @@ class Llama32_3b_RunFromBin(UnifiedEngine):
                         f"total {self.seq_len} tokens.")
 
 
+def _refuse_multi_engine_meta(meta_path: str, meta: dict) -> None:
+    """This runner is single-engine only. Multi-engine images are written under their own
+    `_e<N>_<hash>` names by llama3.2_3b_test.py --engines N and are never picked up here, but a
+    meta that says engines > 1 is refused anyway (stale or hand-copied files)."""
+    n = int(meta.get("engines", 1))
+    if n != 1:
+        raise SystemExit(f"{meta_path} is a {n}-engine image; llama3.2_3b_run_from_bin.py is "
+                         f"single-engine only. Run `python models/llama3.2_3b/llama3.2_3b_test.py "
+                         f"--engines {n}` (it compiles every run), or rebuild the single-engine image "
+                         f"with `llama3.2_3b_test.py --engines 1`.")
+
+
 def _verify_artifacts(script_dir: str, cfg: dict, fpga_penalty: bool = False) -> None:
     """Hard-fail before any FPGA touch if a required artifact is missing."""
     paths = cfg["paths"]
@@ -570,7 +583,12 @@ def main():
                         help="max |bias| per token (floor on -alpha*count). Default 20.")
     pen_group.add_argument("--rep-window", type=int, default=256,
                         help="count tokens over the last N. Default 256.")
+    parser.add_argument("--engines", type=str, default="1",
+                        help="Only 1 is supported: multi-engine runs use llama3.2_3b_test.py --engines N.")
     args = parser.parse_args()
+    if args.engines.strip() != "1":
+        raise SystemExit(f"--engines {args.engines}: llama3.2_3b_run_from_bin.py is single-engine only; "
+                         f"use `python models/llama3.2_3b/llama3.2_3b_test.py --engines {args.engines}`.")
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
     cfg = _load_config(script_dir)
