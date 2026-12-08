@@ -709,6 +709,10 @@ def _check_kokoro(text):
 MATH_PROMPT = "If x + 3 = 5, what is x?"
 
 # Where the default-off conv ports are tested instead (see "default_off" below).
+# The whole-graph ports that shard across engines (yolov5s/n, yolo26n/s, unet, bigcodec)
+# are NOT default-off: they run here at the board's engine count on an 8-engine, 8 GiB
+# board (the U50 nightly). On smaller boards they skip and user_hw_test.py
+# conv_model_tests() remains their single-engine check.
 _CONV_PORT_UHW = "user_hw_test.py conv_model_tests() runs it against its CPU reference (with FPGA cycles); use that"
 _CONV_PORT_NOT = "not in user_hw_test.py conv_model_tests() yet (it runs yolov5s/n, unet, dpdfnet, dpdfnet8khz, bigcodec)"
 
@@ -875,14 +879,14 @@ TESTS = [
     # (conv_model_tests(): FPGA vs CPU reference, FPGA cycles). The entries stay as
     # an interface; name one with --only, or set UE_RUN_CONV_MODELS=1, to run it here.
     # flux2_klein_4b_vae above stays in the default run.
-    {"name": "yolov5s", "script": "models/yolov5s/yolov5s_test.py", "pass_check": _check_yolov5s, "image": "test_samples/vette.jpg", "default_off": _CONV_PORT_UHW},
-    {"name": "yolov5n", "script": "models/yolov5n/yolov5n_test.py", "pass_check": _check_yolov5n, "image": "test_samples/people.jpg", "default_off": _CONV_PORT_UHW},
-    {"name": "yolo26n", "script": "models/yolo26n/yolo26n_test.py", "pass_check": _check_yolo26n, "image": "test_samples/people.jpg", "default_off": _CONV_PORT_NOT},
-    {"name": "yolo26s", "script": "models/yolo26s/yolo26s_test.py", "pass_check": _check_yolo26s, "image": "test_samples/people.jpg", "default_off": _CONV_PORT_NOT},
-    {"name": "unet",    "script": "models/unet/unet_test.py",       "pass_check": _check_unet,    "image": "test_samples/vette.jpg",  "default_off": _CONV_PORT_UHW},
+    {"name": "yolov5s", "script": "models/yolov5s/yolov5s_test.py", "pass_check": _check_yolov5s, "image": "test_samples/vette.jpg", "minimum_engines": 8, "required_dram_gib": 8},
+    {"name": "yolov5n", "script": "models/yolov5n/yolov5n_test.py", "pass_check": _check_yolov5n, "image": "test_samples/people.jpg", "minimum_engines": 8, "required_dram_gib": 8},
+    {"name": "yolo26n", "script": "models/yolo26n/yolo26n_test.py", "pass_check": _check_yolo26n, "image": "test_samples/people.jpg", "minimum_engines": 8, "required_dram_gib": 8},
+    {"name": "yolo26s", "script": "models/yolo26s/yolo26s_test.py", "pass_check": _check_yolo26s, "image": "test_samples/people.jpg", "minimum_engines": 8, "required_dram_gib": 8},
+    {"name": "unet",    "script": "models/unet/unet_test.py",       "pass_check": _check_unet,    "image": "test_samples/vette.jpg",  "minimum_engines": 8, "required_dram_gib": 8},
     {"name": "dpdfnet", "script": "models/dpdfnet/dpdfnet_test.py", "pass_check": _check_dpdfnet, "audio": "test_samples/apex.wav",   "default_off": _CONV_PORT_UHW},
     {"name": "dpdfnet8khz", "script": "models/dpdfnet8khz/dpdfnet8khz_test.py", "pass_check": _check_dpdfnet8khz, "audio": "test_samples/apex.wav", "default_off": _CONV_PORT_UHW},
-    {"name": "bigcodec", "script": "models/bigcodec/bigcodec_test.py", "pass_check": _check_bigcodec, "audio": "test_samples/apex.wav", "default_off": _CONV_PORT_UHW},
+    {"name": "bigcodec", "script": "models/bigcodec/bigcodec_test.py", "pass_check": _check_bigcodec, "audio": "test_samples/apex.wav", "minimum_engines": 8, "required_dram_gib": 8},
 
 ]
 
