@@ -24,6 +24,16 @@ Weights:
   - Default: qwen3_4b_bin/params.bin (generated from HF model if missing).
   - --local-weights: use qwen3_4b_bin/full_model_weights.bin instead.
 
+Multi-engine (--engines N|max, default 1). --engines 1 emits exactly the original
+single-engine programs. With N > 1 (see _qwen_multicore_map and the MULTI-ENGINE notes):
+  * prefill: rows (tokens) for pre-norm + q/k/v and for o-proj .. MLP .. residual; the
+    QK norms, RoPE, K/V/Q scatters and attention stay on the primary. Compiled for the
+    prompt's exact length.
+  * decode: output columns of q/k/v/o/gate/up/down (IF4 layers) and the LM head, copied
+    once into each engine's private window; the bf16 last layer, norms, RoPE, KV-cache
+    writes and attention stay on the primary.
+  * --run-from-bin is refused and no program image is written.
+
 Usage:
   python qwen3_4b_test.py
   python qwen3_4b_test.py --prompt "your prompt"
@@ -49,6 +59,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))
 import user_dma_core
 from user_dma_core import DMA_DEVICE_H2C, TYPE, UE_MODE, UE_VECTOR_SIZE, SCALE_BRAM_ELEMENTS, set_dma_device, ue_35bit_addr_shifter
 from user_dma_core import UnifiedEngine
+from multi_engine_decode import reset_engine_queues
+from multi_engine_shard import (MultiEngineScheduler, PrivateArena, max_shards,
+                                model_multicore_layout, sequential_windows)
 
 
 def _weight_dram_no_rope(ue):
@@ -374,6 +387,70 @@ def _load_config(script_dir: str) -> dict:
 # -----------------------------------------------------------------------------
 # Qwen3-4B unified engine
 # -----------------------------------------------------------------------------
+# ============================================================================
+# MULTI-ENGINE DRAM MAP (--engines N > 1)
+#
+# The single-engine map spans the whole 4 GiB from 0x0 (params 0x0, tensors
+# 0x90000000, programs 0xE0000000, end 0x100000000). With N engines it moves up
+# WHOLESALE by model_base; every offset inside it stays the same.
+#
+#   [0, model_base)                    N private windows, one per engine:
+#                                      [ weights | worker ISA (64 MiB) | tensor (16 MiB) ]
+#   [model_base, model_base + 4 GiB)   the model map, rebased
+#
+# A window holds that engine's column block of the decode weights (the IF4 layers'
+# seven projections plus the LM head: ~2.1 GB in all, divided by N), the
+# worker's prefill and decode programs, and an 8 MiB block for the constants its
+# kernels upload at compile time (rms-norm 1/N vectors), which would otherwise land
+# on the window base on top of the weight shards. Windows are as large as the board
+# allows (N of them plus the 4 GiB map, 256 MiB steps, at most 2 GiB); on the 8 GiB
+# U50 that is 2 GiB at N = 2, 1.25 GiB at 3, 1 GiB at 4, 768 MiB at 5 and 512 MiB at
+# 6..8. No multi-engine map fits a 4 GiB board: the run falls back to one engine.
+# ============================================================================
+QWEN_MODEL_SPAN = 4 << 30
+QWEN_WORKER_ISA_BYTES = 64 << 20
+QWEN_WORKER_PARAMS_BYTES = 8 << 20
+QWEN_WINDOW_STEP = 256 << 20
+QWEN_MAX_WINDOW = 2 << 30
+
+
+def _qwen_multicore_map(num_engines: int):
+    """(private windows, model_base) for num_engines > 1. Raises ValueError when the
+    board cannot hold N windows plus the 4 GiB model map."""
+    windows, model_base = model_multicore_layout(num_engines, model_bytes=QWEN_MODEL_SPAN)
+    dram_bytes = user_dma_core.AVAILABLE_DRAM_SIZE_GB << 30
+    if windows == sequential_windows(num_engines, windows[0][1]):
+        size = min(QWEN_MAX_WINDOW, (dram_bytes - QWEN_MODEL_SPAN) // num_engines
+                   // QWEN_WINDOW_STEP * QWEN_WINDOW_STEP)
+        if size > windows[0][1]:
+            windows, model_base = sequential_windows(num_engines, size), num_engines * size
+    return windows, model_base
+
+
+def _resolve_engines(arg: str, is_efinix: bool = False) -> int:
+    """--engines N|max -> engine count for this board (1 on boards with no map)."""
+    cores = user_dma_core.ANDROMEDA_CORE_COUNT or 1
+    if arg == "max":
+        n = cores
+    elif arg.isdigit():
+        n = int(arg)
+    else:
+        raise SystemExit(f"ERROR: --engines takes a number or 'max', got {arg!r}")
+    if not 1 <= n <= cores:
+        raise SystemExit(f"ERROR: --engines {n}: HW_INFO reports {cores} engine(s)")
+    if n > 1 and is_efinix:
+        _original_print(f"WARNING: --engines {n}: the efinix profile is single-engine; RUNNING ON ONE ENGINE")
+        return 1
+    if n > 1:
+        try:
+            _qwen_multicore_map(n)
+        except ValueError as e:
+            _original_print(f"WARNING: --engines {n} does not fit this board's DRAM "
+                            f"({user_dma_core.AVAILABLE_DRAM_SIZE_GB} GiB: {e}); RUNNING ON ONE ENGINE")
+            return 1
+    return n
+
+
 class Qwen3_4b_UnifiedEngine(UnifiedEngine):
     """UnifiedEngine for Qwen3-4B: loads config + weight bin, compile_prefill/compile_decoder, run_prefill/run_decoder.
 
@@ -389,16 +466,43 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
       - Per-KV-head flash attention (8 KV heads x 128 dim); group_size=2.
     """
 
-    def __init__(self, script_dir: str | None = None, hf_model_dir: str | None = None, weights_bin: str | None = None):
+    def __init__(self, script_dir: str | None = None, hf_model_dir: str | None = None, weights_bin: str | None = None,
+                 num_engines: int = 1):
         # Qwen3-4B DRAM layout (weights ~2.15 GB → needs more params region than 1.7B):
         #   params:       0x00000000 – 0x90000000 (~2.25 GB)
         #   tensors:      0x90000000 – 0xE0000000 (~1.25 GB, KV cache + activations)
         #   instructions: 0xE0000000 – 0x100000000 (~512 MB, compiled bin)
+        # Multi-engine state. num_engines == 1 leaves all of it None and every
+        # compile path emits the original single-engine programs.
+        cores = user_dma_core.ANDROMEDA_CORE_COUNT
+        if num_engines < 1 or (num_engines > 1 and (cores is None or num_engines > cores)):
+            raise ValueError(f"num_engines={num_engines}: HW_INFO reports {cores} engine(s)")
+        self.num_engines = num_engines
+        self._sched = None          # MultiEngineScheduler shared by prefill and decode
+        self.mc_arena = None        # the one PrivateArena over the private windows
+        self._mc_windows = None
+        self._mc_flags_cleared = False
+        self._mc_worker_isa = {}    # stage -> per-worker image bytes
+        self._dec_src = None        # IF4 weight address -> (ShardedWeight, layer) for decode
+        self._dec_lm_shard = None
+        self._mc_pending = None     # decode projections deferred into one round
+        self._mc_ones = None        # per-engine M = 1 register of the decoder program
+        self._prefill_mc_seq_len = None
+        _rebase = 0
+        if num_engines > 1:
+            self._mc_windows, _rebase = _qwen_multicore_map(num_engines)
+        # One past the model map: 0x100000000 on one engine, model_base + 4 GiB on N.
+        self.DRAM_END = 0x100000000 + _rebase
+        # --engines N > 1: the same map, rebased above the private windows (_qwen_multicore_map).
         super().__init__(
-            params_dram_base=0x00000000,
-            tensor_dram_base=0x90000000,
-            program_dram_base=0xE0000000,
+            params_dram_base=0x00000000 + _rebase,
+            tensor_dram_base=0x90000000 + _rebase,
+            program_dram_base=0xE0000000 + _rebase,
         )
+        if num_engines > 1:
+            # Workers exist before any weight is uploaded (engine construction runs a
+            # DRAM self-test at the start of DRAM).
+            self._mc_build_scheduler()
         self.script_dir = script_dir or os.path.dirname(os.path.abspath(__file__))
         self._cfg = _load_config(self.script_dir)
         self.weight_defs = self._cfg["_weight_defs"]
@@ -588,6 +692,16 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
         Returns total FLOPS for accounting.
         """
         b = self._matmul_b_kwargs(layer_idx, proj)
+        if self._sched is not None and b.get("is_B_quantized"):
+            hit = self._dec_src.get(b["B_DRAM_ADDR"])
+            if hit is not None:
+                assert M == 1 and K == hit[0].K and N == hit[0].N, f"{proj}: shard shape mismatch"
+                op = self._mc_op(hit[0], hit[1], K, A_DRAM_ADDR, OUTPUT_DRAM_ADDR, extras)
+                if self._mc_pending is not None:
+                    self._mc_pending.append(op)
+                else:
+                    self._mc_round([op])
+                return 2 * M * K * N
         if b.get("is_B_quantized") and K <= SCALE_BRAM_ELEMENTS:
             self.quantized_matmat_core(
                 M=M, K=K, N=N,
@@ -611,6 +725,162 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
         valid = tid_t < self.embedding_weight.shape[0]
         out[valid] = self.embedding_weight[tid_t[valid]]
         return out
+
+    # ------------------------------------------------------------------ multi-engine
+    # Only reached with num_engines > 1. ONE scheduler (one set of worker engines,
+    # one PrivateArena) serves prefill and decode, so each worker has a single
+    # program cursor and a single weight cursor for the whole run.
+
+    def _mc_build_scheduler(self) -> None:
+        n = self.num_engines
+        self.mc_arena = PrivateArena(n, windows=self._mc_windows,
+                                     isa_bytes=QWEN_WORKER_ISA_BYTES, verbose=True)
+        self._sched = MultiEngineScheduler(
+            self, num_engines=n, arena=self.mc_arena,
+            handshake="four_phase", region_rendezvous="master_worker",
+            allow_unaligned_rows=True, allow_more_than_two_engines=True)
+        # Kernels upload small constants (rms-norm 1/N vectors) through the engine they
+        # are emitted on, at that engine's PARAMS cursor. A worker's params base is its
+        # window base, where the arena also places its decode weight shards, so give
+        # each worker its own zero-filled block for them.
+        self._mc_worker_params = []
+        zeros = torch.zeros(QWEN_WORKER_PARAMS_BYTES // 2, dtype=torch.bfloat16)
+        for idx, worker in enumerate(self._sched.workers, start=1):
+            blk = self.mc_arena.alloc_weights(idx, QWEN_WORKER_PARAMS_BYTES, "worker kernel constants")
+            self.dma_to_accelerator_memory(blk, zeros)
+            worker._params_dram_base = blk
+            worker._next_params_dram_addr = blk
+            self._mc_worker_params.append((blk, blk + QWEN_WORKER_PARAMS_BYTES))
+        _original_print(f"  [engines] {n} engines: model map 0x{self._params_dram_base:X}.."
+                        f"0x{self.DRAM_END:X}, private windows "
+                        + ", ".join(f"0x{b:X}+{s >> 20}MiB" for b, s in self._mc_windows))
+
+    def _mc_finalize(self, stage: str) -> list[int]:
+        """Close and write every worker program of `stage`; check the private bounds
+        the hardware does not check. Returns the worker entry addresses."""
+        sched = self._sched
+        sizes = [w.get_capture_instruction_size_bytes() for w in sched.workers]
+        addrs = sched.finalize()
+        self._mc_worker_isa[stage] = sizes
+        for (lo, hi), worker in zip(self._mc_worker_params, sched.workers):
+            assert lo <= worker.get_params_dram_addr() <= hi, (
+                f"{stage}: a worker's kernel constants overran its 0x{hi - lo:X}-byte block "
+                f"(cursor 0x{worker.get_params_dram_addr():X}); raise QWEN_WORKER_PARAMS_BYTES")
+        _original_print(f"  [engines] {stage}: worker programs "
+                        + ", ".join(f"{s / 2**20:.2f}" for s in sizes) + " MiB")
+        return addrs
+
+    def _mc_start_workers(self, addrs: list[int]) -> None:
+        """Launch the workers of one stage. Every run: workers first, then the primary."""
+        if not self._mc_flags_cleared:
+            self._sched.preclear_flags()
+            self._mc_flags_cleared = True
+        self._sched.start_workers(addrs)
+
+    def _mc_wait_workers(self, timeout: float) -> None:
+        """Wait for every worker to HALT before anything reads their results."""
+        for idx, worker in enumerate(self._sched.workers, start=1):
+            worker.wait_queue(timeout)
+            if worker.is_queue_busy():
+                raise TimeoutError(f"engine {idx} did not halt within {timeout}s")
+
+    def _mc_row_regs(self) -> list[int]:
+        """One row-count GPR per engine, allocated right after begin_program() (which
+        resets the workers' register counters). The primary's comes from this class's
+        allocator (regs 1-4 are its fixed preamble regs)."""
+        return [self.alloc_isa_reg()] + [w.alloc_isa_reg() for w in self._sched.workers]
+
+    def _ensure_decode_shards(self) -> None:
+        """Copy every engine's output-column block of the IF4 decode projections and the
+        LM head into its private window (card -> host -> card, once per process).
+
+        Column blocks of an [N, K] weight are contiguous row blocks of B and of its
+        [N, K/64] scale blob, so nothing is repacked. All IF4 layers of one projection
+        go in one stacked shard (layer stride = the shard's own size). The bf16 last
+        layer (QWEN3_L27_BF16) is not sharded: its decode matmuls stay on the primary.
+        k/v (N = 1024, 16 blocks) and the rest split over every engine."""
+        if self._dec_src is not None:
+            return
+        sched = self._sched
+        d, q, kv, f = (self.vector_length, self.head_dim * self.group_size,
+                       self.head_dim, self.mlp_elements)
+        layers = self.LAYER_SIZE - (1 if self._last_layer_bf16_addrs else 0)
+        stride = self.weight_defs["LAYER_WEIGHT_SIZE"]
+        t0 = time.perf_counter()
+        src = {}
+        for proj, K, N in (("q", d, q), ("k", d, kv), ("v", d, kv), ("o", q, d),
+                           ("gate", d, f), ("up", d, f), ("down", f, d)):
+            b = self._matmul_b_kwargs(0, proj)
+            assert b.get("is_B_quantized"), f"{proj}: layer 0 is expected to be IF4"
+            sw = sched.shard_quantized_weight(
+                name=f"dec_{proj}", main_weight_addr=b["B_DRAM_ADDR"],
+                main_scale_addr=b["SCALE_DRAM_ADDR"], K=K, N=N, layers=layers,
+                main_layer_stride=stride, data_type=TYPE.IF4,
+                max_engines=min(sched.num_engines, max_shards(N)), verbose=False)
+            for li in range(layers):
+                src[b["B_DRAM_ADDR"] + li * stride] = (sw, li)
+        self._dec_lm_shard = sched.shard_quantized_weight(
+            name="dec_lm_head", main_weight_addr=self.DRAM_ADDR_LM_HEAD_QUANT,
+            main_scale_addr=self.DRAM_ADDR_LM_HEAD_SCALE, K=d, N=self.EMBEDDING_ELEMENTS,
+            layers=1, main_layer_stride=0, data_type=TYPE.IF4, verbose=False)
+        assert len(self._dec_lm_shard.shards) == sched.num_engines
+        self._dec_src = src
+        _original_print(f"  [engines] decode weights column-sharded in {time.perf_counter() - t0:.1f}s; "
+                        f"private weight arenas: "
+                        + ", ".join(f"{u / 2**20:.0f}" for u in sched.private_usage()) + " MiB")
+
+    def _mc_op(self, sw, layer: int, K: int, A: int, OUT: int, extras: dict):
+        """(shard, emit) for one column-sharded M = 1 projection: each engine writes its
+        column block of OUT; an N-broadcast bias is sliced at the same offset. K <= 8192
+        uses the fused quantized_matmat_core like single-engine; a larger K (4B down) the
+        dequantizing matmat_mul_core, also like single-engine, with each engine's own
+        M = 1 register."""
+        kw = {k: v for k, v in extras.items() if k != "gpr_M_reg"}
+
+        def emit(eng, sh, e):
+            c = dict(kw)
+            if c.get("C_DRAM_ADDR") is not None:
+                c["C_DRAM_ADDR"] += sh.col_offset * 2
+            b = sh.weight_addr + layer * sh.layer_stride
+            sc = sh.scale_addr + layer * sh.scale_layer_stride
+            out = OUT + sh.col_offset * 2
+            if K <= SCALE_BRAM_ELEMENTS:
+                eng.quantized_matmat_core(M=1, K=K, N=sh.cols, A_DRAM_ADDR=A, B_DRAM_ADDR=b,
+                                          OUTPUT_DRAM_ADDR=out, SCALE_DRAM_ADDR=sc,
+                                          data_type=TYPE.IF4, **c)
+            else:
+                eng.matmat_mul_core(M=1, K=K, N=sh.cols, A_DRAM_ADDR=A, B_DRAM_ADDR=b,
+                                    OUTPUT_DRAM_ADDR=out, SCALE_DRAM_ADDR=sc, is_B_quantized=True,
+                                    data_type=TYPE.IF4, gpr_M_reg=self._mc_ones[e], **c)
+        return sw, emit
+
+    def _mc_round(self, ops) -> None:
+        """One rendezvous round of column-sharded decode projections. Every worker runs
+        every round, with or without a block in it."""
+        sched = self._sched
+        sched.release()
+        for e, eng in enumerate(sched.engines):
+            if e:
+                sched.begin_worker_round(e)
+            for sw, emit in ops:
+                sh = sw.shard_or_none(e)
+                if sh is not None:
+                    emit(eng, sh, e)
+            if e:
+                sched.end_worker_round(e)
+        sched.join()
+
+    def _mc_group_begin(self) -> None:
+        """Decode: defer the following sharded projections (same input, independent
+        outputs) into ONE round. No-op on one engine."""
+        if self._sched is not None:
+            self._mc_pending = []
+
+    def _mc_group_end(self) -> None:
+        if self._sched is not None:
+            ops, self._mc_pending = self._mc_pending, None
+            if ops:
+                self._mc_round(ops)
 
     def _load_rope_host(self, rope_theta: float | None = None) -> None:
         """Generate per-head RoPE (cos, cos, -sin, sin) on host and write to DRAM.
@@ -829,7 +1099,7 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
 
         print(f"    Allocate tensor dram end at DRAM address: 0x{self.get_tensor_dram_addr():X}, usage: {self.get_tensor_dram_usage()} bytes")
 
-    def _emit_prefill_program(self, seq_len: int, layer_size: int) -> int:
+    def _emit_prefill_program(self, seq_len: int, layer_size: int, sched=None) -> int:
         """Emit ONE seq_len-agnostic prefill program (no capture-session boundary).
 
         Caller wraps this in start_capture()/stop_capture(). The emitted program
@@ -863,6 +1133,15 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
         # accumulate across consecutive layers. (Also done in compile_instructions
         # but defensively reset here too.)
         self._isa_reg_counter = 5
+        if sched is not None:
+            # MULTI-ENGINE: compiled for exactly seq_len rows (the row split is static).
+            if seq_len < sched.num_engines:
+                raise ValueError(f"prefill of {seq_len} rows cannot give each of "
+                                 f"{sched.num_engines} engines a row; use fewer engines")
+            m_regs = self._mc_row_regs()
+            vlb = self.vector_length * bpe
+            mlpb = self.mlp_elements * bpe
+            qb = hd * qpkv * bpe
 
         # Attention is now inline per (layer, kv_head): no shared subroutine, no
         # return-address register, no jump patching.
@@ -887,21 +1166,49 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
                     template_seq_len=seq_len,
                 )
 
-            # Pre-norm (input_layernorm) — M=seq_len rows at runtime via gpr_seq_len
-            total_flops += (self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
-                              OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off,
-                              gpr_M_reg=self.gpr_seq_len) or 0)
+            if sched is not None:
+                # MULTI-ENGINE: pre-norm + q/k/v over this engine's rows. Weights are
+                # shared (no row offset); every activation takes the row offset.
+                acc = [0]
 
-            # Q, K, V projections — M=seq_len rows at runtime
-            total_flops += (self.matmat_mul_core(M=seq_len, K=self.vector_length, N=hd * qpkv,
-                A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, OUTPUT_DRAM_ADDR=self.LAYER0_Q_DRAM,
-                gpr_M_reg=self.gpr_seq_len, **self._matmul_b_kwargs(layer_idx, "q")) or 0)
-            total_flops += (self.matmat_mul_core(M=seq_len, K=self.vector_length, N=hd,
-                A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, OUTPUT_DRAM_ADDR=self.LAYER0_K_DRAM,
-                gpr_M_reg=self.gpr_seq_len, **self._matmul_b_kwargs(layer_idx, "k")) or 0)
-            total_flops += (self.matmat_mul_core(M=seq_len, K=self.vector_length, N=hd,
-                A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, OUTPUT_DRAM_ADDR=self.LAYER0_V_PROJ_TEMP,
-                gpr_M_reg=self.gpr_seq_len, **self._matmul_b_kwargs(layer_idx, "v")) or 0)
+                def _qkv(ctx, layer_idx=layer_idx, layer_off=layer_off, acc=acc):
+                    eng, m = ctx.unsafe_ue, m_regs[ctx.engine_idx]
+                    eng.generate_instruction_add_set(m, ctx.rows)
+                    r = ctx.rows_addr
+                    a_norm = r(self.LAYER0_PRE_NORM_DRAM, vlb)
+                    acc[0] += eng.rms_norm_core_dram(M=ctx.rows, N=self.vector_length,
+                        A_DRAM_ADDR=r(self.LAYER0_INPUT_DRAM, vlb), OUTPUT_DRAM_ADDR=a_norm,
+                        GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off,
+                        gpr_M_reg=m) or 0
+                    acc[0] += eng.matmat_mul_core(M=ctx.rows, K=self.vector_length, N=hd * qpkv,
+                        A_DRAM_ADDR=a_norm, OUTPUT_DRAM_ADDR=r(self.LAYER0_Q_DRAM, qb),
+                        gpr_M_reg=m, **self._matmul_b_kwargs(layer_idx, "q")) or 0
+                    acc[0] += eng.matmat_mul_core(M=ctx.rows, K=self.vector_length, N=hd,
+                        A_DRAM_ADDR=a_norm, OUTPUT_DRAM_ADDR=r(self.LAYER0_K_DRAM, self.k_size),
+                        gpr_M_reg=m, **self._matmul_b_kwargs(layer_idx, "k")) or 0
+                    acc[0] += eng.matmat_mul_core(M=ctx.rows, K=self.vector_length, N=hd,
+                        A_DRAM_ADDR=a_norm, OUTPUT_DRAM_ADDR=r(self.LAYER0_V_PROJ_TEMP, self.k_size),
+                        gpr_M_reg=m, **self._matmul_b_kwargs(layer_idx, "v")) or 0
+
+                # join: the QK norms, RoPE and the scatters on the primary read every row.
+                sched.sharded_region(seq_len, _qkv, join=True)
+                total_flops += acc[0]
+            else:
+                # Pre-norm (input_layernorm) — M=seq_len rows at runtime via gpr_seq_len
+                total_flops += (self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
+                                  OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off,
+                                  gpr_M_reg=self.gpr_seq_len) or 0)
+
+                # Q, K, V projections — M=seq_len rows at runtime
+                total_flops += (self.matmat_mul_core(M=seq_len, K=self.vector_length, N=hd * qpkv,
+                    A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, OUTPUT_DRAM_ADDR=self.LAYER0_Q_DRAM,
+                    gpr_M_reg=self.gpr_seq_len, **self._matmul_b_kwargs(layer_idx, "q")) or 0)
+                total_flops += (self.matmat_mul_core(M=seq_len, K=self.vector_length, N=hd,
+                    A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, OUTPUT_DRAM_ADDR=self.LAYER0_K_DRAM,
+                    gpr_M_reg=self.gpr_seq_len, **self._matmul_b_kwargs(layer_idx, "k")) or 0)
+                total_flops += (self.matmat_mul_core(M=seq_len, K=self.vector_length, N=hd,
+                    A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, OUTPUT_DRAM_ADDR=self.LAYER0_V_PROJ_TEMP,
+                    gpr_M_reg=self.gpr_seq_len, **self._matmul_b_kwargs(layer_idx, "v")) or 0)
 
             # QK RMSNorm per head — M = seq_len * nkvh and M = seq_len * nkvh * qpkv.
             # Compute M for each into TMP_REG via reg_mul_imm(gpr_seq_len, multiplier).
@@ -1012,6 +1319,56 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
                     gpr_seq_len=self.gpr_seq_len,
                     template_seq_len=seq_len,
                 )
+
+            if sched is not None:
+                # MULTI-ENGINE: o_proj .. post-attn residual .. ffn norm .. gate/up .. down ..
+                # post-MLP residual, all row-local, over this engine's rows. The attention
+                # output it reads was assembled by the primary before the region opened.
+                acc = [0]
+
+                def _post(ctx, layer_idx=layer_idx, layer_off=layer_off, acc=acc):
+                    eng, m = ctx.unsafe_ue, m_regs[ctx.engine_idx]
+                    eng.generate_instruction_add_set(m, ctx.rows)
+                    r = ctx.rows_addr
+                    acc[0] += eng.matmat_mul_core(M=ctx.rows, K=hd * qpkv, N=self.vector_length,
+                        A_DRAM_ADDR=r(self.LAYER0_FLASH_OUTPUT_DRAM, qb),
+                        OUTPUT_DRAM_ADDR=r(self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, vlb),
+                        gpr_M_reg=m, **self._matmul_b_kwargs(layer_idx, "o")) or 0
+                    eng.eltwise_core_dram(M=ctx.rows, N=self.vector_length,
+                        dram_a=r(self.LAYER0_INPUT_DRAM, vlb), dram_b=r(self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, vlb),
+                        dram_out=r(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, vlb),
+                        mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m)
+                    acc[0] += eng.rms_norm_core_dram(M=ctx.rows, N=self.vector_length,
+                        A_DRAM_ADDR=r(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, vlb),
+                        OUTPUT_DRAM_ADDR=r(self.LAYER0_PRE_MLP_NORM_DRAM, vlb),
+                        GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off,
+                        gpr_M_reg=m) or 0
+                    acc[0] += eng.matmat_mul_core(M=ctx.rows, K=self.vector_length, N=self.mlp_elements,
+                        A_DRAM_ADDR=r(self.LAYER0_PRE_MLP_NORM_DRAM, vlb),
+                        OUTPUT_DRAM_ADDR=r(self.LAYER0_MLP_GATE_DRAM, mlpb), silu_enable=True,
+                        gpr_M_reg=m, **self._matmul_b_kwargs(layer_idx, "gate")) or 0
+                    acc[0] += eng.matmat_mul_core(M=ctx.rows, K=self.vector_length, N=self.mlp_elements,
+                        A_DRAM_ADDR=r(self.LAYER0_PRE_MLP_NORM_DRAM, vlb),
+                        OUTPUT_DRAM_ADDR=r(self.LAYER0_MLP_UP_DRAM, mlpb),
+                        gpr_M_reg=m, **self._matmul_b_kwargs(layer_idx, "up")) or 0
+                    eng.eltwise_core_dram(M=ctx.rows, N=self.mlp_elements,
+                        dram_a=r(self.LAYER0_MLP_GATE_DRAM, mlpb), dram_b=r(self.LAYER0_MLP_UP_DRAM, mlpb),
+                        dram_out=r(self.LAYER0_MLP_MULT_DRAM, mlpb),
+                        mode=UE_MODE.ELTWISE_MUL, gpr_M_reg=m)
+                    acc[0] += eng.matmat_mul_core(M=ctx.rows, K=self.mlp_elements, N=self.vector_length,
+                        A_DRAM_ADDR=r(self.LAYER0_MLP_MULT_DRAM, mlpb),
+                        OUTPUT_DRAM_ADDR=r(self.LAYER0_MLP_DOWN_DRAM, vlb),
+                        gpr_M_reg=m, **self._matmul_b_kwargs(layer_idx, "down")) or 0
+                    eng.eltwise_core_dram(M=ctx.rows, N=self.vector_length,
+                        dram_a=r(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, vlb), dram_b=r(self.LAYER0_MLP_DOWN_DRAM, vlb),
+                        dram_out=r(self.LAYER0_OUTPUT_DRAM, vlb),
+                        mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m)
+
+                # join: the next layer's input copy (primary) reads every row, and this
+                # layer's buffers are rewritten by the next layer (write-after-read).
+                sched.sharded_region(seq_len, _post, join=True)
+                total_flops += acc[0]
+                continue
 
             # o_proj
             total_flops += (self.matmat_mul_core(M=seq_len, K=hd * qpkv, N=self.vector_length,
@@ -1148,9 +1505,16 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
 
         # Execute from the preamble — it jumps into the cached prefill, which halts.
         # Device latency counter of the prefill program, kept for the TEST_RESULT line.
+        if self._sched is not None:
+            if actual_seq_len != self._prefill_mc_seq_len:
+                raise ValueError(f"the multi-engine prefill was compiled for "
+                                 f"{self._prefill_mc_seq_len} rows, this prompt has {actual_seq_len}")
+            self._mc_start_workers(self._prefill_worker_addrs)   # workers before the primary
         self._report_prefill_hw_us, _ = self.program_execute(preamble_addr, timeout=120.0, flops=gflops)
+        if self._sched is not None:
+            self._mc_wait_workers(120.0)
 
-    def _emit_decoder_program(self, layer_size: int) -> int:
+    def _emit_decoder_program(self, layer_size: int, sched=None) -> int:
         """Emit ONE decode-position-agnostic decoder program.
 
         Caller wraps this in start_capture()/stop_capture(). The emitted program
@@ -1190,6 +1554,14 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
         gpr_one          = self.alloc_isa_reg()
         gpr_rope_cos_abs = self.alloc_isa_reg()
         self.generate_instruction_add_set(gpr_one, 1)
+        if sched is not None:
+            # Each engine's own M = 1 register (dequantizing matmat_mul_core for K > 8192),
+            # allocated after begin_program(), which reset the workers' counters.
+            self._mc_ones = [gpr_one]
+            for w in sched.workers:
+                r = w.alloc_isa_reg()
+                w.generate_instruction_add_set(r, 1)
+                self._mc_ones.append(r)
         # gpr_rope_cos_abs = ROPE_LOCAL_BASE + gpr_seq_len * rope_row_bytes (word address)
         self.generate_instruction_reg_mul_imm(
             gpr_rope_cos_abs, self.gpr_seq_len, ue_35bit_addr_shifter(rope_row_bytes))
@@ -1210,6 +1582,7 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
                           gpr_M_reg=gpr_one) or 0)
 
             # Q, K, V projections — fused for IF4 layers, unfused for L35 bf16 (see Trick 7).
+            self._mc_group_begin()      # one round on --engines > 1; no-op on one
             total_flops += self._decode_matmul(layer_idx, "q",
                 M=1, K=self.vector_length, N=hd * qpkv,
                 A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, OUTPUT_DRAM_ADDR=self.LAYER0_Q_DRAM,
@@ -1222,6 +1595,7 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
                 M=1, K=self.vector_length, N=hd,
                 A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, OUTPUT_DRAM_ADDR=self.LAYER0_V_PROJ_TEMP,
                 gpr_M_reg=gpr_one)
+            self._mc_group_end()
 
             # QK RMSNorm: M is a compile-time constant (nkvh for K, nkvh*qpkv for Q).
             # Pass static M; no gpr_M_reg needed.
@@ -1321,6 +1695,7 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
                           gpr_M_reg=gpr_one) or 0)
 
             # MLP: SwiGLU
+            self._mc_group_begin()      # one round on --engines > 1; no-op on one
             total_flops += self._decode_matmul(layer_idx, "gate",
                 M=1, K=self.vector_length, N=self.mlp_elements,
                 A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_GATE_DRAM,
@@ -1329,6 +1704,7 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
                 M=1, K=self.vector_length, N=self.mlp_elements,
                 A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_UP_DRAM,
                 gpr_M_reg=gpr_one)
+            self._mc_group_end()
 
             # gate x up (M=1: mlp_elements fits in SRAM in one shot)
             self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_GATE_DRAM, sram_address=0x10000, element_size=self.mlp_elements)
@@ -1358,12 +1734,21 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
             # write_back_disable=True: greedy/argmax needs no 304 KB LOGITS_DRAM writeback
             # (no host logit readback at all). The bias buffer is zero pre-gate / in
             # --pure-greedy, so the same bin serves plain greedy and penalty.
-            total_flops += (self.matmat_mul_core(M=1, K=self.vector_length, N=self.EMBEDDING_ELEMENTS,
-                A_DRAM_ADDR=self.OUTPUT_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LM_HEAD_QUANT, OUTPUT_DRAM_ADDR=self.LOGITS_DRAM,
-                is_B_quantized=True, data_type=TYPE.IF4,
-                SCALE_DRAM_ADDR=self.DRAM_ADDR_LM_HEAD_SCALE, gpr_M_reg=gpr_one,
-                C_DRAM_ADDR=self.PENALTY_BIAS_DRAM, bias_mode="broadcast_N",
-                write_back_disable=True) or 0)
+            if sched is not None:
+                # Column-sharded LM head: each engine's argmax register indexes ITS block,
+                # so the logits are written back for the host's global_argmax compare.
+                self._mc_round([self._mc_op(
+                    self._dec_lm_shard, 0, self.vector_length, self.OUTPUT_NORM_DRAM, self.LOGITS_DRAM,
+                    dict(C_DRAM_ADDR=self.PENALTY_BIAS_DRAM, bias_mode="broadcast_N",
+                         write_back_disable=False))])
+                total_flops += 2 * self.vector_length * self.EMBEDDING_ELEMENTS
+            else:
+                total_flops += (self.matmat_mul_core(M=1, K=self.vector_length, N=self.EMBEDDING_ELEMENTS,
+                    A_DRAM_ADDR=self.OUTPUT_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LM_HEAD_QUANT, OUTPUT_DRAM_ADDR=self.LOGITS_DRAM,
+                    is_B_quantized=True, data_type=TYPE.IF4,
+                    SCALE_DRAM_ADDR=self.DRAM_ADDR_LM_HEAD_SCALE, gpr_M_reg=gpr_one,
+                    C_DRAM_ADDR=self.PENALTY_BIAS_DRAM, bias_mode="broadcast_N",
+                    write_back_disable=True) or 0)
 
         # Advance gpr_seq_len for next decode step (matches gemma3 convention).
         # Host preamble primes only gpr_aligned_seq_len between steps; gpr_seq_len carries
@@ -1375,7 +1760,8 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
         self.generate_instruction_halt()
         return total_flops
 
-    def compile_instructions(self, layer_size: int | None = None, run_from_bin: bool = False) -> dict:
+    def compile_instructions(self, layer_size: int | None = None, run_from_bin: bool = False,
+                             seq_len: int | None = None) -> dict:
         """Compile a UNIFIED single-bin instruction image: ONE prefill program
         + ONE decoder program in one capture session. Writes
         ``programs.bin`` + matching ``programs.json`` meta to disk.
@@ -1402,6 +1788,11 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
         """
         if layer_size is None:
             layer_size = self.LAYER_SIZE
+        if self._sched is not None:
+            if run_from_bin:
+                sys.exit("ERROR: --run-from-bin replays single-engine programs only; "
+                         f"it cannot run at --engines {self.num_engines}.")
+            return self._compile_instructions_mc(layer_size, seq_len)
 
         paths_cfg = self._cfg.get("paths", {})
         bin_rel  = paths_cfg.get("instruction_bin",  "qwen3_4b_bin/programs.bin")
@@ -1427,6 +1818,9 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
                          "run without --run-from-bin to compile it.")
             with open(meta_path, "r") as f:
                 meta = json.load(f)
+            if meta.get("num_engines", 1) != 1:
+                sys.exit(f"ERROR: --run-from-bin: {bin_path} is a {meta['num_engines']}-engine image; "
+                         "run without --run-from-bin to compile it.")
             if meta.get("lm_head_sig") == lm_head_sig:
                 print(f"compile_instructions: cache hit, skipping compile ({bin_path}).")
                 return meta
@@ -1490,6 +1884,7 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
             "decoder_program_size":         decoder_program_size,
             "decoder_total_flops":          decoder_flops,
             "lm_head_sig":                  lm_head_sig,
+            "num_engines":                  1,
         }
         with open(bin_path, "wb") as f:
             f.write(all_bytes)
@@ -1499,6 +1894,68 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
               f"prefill {prefill_program_size} B + decoder {decoder_program_size} B)")
         self.clear_capture_buffer()
         return meta
+
+    def _compile_instructions_mc(self, layer_size: int, seq_len: int | None) -> dict:
+        """--engines > 1: the prefill program for exactly `seq_len` rows and the decoder,
+        each with its worker programs, written straight to program DRAM. No program
+        image is written to disk: its rendezvous rounds only work with the worker
+        programs, which live in the private windows."""
+        if seq_len is None or not 1 <= seq_len <= self.PREFILL_MAX_SEQ_LEN:
+            raise ValueError(f"multi-engine prefill is compiled for the prompt's length: "
+                             f"pass 1 <= seq_len <= {self.PREFILL_MAX_SEQ_LEN}, got {seq_len}")
+        self._ensure_decode_shards()
+        sched = self._sched
+        global _SILENT_MODE
+        _SILENT_MODE = True
+        self.clear_inst_id()
+        self.start_capture()
+        instruction_base_addr = self.get_program_dram_addr()
+        try:
+            _original_print(f"  Compiling prefill ({seq_len} rows over {self.num_engines} engines, "
+                            f"{layer_size} layers)...")
+            sched.begin_program()
+            c0 = self.capture_count
+            prefill_flops = self._emit_prefill_program(seq_len=seq_len, layer_size=layer_size, sched=sched)
+            prefill_program_size = (self.capture_count - c0) * 32
+            self._prefill_worker_addrs = self._mc_finalize("prefill")
+            _original_print(f"  Compiling decoder ({layer_size} layers, {self.num_engines} engines)...")
+            sched.begin_program()
+            c1 = self.capture_count
+            decoder_flops = self._emit_decoder_program(layer_size=layer_size, sched=sched)
+            decoder_program_size = (self.capture_count - c1) * 32
+            self._decoder_worker_addrs = self._mc_finalize("decode")
+            self.stop_capture()
+        except BaseException:
+            sched.abort_program()
+            if self.is_capture_on:
+                self.stop_capture()
+            self.clear_capture_buffer()
+            raise
+        finally:
+            _SILENT_MODE = False
+        size = self.get_capture_instruction_size_bytes()
+        self.write_captured_instructions_to_dram(instruction_base_addr)
+        self.allocate_program_dram(size)
+        self.clear_capture_buffer()
+        end = self.get_program_dram_addr()
+        assert end <= self.DRAM_END, f"program end 0x{end:X} is past the model map end 0x{self.DRAM_END:X}"
+        self._prefill_mc_seq_len = seq_len
+        print(f"Instructions written to program DRAM 0x{instruction_base_addr:X} ({size} bytes; "
+              f"prefill {prefill_program_size} B + decoder {decoder_program_size} B, primary)")
+        return {
+            "instruction_base_addr":        f"0x{instruction_base_addr:X}",
+            "instruction_total_size":       size,
+            "prefill_template_seq_len":     seq_len,
+            "prefill_program_start_addr":   f"0x{instruction_base_addr:X}",
+            "prefill_program_size":         prefill_program_size,
+            "prefill_template_flops":       prefill_flops,
+            "decoder_program_start_addr":   f"0x{instruction_base_addr + prefill_program_size:X}",
+            "decoder_program_size":         decoder_program_size,
+            "decoder_total_flops":          decoder_flops,
+            "lm_head_sig":                  "penalty_bias_argmax",
+            "num_engines":                  self.num_engines,
+            "in_dram":                      True,
+        }
 
     def run_decoder(self, decoder_program_addr: int, preamble_addr: int,
                     token_id: int, gflops_per_token: int | None = None) -> dict:
@@ -1610,11 +2067,18 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
             if _fpga_penalty and (len(self._generated_tokens) - _prompt_len) > _greedy_until:
                 self._write_penalty_bias(self._generated_tokens)
 
+            if self._sched is not None:
+                self._mc_start_workers(self._decoder_worker_addrs)   # workers before the primary
             _step_hw_us, _ = self.program_execute(preamble_addr, timeout=10.0, flops=gflops_per_token)
+            if self._sched is not None:
+                self._mc_wait_workers(10.0)
             self._report_decode_lats_us.append(_step_hw_us)
             # Read the HW argmax register — the LM-head matmul already added the penalty bias
             # on chip, so this is the penalized (or pure-greedy) token. No host logit readback.
-            token_id = self.get_arg_max_index()
+            # Sharded LM head: each engine's argmax is local to its column block; compare
+            # the N candidates' (logit + bias) values read back from LOGITS_DRAM.
+            token_id = (self._sched.global_argmax(self._dec_lm_shard, self.LOGITS_DRAM)
+                        if self._sched is not None else self.get_arg_max_index())
             self._generated_tokens.append(token_id)
             token_char = self.tokenizer.decode([token_id])
             _SILENT_MODE = False
@@ -1668,6 +2132,10 @@ def main():
     parser.add_argument('--run-from-bin', action='store_true',
                         help='Skip compiling and load the cached program image; error if it is missing '
                              'or does not match. Default: recompile every run.')
+    parser.add_argument("--engines", default="1",
+                        help="engines to run on: N or 'max' (every engine HW_INFO reports). Default 1 = "
+                             "the original single-engine programs. N > 1 row-shards prefill and "
+                             "column-shards the decode projections + LM head")
     args = parser.parse_args()
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -1685,8 +2153,15 @@ def main():
     DMA_DEVICE_C2H = user_dma_core.DMA_DEVICE_C2H
     DMA_DEVICE_USER = user_dma_core.DMA_DEVICE_USER
     user_dma_core.configure_clock_from_hardware()
+    engines = _resolve_engines(args.engines, is_efinix=(args.device == "efinix"))
+    if engines > 1 and args.run_from_bin:
+        sys.exit(f"ERROR: --run-from-bin replays single-engine programs only; no worker programs "
+                 f"are saved, so it cannot run at --engines {engines} (drop one of the two).")
+    if engines > 1:
+        reset_engine_queues(engines)            # clear queues a previous run left busy
+        _original_print(f"  engines: {engines} of {user_dma_core.ANDROMEDA_CORE_COUNT}")
 
-    ue = Qwen3_4b_UnifiedEngine(script_dir=script_dir, weights_bin=weights_bin_rel)
+    ue = Qwen3_4b_UnifiedEngine(script_dir=script_dir, weights_bin=weights_bin_rel, num_engines=engines)
     ue.max_new_tokens = args.max_new_tokens
     cfg = _load_config(script_dir)
     # Always tokenize via apply_chat_template — no hardcoded ids in the config.
@@ -1718,13 +2193,14 @@ def main():
 
     print(f"\n--- Compiling unified instruction bin (1 prefill + 1 decoder, dynamic PBI) ---")
     timer = time.perf_counter()
-    inst_meta = ue.compile_instructions(run_from_bin=args.run_from_bin)
+    inst_meta = ue.compile_instructions(run_from_bin=args.run_from_bin, seq_len=len(prefill_seq) - 1)
     print(f"  compile_instructions done in {time.perf_counter() - timer:.2f}s")
 
     paths_cfg = cfg.get("paths", {})
     inst_bin_path = os.path.join(script_dir, paths_cfg.get("instruction_bin",
                                   "qwen3_4b_bin/programs.bin"))
-    base_addr, _ = ue.load_program_instructions_from_file(inst_bin_path)
+    if not inst_meta.get("in_dram"):            # --engines > 1 compiles straight into DRAM
+        base_addr, _ = ue.load_program_instructions_from_file(inst_bin_path)
     # Reserve a slot AFTER the loaded bin for the runtime preamble. Prefill preamble
     # is 4 instructions (3 ADD_SET + JUMP_ABS) = 128 B; decode preamble is 2 instructions
     # (ADD_SET gpr_aligned_seq_len + JUMP_ABS) and overwrites the same slot.
@@ -1777,11 +2253,16 @@ def main():
         "prefill_hw_ms": _pf_hw_us / 1e3 if _pf_hw_us is not None else None,
         "decode_first_hw_ms": _dec_lats_us[0] / 1e3 if _dec_lats_us else None,
         "decode_avg_hw_ms": _dec_hw_us / len(_dec_lats_us) / 1e3 if _dec_lats_us else None,
-        "dram_weight_regions": _weight_dram_no_rope(ue),
+        # + on --engines > 1 the decode shards in the private windows (each engine's
+        # contiguous block from its window base; includes the workers' constant blocks)
+        "dram_weight_regions": _weight_dram_no_rope(ue) + (
+            [[int(_r.weight_base), int(_r.weight_base + _u)]
+             for _r, _u in zip(ue.mc_arena.regions, ue.mc_arena.usage()) if _u]
+            if ue.mc_arena is not None else []),
         # decode_first_tok_s: HW-latency rate of the first decode step;
         # decode_avg_tok_s: wall-clock average over the loop (the "speed:" printed above).
         **_shared_report(
-            user_prompt, 1,
+            user_prompt, ue.num_engines,
             [("prefill", _pf_hw_us / 1e6 if _pf_hw_us is not None else None, gflops_prefill / 1e9),
              ("decode", _dec_hw_us / 1e6,
               sum(_decode_flops(ue, inst_meta, actual_seq_len + 1, len(_dec_lats_us), pre_scaled=False)) / 1e9)],
