@@ -1197,16 +1197,32 @@ def _flag_ops(program: bytes) -> list[tuple[int, int]]:
     return result
 
 
-def _require_terminal_halt(program: bytes, name: str) -> None:
-    types = _instruction_types(program)
+def _terminal_halt_index(types: list[int], name: str) -> int:
+    """Index of the program's terminal HALT.
+
+    The dynamic matmul kernel traps invalid runtime dimensions with a HALT that a
+    conditional forward jump skips (``_emit_forward_skip_jz`` then
+    ``generate_instruction_halt`` in ``matmat_mul_core_dynamic``), so a program may hold
+    several HALT instructions. Exactly one may be reached on the valid path: the last,
+    followed only by NOPs. Every earlier one must sit directly behind its guarding jump.
+    """
     halts = [index for index, value in enumerate(types)
              if value == user_dma_core.INSTRUCTION_HALT]
-    if len(halts) != 1:
+    if not halts:
         raise RuntimeError(f"{name} must contain exactly one HALT")
+    for trap in halts[:-1]:
+        if trap == 0 or types[trap - 1] != user_dma_core.INSTRUCTION_JUMP:
+            raise RuntimeError(f"{name} must contain exactly one HALT")
+    if any(value != user_dma_core.INSTRUCTION_NOP for value in types[halts[-1] + 1:]):
+        raise RuntimeError(f"{name} HALT is not terminal")
+    return halts[-1]
+
+
+def _require_terminal_halt(program: bytes, name: str) -> None:
+    types = _instruction_types(program)
     if user_dma_core.INSTRUCTION_SWI in types:
         raise RuntimeError(f"{name} must not contain SWI boundaries")
-    if any(value != user_dma_core.INSTRUCTION_NOP for value in types[halts[0] + 1:]):
-        raise RuntimeError(f"{name} HALT is not terminal")
+    _terminal_halt_index(types, name)
 
 
 def validate_engine_programs(multi, primary_program: bytes,
@@ -1393,16 +1409,9 @@ def validate_precompiled_hardware(payload: dict,
     if hardware["program_sha256"] != hashlib.sha256(program).hexdigest():
         raise RuntimeError("YOLO whole-graph program digest does not match")
     instruction_types = _instruction_types(program)
-    halt_positions = [index for index, value in enumerate(instruction_types)
-                      if value == user_dma_core.INSTRUCTION_HALT]
-    if len(halt_positions) != 1:
-        raise RuntimeError("YOLO whole-graph program must contain exactly one HALT")
     if user_dma_core.INSTRUCTION_SWI in instruction_types:
         raise RuntimeError("YOLO whole-graph program must not contain SWI boundaries")
-    halt = halt_positions[0]
-    if any(value != user_dma_core.INSTRUCTION_NOP
-           for value in instruction_types[halt + 1:]):
-        raise RuntimeError("YOLO whole-graph HALT is not terminal")
+    halt = _terminal_halt_index(instruction_types, "YOLO whole-graph program")
     _scan_queue_configs(program, 0, len(program))
     decoded = decode_precompiled_program(hardware)
     jump_issues = user_dma_core.check_isa_jumps(
