@@ -14,6 +14,7 @@ Usage:
   python swin_test.py --image path/to/image.jpg
   python swin_test.py --dev xdma0 [--device kintex7] [--cycle 5.15]
   python swin_test.py --run-from-bin   # reuse swin_bin/params.bin + programs.bin
+  python swin_test.py --engines 8      # shard over 8 engines (N or max; no swin_bin/ image written)
 
 Every run repacks params from weights_swin_hf.bin and recompiles, then dumps
 swin_bin/params.bin + programs.bin (params carry the layout the program embeds, so
@@ -54,6 +55,7 @@ def quiet_print(*args, **kwargs):
 builtins.print = quiet_print
 
 import nn_lib
+from multi_engine_shard import MultiEngineScheduler, PrivateArena, model_multicore_layout
 import user_dma_core
 from user_dma_core import (
     DMA_DEVICE_H2C, DMA_DEVICE_C2H, DRAM_INSTRUCTION_ADDR, TYPE,
@@ -98,8 +100,12 @@ def bf16_patching_core(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR
                        weight_dram_addrs: list[int],
                        C: int = 3, H: int = 384, W: int = 384,
                        patch_h: int = 4, patch_w: int = 4,
-                       K: int = 768, N: int = 192) -> int:
+                       K: int = 768, N: int = 192,
+                       row_range: tuple[int, int] | None = None) -> int:
     """BF16 patching core: extract patches from CHW image and project with bf16 weights.
+
+    ``row_range=(r0, r1)`` emits only patch rows r0..r1-1 (one engine's share); the
+    default is every patch row, exactly as before.
 
     Same gather logic as patching_core but uses bf16 dot product (weight in URAM_B)
     instead of quantized dot product (weight streamed from DRAM).
@@ -140,11 +146,13 @@ def bf16_patching_core(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR
 
     input_bytes_per_uram_row = UE_VECTOR_SIZE * bytes_per_element  # 128 bytes
     output_row_uram_addr = URAM_HALFWAY_ADDR
-    batch_output_dram_addr = OUTPUT_DRAM_ADDR
+    r0, r1 = (0, n_patches_h) if row_range is None else row_range
+    batch_output_dram_addr = (OUTPUT_DRAM_ADDR
+                              + r0 * n_groups_w * patches_per_group * N * bytes_per_element)
 
     total_flops = 0
 
-    for p_i in range(n_patches_h):
+    for p_i in range(r0, r1):
         for p_j in range(n_groups_w):
             # Gather: load C*patch_h URAM_A rows from image
             patch_offset_bytes = (p_i * patch_h * W + p_j * patches_per_group * patch_w) * bytes_per_element
@@ -196,13 +204,16 @@ def bf16_patching_core(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR
 
 
 def window_partition_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
-                          H: int, W: int, C: int, window_size: int) -> None:
+                          H: int, W: int, C: int, window_size: int,
+                          win_range: tuple[int, int] | None = None) -> None:
     """Rearrange (H, W, C) -> (num_windows, window_size*window_size, C) in DRAM.
 
     Each window is a contiguous (window_size*window_size, C) block in the output.
     Gathers rows from the spatial layout using strided DMA.
 
     Data layout assumption: input is row-major (H, W, C) in DRAM.
+    ``win_range=(w0, w1)`` emits only windows w0..w1-1 (row-major window index; one
+    engine's share); the default is every window, in the same order as before.
     """
     bytes_per_element = 2
     num_windows_h = H // window_size
@@ -212,34 +223,39 @@ def window_partition_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_A
     window_elements = window_size * window_size * C         # total elements per window
 
     row_elements = window_size * C          # elements in one window row
-    output_offset = 0
-    for wh in range(num_windows_h):
-        for ww in range(num_windows_w):
-            # Top-left corner of this window in input DRAM
-            window_src = INPUT_DRAM_ADDR + (wh * window_size * W + ww * window_size) * C * bytes_per_element
+    w0, w1 = (0, num_windows_h * num_windows_w) if win_range is None else win_range
+    output_offset = w0 * window_elements * bytes_per_element
+    for w_idx in range(w0, w1):
+        wh, ww = divmod(w_idx, num_windows_w)
+        # Top-left corner of this window in input DRAM
+        window_src = INPUT_DRAM_ADDR + (wh * window_size * W + ww * window_size) * C * bytes_per_element
 
-            # Read each window row individually into contiguous SRAM slots
-            for row in range(window_size):
-                row_src = window_src + row * input_row_stride
-                row_sram = row * row_elements * bytes_per_element
-                ue.accelerator_memory_to_sram(
-                    accelerator_dram_address=row_src,
-                    sram_address=row_sram,
-                    element_size=row_elements,
-                )
-            # Contiguous write to output
-            ue.sram_to_accelerator_memory(
-                sram_address=0x00000,
-                accelerator_dram_address=OUTPUT_DRAM_ADDR + output_offset,
-                element_size=window_elements,
+        # Read each window row individually into contiguous SRAM slots
+        for row in range(window_size):
+            row_src = window_src + row * input_row_stride
+            row_sram = row * row_elements * bytes_per_element
+            ue.accelerator_memory_to_sram(
+                accelerator_dram_address=row_src,
+                sram_address=row_sram,
+                element_size=row_elements,
             )
-            output_offset += window_elements * bytes_per_element
+        # Contiguous write to output
+        ue.sram_to_accelerator_memory(
+            sram_address=0x00000,
+            accelerator_dram_address=OUTPUT_DRAM_ADDR + output_offset,
+            element_size=window_elements,
+        )
+        output_offset += window_elements * bytes_per_element
+
+
 def window_reverse_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
-                        H: int, W: int, C: int, window_size: int) -> None:
+                        H: int, W: int, C: int, window_size: int,
+                        win_range: tuple[int, int] | None = None) -> None:
     """Rearrange (num_windows, window_size*window_size, C) -> (H, W, C) in DRAM.
 
     Inverse of window_partition_dram. Reads each window contiguously from input,
-    then strided-writes rows back to their spatial positions.
+    then strided-writes rows back to their spatial positions. ``win_range`` as in
+    window_partition_dram.
     """
     bytes_per_element = 2
     num_windows_h = H // window_size
@@ -249,30 +265,34 @@ def window_reverse_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADD
     window_elements = window_size * window_size * C
 
     row_elements = window_size * C
-    input_offset = 0
-    for wh in range(num_windows_h):
-        for ww in range(num_windows_w):
-            # Top-left corner of this window in output DRAM
-            window_dst = OUTPUT_DRAM_ADDR + (wh * window_size * W + ww * window_size) * C * bytes_per_element
+    w0, w1 = (0, num_windows_h * num_windows_w) if win_range is None else win_range
+    input_offset = w0 * window_elements * bytes_per_element
+    for w_idx in range(w0, w1):
+        wh, ww = divmod(w_idx, num_windows_w)
+        # Top-left corner of this window in output DRAM
+        window_dst = OUTPUT_DRAM_ADDR + (wh * window_size * W + ww * window_size) * C * bytes_per_element
 
-            # Contiguous read of full window from input
-            ue.accelerator_memory_to_sram(
-                accelerator_dram_address=INPUT_DRAM_ADDR + input_offset,
-                sram_address=0x00000,
-                element_size=window_elements,
+        # Contiguous read of full window from input
+        ue.accelerator_memory_to_sram(
+            accelerator_dram_address=INPUT_DRAM_ADDR + input_offset,
+            sram_address=0x00000,
+            element_size=window_elements,
+        )
+        # Write each window row individually to its spatial position
+        for row in range(window_size):
+            row_sram = row * row_elements * bytes_per_element
+            row_dst = window_dst + row * output_row_stride
+            ue.sram_to_accelerator_memory(
+                sram_address=row_sram,
+                accelerator_dram_address=row_dst,
+                element_size=row_elements,
             )
-            # Write each window row individually to its spatial position
-            for row in range(window_size):
-                row_sram = row * row_elements * bytes_per_element
-                row_dst = window_dst + row * output_row_stride
-                ue.sram_to_accelerator_memory(
-                    sram_address=row_sram,
-                    accelerator_dram_address=row_dst,
-                    element_size=row_elements,
-                )
-            input_offset += window_elements * bytes_per_element
+        input_offset += window_elements * bytes_per_element
+
+
 def cyclic_shift_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
-                      H: int, W: int, C: int, shift_h: int, shift_w: int) -> None:
+                      H: int, W: int, C: int, shift_h: int, shift_w: int,
+                      row_range: tuple[int, int] | None = None) -> None:
     """Cyclic shift (torch.roll) of (H, W, C) tensor in DRAM.
 
     Shifts by (-shift_h, -shift_w): rows [shift_h:] go first, then rows [:shift_h].
@@ -287,7 +307,7 @@ def cyclic_shift_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR:
     right_bytes = right_cols * C * bytes_per_element
     left_bytes = left_cols * C * bytes_per_element
 
-    for dst_row in range(H):
+    for dst_row in (range(H) if row_range is None else range(*row_range)):   # dst rows
         src_row = (dst_row + shift_h) % H
         src_row_addr = INPUT_DRAM_ADDR + src_row * row_bytes
 
@@ -317,7 +337,8 @@ def cyclic_shift_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR:
             element_size=left_cols * C,
         )
 def patch_merging_gather_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
-                              H: int, W: int, C: int) -> None:
+                              H: int, W: int, C: int,
+                              row_range: tuple[int, int] | None = None) -> None:
     """Gather 2x2 spatial neighbors and concatenate along C.
 
     Input:  (H, W, C) in DRAM
@@ -335,7 +356,7 @@ def patch_merging_gather_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DR
     # Four quadrants: (row_offset, col_offset) within each 2x2 block
     quadrants = [(0, 0), (1, 0), (0, 1), (1, 1)]
 
-    for out_row in range(H2):
+    for out_row in (range(H2) if row_range is None else range(*row_range)):   # output rows
         for q_idx, (dr, dc) in enumerate(quadrants):
             src_row = out_row * 2 + dr
             # Gather every other column from this row: columns dc, dc+2, dc+4, ...
@@ -395,6 +416,14 @@ def dram_zero_fill(ue: UnifiedEngine, DRAM_ADDR: int, num_elements: int) -> None
             element_size=take,
         )
         offset += take
+
+
+def _pbi_set_on(ue: UnifiedEngine, gpr: int, val: int) -> None:
+    """Prime GPR for a PBI core call (matmul or layer-norm) on ``ue``. Drops the register
+    counter to gpr + 1, so prime any register above it again right before its use."""
+    ue._isa_reg_counter = gpr + 1
+    ue.reset_inst_ptr_counter()
+    ue.generate_instruction_add_set(dst_reg_idx=gpr, immediate_value=val)
 
 
 def pbi_strided_copy(ue: UnifiedEngine, gpr: int,
@@ -477,7 +506,8 @@ def multihead_permute(ue: UnifiedEngine,
                       INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
                       num_windows: int, wa: int, num_heads: int,
                       head_dim_pad: int, wa_pad: int,
-                      gpr_pbi: int) -> None:
+                      gpr_pbi: int,
+                      win_range: tuple[int, int] | None = None) -> None:
     """Reshape Q/K/V from the (already head-padded) projection layout to the
     multi-head attention layout.
 
@@ -501,7 +531,7 @@ def multihead_permute(ue: UnifiedEngine,
     output_head_stride = wa_pad * head_dim_pad * bytes_per_element  # per (window, head) block
     head_bytes = head_dim_pad * bytes_per_element
 
-    for w in range(num_windows):
+    for w in (range(num_windows) if win_range is None else range(*win_range)):
         input_base = INPUT_DRAM_ADDR + w * input_window_stride
         out_window_base = OUTPUT_DRAM_ADDR + w * num_heads * output_head_stride
         for h in range(num_heads):
@@ -590,7 +620,7 @@ _FLOP_PER_ELEMENT_OPS = ("eltwise_add_core", "eltwise_mul_core", "eltwise_sub_co
                          "broadcast_mul", "broadcast_add")
 
 
-def _install_flop_meter(ue) -> dict:
+def _install_flop_meter(ue, shared: dict | None = None) -> dict:
     """Sum the theoretical FLOPs of everything captured on ``ue`` (TEST_RESULT accounting only).
 
     Wraps the op methods on this one engine instance; the instruction stream is untouched.
@@ -602,11 +632,13 @@ def _install_flop_meter(ue) -> dict:
     nothing) is counted as 2*K*N.  Ops outside these lists -- DMA copies, permutes,
     transposes, softmax/exp -- add nothing, exactly as in the other models' counts.
     Read ``meter["flops"]`` before and after compiling a program to get that program's FLOPs.
+    Pass the primary's meter as ``shared`` when installing on a worker engine: the engines
+    emit one at a time, so one shared count sums the work of every engine's stream.
     """
     meter = getattr(ue, "_flop_meter", None)
     if meter is not None:
         return meter
-    meter = {"flops": 0, "depth": 0, "loops": [], "runtime_loops": 0}
+    meter = shared if shared is not None else {"flops": 0, "depth": 0, "loops": [], "runtime_loops": 0}
 
     def _counted(orig, count_of):
         def counted(*args, **kwargs):
@@ -737,11 +769,62 @@ class Swin_UnifiedEngine(UnifiedEngine):
     STAGE_SPATIAL   = [96, 48, 24, 12]
     WINDOW_AREA     = 144
 
+    # --engines N > 1: the whole single-engine map (params / tensors / programs, 1 GiB each)
+    # moves as one block above the engines' private windows, so every offset inside it is
+    # unchanged. Each worker window is [ params | ISA | tensors ]: the worker params hold
+    # nothing today (dram_zero_fill reads the shared ZEROS_DRAM), the tensor slice holds the
+    # worker's private flash staging / scratch (~1.4 MB), the rest is its ISA slice.
+    MODEL_MAP_BYTES = 3 << 30
+    WORKER_PARAMS_BYTES = 32 << 20
+    WORKER_TENSOR_BYTES = 32 << 20
+
     def __init__(self, script_dir: str = SCRIPT_DIR, weights_bin: str | None = None,
-                 run_from_bin: bool = False):
-        super().__init__(params_dram_base=SWIN_PARAMS_BASE,
-                         tensor_dram_base=SWIN_TENSOR_BASE,
-                         program_dram_base=SWIN_PROGRAM_BASE)
+                 run_from_bin: bool = False, engines: int = 1):
+        assert engines >= 1, f"engines must be >= 1, got {engines}"
+        assert engines == 1 or not run_from_bin, (
+            "--run-from-bin replays the single-engine image only (no worker programs in it)")
+        self.NE = engines
+        self._shard_active = False     # True only while compile_full_fused emits the N streams
+        self.worker_progs = []
+        self._flags_cleared = False
+        self.arena = None
+        self.sched = None
+        if engines == 1:
+            super().__init__(params_dram_base=SWIN_PARAMS_BASE,
+                             tensor_dram_base=SWIN_TENSOR_BASE,
+                             program_dram_base=SWIN_PROGRAM_BASE)
+        else:
+            windows, model_base = model_multicore_layout(engines, model_bytes=self.MODEL_MAP_BYTES)
+            shift = model_base - SWIN_PARAMS_BASE
+            super().__init__(params_dram_base=SWIN_PARAMS_BASE + shift,
+                             tensor_dram_base=SWIN_TENSOR_BASE + shift,
+                             program_dram_base=SWIN_PROGRAM_BASE + shift)
+            # Scheduler BEFORE any upload: building a worker engine runs the 16 KB DRAM
+            # self-test at DRAM_START_ADDR, which may land inside the shifted model map.
+            stride = windows[0][1]
+            isa_bytes = stride - self.WORKER_PARAMS_BYTES - self.WORKER_TENSOR_BYTES
+            self.arena = PrivateArena(engines, windows=windows, isa_bytes=isa_bytes,
+                                      tensor_bytes=self.WORKER_TENSOR_BYTES)
+            self.sched = MultiEngineScheduler(
+                self, num_engines=engines, arena=self.arena,
+                allow_unaligned_rows=True, handshake="four_phase",
+                region_rendezvous="master_worker", allow_more_than_two_engines=True)
+            for _i, _w in enumerate(self.arena.regions):
+                assert _w.base + self.arena.stride <= self._params_dram_base, (
+                    f"engine {_i} window 0x{_w.base:X} overlaps the model map at "
+                    f"0x{self._params_dram_base:X}")
+            for _wk in self.sched.workers:
+                # Swin's fused stream is large: flush worker programs in bounded DMA writes too.
+                _wk.write_captured_instructions_to_dram = (
+                    lambda start_addr=DRAM_INSTRUCTION_ADDR, chunk_bytes=None, _ue=_wk:
+                    Swin_UnifiedEngine.write_captured_instructions_to_dram(
+                        _ue, start_addr, chunk_bytes=chunk_bytes or self.DMA_CHUNK_BYTES))
+            _original_print(self.arena.describe())
+            _original_print(f"  [layout] model map 0x{self._params_dram_base:X} (params) / "
+                            f"0x{self._tensor_dram_base:X} (tensors) / "
+                            f"0x{self._program_dram_base:X} (programs) .. "
+                            f"0x{self._params_dram_base + self.MODEL_MAP_BYTES:X}")
+        self._model_end = self._params_dram_base + self.MODEL_MAP_BYTES
         cfg = self.load_config(script_dir=script_dir)
         self.cfg = cfg
         self.script_dir = script_dir
@@ -755,8 +838,15 @@ class Swin_UnifiedEngine(UnifiedEngine):
                              f"run without --run-from-bin first")
         if not self.params_from_bin:
             self.weight_init()
-            self.dump_params()
+            if engines == 1:
+                self.dump_params()     # the program image is single-engine only
         self.tensor_init()
+        if self.sched is not None:
+            self._register_per_engine()
+            for _wk in self.sched.workers:
+                # Shared, read-only zero source (rewritten by tensor_init on every
+                # construction): without it dram_zero_fill would allocate one per worker.
+                _wk.ZEROS_DRAM = self.ZEROS_DRAM
 
     @staticmethod
     def load_config(config_path: str | None = None, script_dir: str | None = None) -> dict:
@@ -840,9 +930,88 @@ class Swin_UnifiedEngine(UnifiedEngine):
 
     def _pbi_set(self, gpr: int, val: int) -> None:
         """Prime GPR for a PBI core call (matmul or layer-norm)."""
-        self._isa_reg_counter = gpr + 1
-        self.reset_inst_ptr_counter()
-        self.generate_instruction_add_set(dst_reg_idx=gpr, immediate_value=val)
+        _pbi_set_on(self, gpr, val)
+
+    # ------------------------------------------------------------------
+    # Multi-engine helpers (--engines N). At N == 1 every one passes straight through.
+    # ------------------------------------------------------------------
+
+    def _per_engine_scratch(self) -> list:
+        """(name, primary address, bytes) of every buffer the flash path writes as SCRATCH
+        (the same addresses for every window): the static subroutine's staging buffers, its
+        score/V^T scratch and the ATTN_P buffer. Every other written buffer is indexed by
+        token or window, so engines write disjoint slices of it."""
+        hd_pad = self.pad_dim(self.HEAD_DIM)
+        wa_pad = self.pad_dim(self.WINDOW_AREA)
+        out = []
+        for s, st in enumerate(self.stage_tensors):
+            for key, n in (("attn_scratch", (2 * hd_pad + wa_pad) * wa_pad),
+                           ("attn_p", wa_pad * wa_pad),
+                           ("flash_stage_q", wa_pad * hd_pad), ("flash_stage_k", wa_pad * hd_pad),
+                           ("flash_stage_v", wa_pad * hd_pad), ("flash_stage_o", wa_pad * hd_pad),
+                           ("flash_stage_bias", wa_pad * wa_pad)):
+                out.append((f"s{s}_{key}", st[key], n * 2))
+        return out
+
+    def _register_per_engine(self) -> None:
+        """Zero-filled private copies of the flash scratch for every worker (the primary keeps
+        the model's buffers): fresh HBM reads as NaN and kernels over-read into slack."""
+        for name, addr, nbytes in self._per_engine_scratch():
+            self.sched.register_per_engine(
+                name, addr, nbytes, init_tensor=torch.zeros(nbytes // 2, dtype=torch.bfloat16))
+
+    def _pe(self, s: int, key: str, e: int) -> int:
+        """Engine e's copy of stage s's flash scratch buffer ``key`` (model address at N == 1)."""
+        addr = self.stage_tensors[s][key]
+        return self.sched.per_engine_addr(f"s{s}_{key}", e) if self._shard_active else addr
+
+    def _ne(self) -> int:
+        return self.NE if self._shard_active else 1
+
+    def _part(self, n: int, e: int) -> tuple:
+        """Engine e's contiguous share (start, count) of n items, balanced to within one.
+        With more engines than items the trailing engines get (.., 0): they emit nothing
+        but still take part in the round."""
+        base, rem = divmod(n, self._ne())
+        return e * base + min(e, rem), base + (1 if e < rem else 0)
+
+    def _rows64(self, M: int, e: int) -> tuple:
+        """Engine e's share (t0, n) of M token rows in whole 64-row blocks; only the engine
+        holding the last block gets a partial one (M = 144 at stage 3)."""
+        b0, nb = self._part((M + 63) // 64, e)
+        if nb == 0:
+            return 0, 0
+        t0 = b0 * 64
+        return t0, min(M, (b0 + nb) * 64) - t0
+
+    def _region(self, body) -> None:
+        """Replay ``body(ue, e)`` once per engine inside one master/worker round that ends in
+        a full fence (every engine finishes the body before anything after it starts). The
+        body emits on the engine it is handed, never on self. At N == 1 it runs once on this
+        engine with the full range: no extra instruction."""
+        if not self._shard_active:
+            body(self, 0)
+            return
+        self.sched.sharded_region(64 * self.NE,
+                                  lambda ctx: body(ctx.unsafe_ue, ctx.engine_idx), join=True)
+
+    def _check_program_bounds(self) -> None:
+        end = self.get_program_dram_addr()
+        assert end <= self._model_end, (
+            f"program region end 0x{end:X} runs past the model map end 0x{self._model_end:X}")
+
+    def _check_worker_bounds(self) -> None:
+        """Each worker's compile-time params and tensors must stay inside its own window
+        slices (finalize() already checks the ISA slice)."""
+        for i, wk in enumerate(self.sched.workers, start=1):
+            r = self.arena.region(i)
+            p_end = wk.get_params_dram_addr()
+            t_end = wk.get_tensor_dram_addr()
+            assert p_end <= r.weight_limit, (
+                f"worker {i} params end 0x{p_end:X} runs into its ISA slice 0x{r.weight_limit:X}")
+            assert t_end <= r.tensor_base + self.arena.tensor_bytes, (
+                f"worker {i} tensors end 0x{t_end:X} run past its tensor slice "
+                f"0x{r.tensor_base:X}+0x{self.arena.tensor_bytes:X}")
 
     def _alloc_param(self, tensor: torch.Tensor) -> int:
         """Allocate params DRAM, write bf16 tensor. Returns DRAM address."""
@@ -1213,6 +1382,7 @@ class Swin_UnifiedEngine(UnifiedEngine):
 
     def dump_programs(self, program_addr: int):
         """Dump compiled program to swin_bin/programs.bin + programs.json."""
+        assert self.NE == 1, "programs.bin is a single-engine image (no worker programs)"
         bin_dir = os.path.join(self.script_dir, "swin_bin")
         os.makedirs(bin_dir, exist_ok=True)
         bin_path = os.path.join(bin_dir, "programs.bin")
@@ -1224,8 +1394,8 @@ class Swin_UnifiedEngine(UnifiedEngine):
             f.write(buf)
         with open(meta_path, "w") as f:
             # "flops": the program's counted theoretical FLOPs, so a run from bin can report them.
-            json.dump({"artifact_version": self.ARTIFACT_VERSION, "size": size,
-                       "flops": getattr(self, "program_flops", None)}, f)
+            json.dump({"artifact_version": self.ARTIFACT_VERSION, "engines": int(self.NE),
+                       "size": size, "flops": getattr(self, "program_flops", None)}, f)
         _original_print(f"  Program dumped: {size / 1024**2:.1f} MB → {bin_path}")
 
     def load_programs(self) -> int | None:
@@ -1240,6 +1410,11 @@ class Swin_UnifiedEngine(UnifiedEngine):
         if meta.get("artifact_version") != self.ARTIFACT_VERSION:
             _original_print("  Program artifact is stale; rebuilding.")
             return None
+        if meta.get("engines", 1) != 1 or self.NE != 1:
+            raise SystemExit(
+                f"swin_bin/programs.bin is a {meta.get('engines', 1)}-engine image and this run "
+                f"uses {self.NE} engine(s): the image holds the single-engine program only. "
+                f"Rebuild it with swin_test.py --engines 1")
         with open(bin_path, "rb") as f:
             data = f.read()
         self.program_flops = meta.get("flops")  # None for a bin dumped before the count existed
@@ -1260,11 +1435,24 @@ class Swin_UnifiedEngine(UnifiedEngine):
         → encoder (all 4 stages, 24 layers + 3 patch merges)
         → post_encoder (final LN + avg pool matmul + classifier matmul w/ HW argmax)
 
-        Returns a single program DRAM address.
+        Returns a single program DRAM address (the primary's; under --engines N the worker
+        programs land in self.worker_progs).
+
+        Under --engines N every step is a master/worker round ending in a full fence:
+          * token rows (whole 64-row blocks): LayerNorms, residuals, MLP, patch-merge
+            LN + reduction; patch embed in pairs of patch rows (192 tokens);
+          * spatial rows: cyclic shifts, patch-merge gather (pure DMA, any row count);
+          * whole attention windows: partition, Q/K/V, head permute, Q scale, flash,
+            inverse permute, output projection, window reverse -- all window-local;
+          * engine 0 only: final LN + avg pool + classifier (144 tokens, M = 1 argmax).
+        Engines with an empty share (stage 3 has one window) still join every round.
         """
         pad = self.pad_dim
         final_M = self.STAGE_SPATIAL[3] ** 2   # 144
         final_C = self.STAGE_DIMS[3]            # 1536
+
+        if self.sched is not None and os.environ.get("SWIN_SMOKE"):
+            raise SystemExit(f"SWIN_SMOKE is single-engine only (--engines {self.NE})")
 
         self.start_capture()
 
@@ -1279,10 +1467,50 @@ class Swin_UnifiedEngine(UnifiedEngine):
             self.clear_capture_buffer()
             return pa
 
+        if self.sched is not None:
+            self.sched.begin_program()
+            self._shard_active = True
+        try:
+            done = self._emit_forward(pad, final_M, final_C)
+            if done is not None:          # SWIN_SMOKE early halt (single-engine only)
+                return done
+            if self.sched is not None:
+                self.worker_progs = self.sched.finalize()   # closes the last round, HALTs workers
+                self._check_worker_bounds()
+        except Exception:
+            if self.sched is not None:
+                self.sched.abort_program()
+            raise
+        finally:
+            self._shard_active = False
+
+        # HALT must be the LAST captured instruction so the HW stops at the end of
+        # the program; emitting it after stop_capture() (as before) left it out of the
+        # captured buffer entirely, so execution ran off into garbage DRAM and the
+        # queue never went idle (wait_queue timed out → stale argmax).
+        self.generate_instruction_halt()
+        self.stop_capture()
+
+        prog_addr = self.get_program_dram_addr()
+        self.write_captured_instructions_to_dram(prog_addr, chunk_bytes=self.DMA_CHUNK_BYTES)
+        self.allocate_program_dram(self.get_capture_instruction_size_bytes())
+        self.clear_capture_buffer()
+        self._check_program_bounds()
+
+        return prog_addr
+
+    def _emit_forward(self, pad, final_M: int, final_C: int):
+        """Emit pre-encoder, encoder and post-encoder (see compile_full_fused). Returns the
+        program address only when a SWIN_SMOKE early halt finished the program."""
         gpr_mm = self.alloc_isa_reg()   # matmul M (= spatial^2 per stage)
         gpr_ln = self.alloc_isa_reg()   # LayerNorm runtime row count
         gpr_pbi = self.alloc_isa_reg()  # PBI strided-copy trip count (permute loops)
         gpr_qkv_stride = self.alloc_isa_reg()  # Q/K/V strip write-back row pitch; re-primed per use
+        if self.sched is not None:
+            # begin_program reset every worker's register counter to 1: reserve the same
+            # fixed register numbers there (each engine primes them with its own counts).
+            for wk in self.sched.workers:
+                wk._isa_reg_counter = self._isa_reg_counter
 
         # ================================================================
         # PRE-ENCODER: patch extraction + bias + LayerNorm
@@ -1293,52 +1521,64 @@ class Swin_UnifiedEngine(UnifiedEngine):
         H = W = self.IMAGE_SIZE
         P = self.PATCH_SIZE
         K_patch = C * P * UE_VECTOR_SIZE          # 768
+        n_pr = self.GRID_SIZE                     # 96 patch rows of 96 tokens
 
-        bf16_patching_core(
-            self,
-            INPUT_DRAM_ADDR=self.IMAGE_DRAM,
-            OUTPUT_DRAM_ADDR=self.PATCH_OUTPUT_DRAM,
-            weight_dram_addrs=self.PATCH_EMBED_WEIGHT_ADDRS,
-            C=C, H=H, W=W,
-            patch_h=P, patch_w=P,
-            K=K_patch, N=N_pre,
-        )
-
-        # Bias add
-        self.accelerator_memory_to_sram(
-            accelerator_dram_address=self.PATCH_EMBED_BIAS,
-            sram_address=0x80000,
-            element_size=N_pre,
-        )
-        chunk_size = min(URAM_NEAR_FULL_ELEMENTS // N_pre, M_pre)
-        for i, m_take in self.chunk_ranges(M_pre, chunk_size):
-            self.accelerator_memory_to_sram(
-                accelerator_dram_address=self.PATCH_OUTPUT_DRAM + i * N_pre * 2,
-                sram_address=0x00000,
-                element_size=m_take * N_pre,
+        def _pre_encoder(ue, e):
+            # Pairs of patch rows: 192 tokens = 3 whole 64-row blocks per pair.
+            p0, npairs = self._part(n_pr // 2, e)
+            if npairs == 0:
+                return
+            r0, r1 = 2 * p0, 2 * (p0 + npairs)
+            t0, n = r0 * n_pr, (r1 - r0) * n_pr
+            bf16_patching_core(
+                ue,
+                INPUT_DRAM_ADDR=self.IMAGE_DRAM,
+                OUTPUT_DRAM_ADDR=self.PATCH_OUTPUT_DRAM,
+                weight_dram_addrs=self.PATCH_EMBED_WEIGHT_ADDRS,
+                C=C, H=H, W=W,
+                patch_h=P, patch_w=P,
+                K=K_patch, N=N_pre,
+                row_range=None if (r0, r1) == (0, n_pr) else (r0, r1),
             )
-            for j in range(m_take):
-                self.eltwise_add_core(
-                    vector_A_sram_start_addr=0x00000 + j * N_pre * 2,
-                    vector_B_sram_start_addr=0x80000,
-                    vector_C_sram_wb_addr=0x00000 + j * N_pre * 2,
-                    element_size=N_pre,
+
+            # Bias add
+            ue.accelerator_memory_to_sram(
+                accelerator_dram_address=self.PATCH_EMBED_BIAS,
+                sram_address=0x80000,
+                element_size=N_pre,
+            )
+            chunk_size = min(URAM_NEAR_FULL_ELEMENTS // N_pre, n)
+            for i in range(t0, t0 + n, chunk_size):
+                m_take = min(chunk_size, t0 + n - i)
+                ue.accelerator_memory_to_sram(
+                    accelerator_dram_address=self.PATCH_OUTPUT_DRAM + i * N_pre * 2,
+                    sram_address=0x00000,
+                    element_size=m_take * N_pre,
                 )
-            self.sram_to_accelerator_memory(
-                sram_address=0x00000,
-                accelerator_dram_address=self.PATCH_OUTPUT_DRAM + i * N_pre * 2,
-                element_size=m_take * N_pre,
+                for j in range(m_take):
+                    ue.eltwise_add_core(
+                        vector_A_sram_start_addr=0x00000 + j * N_pre * 2,
+                        vector_B_sram_start_addr=0x80000,
+                        vector_C_sram_wb_addr=0x00000 + j * N_pre * 2,
+                        element_size=N_pre,
+                    )
+                ue.sram_to_accelerator_memory(
+                    sram_address=0x00000,
+                    accelerator_dram_address=self.PATCH_OUTPUT_DRAM + i * N_pre * 2,
+                    element_size=m_take * N_pre,
+                )
+
+            # Patch embedding LayerNorm
+            ue.layer_norm_core_dram(
+                M=n, N=N_pre,
+                A_DRAM_ADDR=self.PATCH_OUTPUT_DRAM + t0 * N_pre * 2,
+                OUTPUT_DRAM_ADDR=self.EMBED_OUTPUT_DRAM + t0 * N_pre * 2,
+                GAMMA_DRAM_ADDR=self.PATCH_EMBED_LN_GAMMA,
+                BETA_DRAM_ADDR=self.PATCH_EMBED_LN_BETA,
+                ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[N_pre],
             )
 
-        # Patch embedding LayerNorm
-        self.layer_norm_core_dram(
-            M=M_pre, N=N_pre,
-            A_DRAM_ADDR=self.PATCH_OUTPUT_DRAM,
-            OUTPUT_DRAM_ADDR=self.EMBED_OUTPUT_DRAM,
-            GAMMA_DRAM_ADDR=self.PATCH_EMBED_LN_GAMMA,
-            BETA_DRAM_ADDR=self.PATCH_EMBED_LN_BETA,
-            ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[N_pre],
-        )
+        self._region(_pre_encoder)
 
         # ---- smoke-test finalizer: emit halt + write program early, for fast
         # localization of the execution hang. Set SWIN_SMOKE=patch (halt right after
@@ -1358,6 +1598,33 @@ class Swin_UnifiedEngine(UnifiedEngine):
         _smoke_layers = int(_smoke[1:]) if (_smoke and _smoke.startswith("L")) else None
         _layer_iter = 0
 
+        def _residual(ue, A, B, OUT, el0, n_el):
+            """OUT = A + B over elements [el0, el0 + n_el), in URAM-sized chunks."""
+            chunk_elems = min(URAM_NEAR_FULL_ELEMENTS, n_el)
+            for offset in range(el0, el0 + n_el, chunk_elems):
+                take = min(chunk_elems, el0 + n_el - offset)
+                ue.accelerator_memory_to_sram(
+                    accelerator_dram_address=A + offset * 2,
+                    sram_address=0x00000,
+                    element_size=take,
+                )
+                ue.accelerator_memory_to_sram(
+                    accelerator_dram_address=B + offset * 2,
+                    sram_address=0x80000,
+                    element_size=take,
+                )
+                ue.eltwise_add_core(
+                    vector_A_sram_start_addr=0x00000,
+                    vector_B_sram_start_addr=0x80000,
+                    vector_C_sram_wb_addr=0x00000,
+                    element_size=take,
+                )
+                ue.sram_to_accelerator_memory(
+                    sram_address=0x00000,
+                    accelerator_dram_address=OUT + offset * 2,
+                    element_size=take,
+                )
+
         # ================================================================
         # ENCODER: all stages, layers, and patch merges
         # ================================================================
@@ -1373,286 +1640,288 @@ class Swin_UnifiedEngine(UnifiedEngine):
             M = spatial * spatial
             total_batches = num_windows * num_heads
             st = self.stage_tensors[s]
+            head_dim = self.HEAD_DIM
+            proj_win_elems = wa * num_heads * hd_pad      # head-padded Q/K/V rows of one window
+            heads_win_elems = num_heads * wa_pad * hd_pad  # one window's (head, wa_pad, hd_pad) blocks
 
             # Strip write-back destinations: zero once per stage so the head pad
             # lanes (never written by the matmul) are zero for every layer.
-            for proj_addr in (st['q_proj'], st['k_proj'], st['v_proj']):
-                dram_zero_fill(self, proj_addr, num_windows * wa * num_heads * hd_pad)
+            def _zero_proj(ue, e):
+                w0, nw = self._part(num_windows, e)
+                if nw == 0:
+                    return
+                for proj_addr in (st['q_proj'], st['k_proj'], st['v_proj']):
+                    dram_zero_fill(ue, proj_addr + w0 * proj_win_elems * 2, nw * proj_win_elems)
+            self._region(_zero_proj)
 
             for l in range(self.DEPTHS[s]):
                 lw = self.encoder_weights[s][l]
                 shift_size = 0 if l % 2 == 0 else self.WINDOW_SIZE // 2
-
-                # --- 1. Pre-attention LayerNorm ---
                 layer_input_addr = self.EMBED_OUTPUT_DRAM if (s == 0 and l == 0) else st['layer_input']
-                self._pbi_set(gpr_ln, M)
-                self.layer_norm_core_dram(
-                    M=M, N=dim,
-                    A_DRAM_ADDR=layer_input_addr,
-                    OUTPUT_DRAM_ADDR=st['ln_output'],
-                    GAMMA_DRAM_ADDR=lw['ln_before_gamma'],
-                    BETA_DRAM_ADDR=lw['ln_before_beta'],
-                    gpr_M_reg=gpr_ln,
-                    ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[dim],
-                    INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[dim],
-                )
+                partition_src = st['shifted'] if shift_size > 0 else st['ln_output']
+                attn_spatial_addr = st['ln_output'] if shift_size > 0 else st['win_reverse']
 
-                # --- 2. Cyclic shift (odd layers only) ---
+                # --- 1. Pre-attention LayerNorm (token rows) ---
+                def _ln_before(ue, e):
+                    t0, n = self._rows64(M, e)
+                    if n == 0:
+                        return
+                    _pbi_set_on(ue, gpr_ln, n)
+                    ue.layer_norm_core_dram(
+                        M=n, N=dim,
+                        A_DRAM_ADDR=layer_input_addr + t0 * dim * 2,
+                        OUTPUT_DRAM_ADDR=st['ln_output'] + t0 * dim * 2,
+                        GAMMA_DRAM_ADDR=lw['ln_before_gamma'],
+                        BETA_DRAM_ADDR=lw['ln_before_beta'],
+                        gpr_M_reg=gpr_ln,
+                        ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[dim],
+                        INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[dim],
+                    )
+                self._region(_ln_before)
+
+                # --- 2. Cyclic shift (odd layers only; destination rows) ---
                 if shift_size > 0:
-                    cyclic_shift_dram(self,
-                        INPUT_DRAM_ADDR=st['ln_output'],
-                        OUTPUT_DRAM_ADDR=st['shifted'],
+                    def _shift(ue, e):
+                        r0, nr = self._part(spatial, e)
+                        if nr == 0:
+                            return
+                        cyclic_shift_dram(ue,
+                            INPUT_DRAM_ADDR=st['ln_output'],
+                            OUTPUT_DRAM_ADDR=st['shifted'],
+                            H=spatial, W=spatial, C=dim,
+                            shift_h=shift_size, shift_w=shift_size,
+                            row_range=None if nr == spatial else (r0, r0 + nr))
+                    self._region(_shift)
+
+                # --- 3-10. Windowed attention: everything is local to a window ---
+                def _attention(ue, e):
+                    w0, nw = self._part(num_windows, e)
+                    if nw == 0:
+                        return
+                    win_range = None if nw == num_windows else (w0, w0 + nw)
+
+                    # --- 3. Window partition ---
+                    window_partition_dram(ue,
+                        INPUT_DRAM_ADDR=partition_src,
+                        OUTPUT_DRAM_ADDR=st['windowed'],
                         H=spatial, W=spatial, C=dim,
-                        shift_h=shift_size, shift_w=shift_size)
-                    partition_src = st['shifted']
-                else:
-                    partition_src = st['ln_output']
+                        window_size=self.WINDOW_SIZE,
+                        win_range=win_range)
 
-                # --- 3. Window partition ---
-                window_partition_dram(self,
-                    INPUT_DRAM_ADDR=partition_src,
-                    OUTPUT_DRAM_ADDR=st['windowed'],
-                    H=spatial, W=spatial, C=dim,
-                    window_size=self.WINDOW_SIZE)
-
-                # --- 4. Q/K/V projections (real N = dim, head-padded write-back) ---
-                # strip write-back: N/HEAD_DIM strips of HEAD_DIM columns, strip h
-                # written at column h*hd_pad, row pitch num_heads*hd_pad. Each head's
-                # real lanes land at the start of its 64-lane slot with no copy.
-                M_win = num_windows * wa
-                head_dim = self.HEAD_DIM
-                for name, out_addr in [('q', st['q_proj']), ('k', st['k_proj']), ('v', st['v_proj'])]:
-                    # Register convention in this file: _pbi_set / pbi_strided_copy drop
-                    # _isa_reg_counter to gpr+1 and every GPR is re-primed right before use,
-                    # since matmul temporaries (auto K/N regs etc.) are allocated from the
-                    # counter and overwrite whatever sits above it. So: prime M, then leave
-                    # the counter ABOVE the stride register and prime it too.
-                    self._pbi_set(gpr_mm, M_win)
-                    self._isa_reg_counter = max(self._isa_reg_counter, gpr_qkv_stride + 1)
-                    self.generate_instruction_add_set(dst_reg_idx=gpr_qkv_stride,
-                                                      immediate_value=num_heads * hd_pad)
-                    self.matmat_mul_core(
-                        M=M_win, K=dim, N=dim,
-                        A_DRAM_ADDR=st['windowed'],
-                        B_DRAM_ADDR=lw[f'{name}_weight'],
-                        OUTPUT_DRAM_ADDR=out_addr,
-                        C_DRAM_ADDR=lw[f'{name}_bias'],
-                        bias_mode="broadcast_N",
-                        gpr_M_reg=gpr_mm,
-                        gpr_out_row_stride_reg=gpr_qkv_stride,
-                        strip_cols=head_dim, strip_out_stride=hd_pad,
-                    )
-
-                # --- 5. Zero-fill + permute Q/K/V to multi-head ---
-                for proj_addr, heads_addr in [
-                    (st['q_proj'], st['q_heads']),
-                    (st['k_proj'], st['k_heads']),
-                    (st['v_proj'], st['v_heads']),
-                ]:
-                    dram_zero_fill(self, heads_addr, total_batches * wa_pad * hd_pad)
-                    multihead_permute(self,
-                        INPUT_DRAM_ADDR=proj_addr,
-                        OUTPUT_DRAM_ADDR=heads_addr,
-                        num_windows=num_windows, wa=wa, num_heads=num_heads,
-                        head_dim_pad=hd_pad, wa_pad=wa_pad,
-                        gpr_pbi=gpr_pbi)
-
-                # --- 5b. Pre-scale Q ---
-                scale_correction = math.sqrt(hd_pad) / math.sqrt(head_dim)
-                total_q_elements = total_batches * wa_pad * hd_pad
-                chunk_size_q = URAM_NEAR_FULL_ELEMENTS
-                for offset in range(0, total_q_elements, chunk_size_q):
-                    take = min(chunk_size_q, total_q_elements - offset)
-                    self.accelerator_memory_to_sram(
-                        accelerator_dram_address=st['q_heads'] + offset * 2,
-                        sram_address=0x00000,
-                        element_size=take,
-                    )
-                    self.broadcast_mul(
-                        scalar=scale_correction,
-                        sram_start_addr=0x00000,
-                        sram_wb_addr=0x00000,
-                        element_size=take,
-                    )
-                    self.sram_to_accelerator_memory(
-                        sram_address=0x00000,
-                        accelerator_dram_address=st['q_heads'] + offset * 2,
-                        element_size=take,
-                    )
-
-                # --- 6. Flash attention batched (PBI hardware loop) ---
-                dram_zero_fill(self, st['attn_output'], total_batches * wa_pad * hd_pad)
-                _fm = getattr(self, "_flop_meter", None)  # TEST_RESULT accounting only
-                _fm_before = _fm["flops"] if _fm is not None else 0
-                nn_lib.flash_attention_batched_pbi(self,
-                    num_batches=total_batches,
-                    head_dim=hd_pad,
-                    seq_len=wa_pad,
-                    Q_DRAM_ADDR=st['q_heads'],
-                    K_DRAM_ADDR=st['k_heads'],
-                    V_DRAM_ADDR=st['v_heads'],
-                    OUTPUT_DRAM_ADDR=st['attn_output'],
-                    SCRATCH_DRAM_ADDR=st['attn_scratch'],
-                    ATTN_P_DRAM_ADDR=st['attn_p'],
-                    IDENTITY_TRANSPOSE_DRAM_ADDR=self.IDENTITY_64_DRAM,
-                    BIAS_DRAM_ADDR=lw['rel_pos_bias'],
-                    STAGE_Q_DRAM_ADDR=st['flash_stage_q'],
-                    STAGE_K_DRAM_ADDR=st['flash_stage_k'],
-                    STAGE_V_DRAM_ADDR=st['flash_stage_v'],
-                    STAGE_O_DRAM_ADDR=st['flash_stage_o'],
-                    STAGE_BIAS_DRAM_ADDR=st['flash_stage_bias'],
-                    _silent=True,
-                    gpr_M_reg=gpr_mm,
-                )
-                if _fm is not None:
-                    # The attention body is captured once as a subroutine and called once per
-                    # window-head batch, so its FLOPs run total_batches times.
-                    _fm["flops"] += (_fm["flops"] - _fm_before) * (total_batches - 1)
-
-                # --- 7+8. Inverse permute AND unpad (fused) ---
-                # Transpose per-head attention blocks (num_heads, wa_pad, hd_pad) back to
-                # token-major (wa, num_heads, head_dim), dropping BOTH the wa_pad row
-                # padding and the hd_pad lane padding in the same copy: each iteration
-                # moves only the head's HEAD_DIM real lanes (64 B, whole DMA beats) from
-                # a hd_pad-pitched source row into a dim-pitched destination row. One
-                # PBI loop per head, no intermediate buffer, and no selection matmul
-                # (the old step 8 burned a (M, num_heads*64) x (64*num_heads, dim)
-                # matmul per layer just to drop zero lanes).
-                src_row_bytes = hd_pad * 2
-                real_bytes = head_dim * 2
-                dst_row_bytes = dim * 2
-                for w in range(num_windows):
-                    src_window = st['attn_output'] + w * num_heads * wa_pad * hd_pad * 2
-                    dst_window = st['attn_unpadded'] + w * wa * dim * 2
-                    for h in range(num_heads):
-                        pbi_strided_copy(
-                            self, gpr_pbi,
-                            src_base=src_window + h * wa_pad * hd_pad * 2,
-                            dst_base=dst_window + h * real_bytes,
-                            count=wa,
-                            copy_bytes=real_bytes,
-                            src_stride=src_row_bytes,
-                            dst_stride=dst_row_bytes,
+                    # --- 4. Q/K/V projections (real N = dim, head-padded write-back) ---
+                    # strip write-back: N/HEAD_DIM strips of HEAD_DIM columns, strip h
+                    # written at column h*hd_pad, row pitch num_heads*hd_pad. Each head's
+                    # real lanes land at the start of its 64-lane slot with no copy.
+                    M_win = nw * wa
+                    a_off = w0 * wa * dim * 2              # this engine's window rows, dim wide
+                    p_off = w0 * proj_win_elems * 2        # ... head-padded
+                    h_off = w0 * heads_win_elems * 2       # ... per-head blocks
+                    h_elems = nw * heads_win_elems
+                    for name, out_addr in [('q', st['q_proj']), ('k', st['k_proj']), ('v', st['v_proj'])]:
+                        # Register convention in this file: _pbi_set / pbi_strided_copy drop
+                        # _isa_reg_counter to gpr+1 and every GPR is re-primed right before use,
+                        # since matmul temporaries (auto K/N regs etc.) are allocated from the
+                        # counter and overwrite whatever sits above it. So: prime M, then leave
+                        # the counter ABOVE the stride register and prime it too.
+                        _pbi_set_on(ue, gpr_mm, M_win)
+                        ue._isa_reg_counter = max(ue._isa_reg_counter, gpr_qkv_stride + 1)
+                        ue.generate_instruction_add_set(dst_reg_idx=gpr_qkv_stride,
+                                                        immediate_value=num_heads * hd_pad)
+                        ue.matmat_mul_core(
+                            M=M_win, K=dim, N=dim,
+                            A_DRAM_ADDR=st['windowed'] + a_off,
+                            B_DRAM_ADDR=lw[f'{name}_weight'],
+                            OUTPUT_DRAM_ADDR=out_addr + p_off,
+                            C_DRAM_ADDR=lw[f'{name}_bias'],
+                            bias_mode="broadcast_N",
+                            gpr_M_reg=gpr_mm,
+                            gpr_out_row_stride_reg=gpr_qkv_stride,
+                            strip_cols=head_dim, strip_out_stride=hd_pad,
                         )
 
-                # --- 9. Output projection ---
-                self._pbi_set(gpr_mm, M_win)
-                self.matmat_mul_core(
-                    M=M_win, K=dim, N=dim,
-                    A_DRAM_ADDR=st['attn_unpadded'],
-                    B_DRAM_ADDR=lw['out_proj_weight'],
-                    OUTPUT_DRAM_ADDR=st['out_proj'],
-                    C_DRAM_ADDR=lw['out_proj_bias'],
-                    bias_mode="broadcast_N",
-                    gpr_M_reg=gpr_mm,
-                )
+                    # --- 5. Zero-fill + permute Q/K/V to multi-head ---
+                    for proj_addr, heads_addr in [
+                        (st['q_proj'], st['q_heads']),
+                        (st['k_proj'], st['k_heads']),
+                        (st['v_proj'], st['v_heads']),
+                    ]:
+                        dram_zero_fill(ue, heads_addr + h_off, h_elems)
+                        multihead_permute(ue,
+                            INPUT_DRAM_ADDR=proj_addr,
+                            OUTPUT_DRAM_ADDR=heads_addr,
+                            num_windows=num_windows, wa=wa, num_heads=num_heads,
+                            head_dim_pad=hd_pad, wa_pad=wa_pad,
+                            gpr_pbi=gpr_pbi,
+                            win_range=win_range)
 
-                # --- 10. Window reverse ---
-                window_reverse_dram(self,
-                    INPUT_DRAM_ADDR=st['out_proj'],
-                    OUTPUT_DRAM_ADDR=st['win_reverse'],
-                    H=spatial, W=spatial, C=dim,
-                    window_size=self.WINDOW_SIZE)
+                    # --- 5b. Pre-scale Q ---
+                    scale_correction = math.sqrt(hd_pad) / math.sqrt(head_dim)
+                    q_el0 = h_off // 2
+                    chunk_size_q = URAM_NEAR_FULL_ELEMENTS
+                    for offset in range(q_el0, q_el0 + h_elems, chunk_size_q):
+                        take = min(chunk_size_q, q_el0 + h_elems - offset)
+                        ue.accelerator_memory_to_sram(
+                            accelerator_dram_address=st['q_heads'] + offset * 2,
+                            sram_address=0x00000,
+                            element_size=take,
+                        )
+                        ue.broadcast_mul(
+                            scalar=scale_correction,
+                            sram_start_addr=0x00000,
+                            sram_wb_addr=0x00000,
+                            element_size=take,
+                        )
+                        ue.sram_to_accelerator_memory(
+                            sram_address=0x00000,
+                            accelerator_dram_address=st['q_heads'] + offset * 2,
+                            element_size=take,
+                        )
 
-                # --- 11. Reverse cyclic shift (odd layers only) ---
-                if shift_size > 0:
-                    cyclic_shift_dram(self,
-                        INPUT_DRAM_ADDR=st['win_reverse'],
-                        OUTPUT_DRAM_ADDR=st['ln_output'],
+                    # --- 6. Flash attention: static subroutine + per-window staging ---
+                    # The staging buffers / scratch are this engine's private copies; the
+                    # rel-pos bias is tiled per (window, head) batch, so it takes the same
+                    # batch offset as Q/K/V/O.
+                    n_batches = nw * num_heads
+                    dram_zero_fill(ue, st['attn_output'] + h_off, h_elems)
+                    _fm = getattr(ue, "_flop_meter", None)  # TEST_RESULT accounting only
+                    _fm_before = _fm["flops"] if _fm is not None else 0
+                    nn_lib.flash_attention_batched_pbi(ue,
+                        num_batches=n_batches,
+                        head_dim=hd_pad,
+                        seq_len=wa_pad,
+                        Q_DRAM_ADDR=st['q_heads'] + h_off,
+                        K_DRAM_ADDR=st['k_heads'] + h_off,
+                        V_DRAM_ADDR=st['v_heads'] + h_off,
+                        OUTPUT_DRAM_ADDR=st['attn_output'] + h_off,
+                        SCRATCH_DRAM_ADDR=self._pe(s, 'attn_scratch', e),
+                        ATTN_P_DRAM_ADDR=self._pe(s, 'attn_p', e),
+                        IDENTITY_TRANSPOSE_DRAM_ADDR=self.IDENTITY_64_DRAM,
+                        BIAS_DRAM_ADDR=lw['rel_pos_bias'] + w0 * num_heads * wa_pad * wa_pad * 2,
+                        STAGE_Q_DRAM_ADDR=self._pe(s, 'flash_stage_q', e),
+                        STAGE_K_DRAM_ADDR=self._pe(s, 'flash_stage_k', e),
+                        STAGE_V_DRAM_ADDR=self._pe(s, 'flash_stage_v', e),
+                        STAGE_O_DRAM_ADDR=self._pe(s, 'flash_stage_o', e),
+                        STAGE_BIAS_DRAM_ADDR=self._pe(s, 'flash_stage_bias', e),
+                        _silent=True,
+                        gpr_M_reg=gpr_mm,
+                    )
+                    if _fm is not None:
+                        # The attention body is captured once as a subroutine and called once per
+                        # window-head batch, so its FLOPs run n_batches times.
+                        _fm["flops"] += (_fm["flops"] - _fm_before) * (n_batches - 1)
+
+                    # --- 7+8. Inverse permute AND unpad (fused) ---
+                    # Transpose per-head attention blocks (num_heads, wa_pad, hd_pad) back to
+                    # token-major (wa, num_heads, head_dim), dropping BOTH the wa_pad row
+                    # padding and the hd_pad lane padding in the same copy: each iteration
+                    # moves only the head's HEAD_DIM real lanes (64 B, whole DMA beats) from
+                    # a hd_pad-pitched source row into a dim-pitched destination row. One
+                    # PBI loop per head, no intermediate buffer, and no selection matmul
+                    # (the old step 8 burned a (M, num_heads*64) x (64*num_heads, dim)
+                    # matmul per layer just to drop zero lanes).
+                    src_row_bytes = hd_pad * 2
+                    real_bytes = head_dim * 2
+                    dst_row_bytes = dim * 2
+                    for w in range(w0, w0 + nw):
+                        src_window = st['attn_output'] + w * num_heads * wa_pad * hd_pad * 2
+                        dst_window = st['attn_unpadded'] + w * wa * dim * 2
+                        for h in range(num_heads):
+                            pbi_strided_copy(
+                                ue, gpr_pbi,
+                                src_base=src_window + h * wa_pad * hd_pad * 2,
+                                dst_base=dst_window + h * real_bytes,
+                                count=wa,
+                                copy_bytes=real_bytes,
+                                src_stride=src_row_bytes,
+                                dst_stride=dst_row_bytes,
+                            )
+
+                    # --- 9. Output projection ---
+                    _pbi_set_on(ue, gpr_mm, M_win)
+                    ue.matmat_mul_core(
+                        M=M_win, K=dim, N=dim,
+                        A_DRAM_ADDR=st['attn_unpadded'] + a_off,
+                        B_DRAM_ADDR=lw['out_proj_weight'],
+                        OUTPUT_DRAM_ADDR=st['out_proj'] + a_off,
+                        C_DRAM_ADDR=lw['out_proj_bias'],
+                        bias_mode="broadcast_N",
+                        gpr_M_reg=gpr_mm,
+                    )
+
+                    # --- 10. Window reverse ---
+                    window_reverse_dram(ue,
+                        INPUT_DRAM_ADDR=st['out_proj'],
+                        OUTPUT_DRAM_ADDR=st['win_reverse'],
                         H=spatial, W=spatial, C=dim,
-                        shift_h=spatial - shift_size, shift_w=spatial - shift_size)
+                        window_size=self.WINDOW_SIZE,
+                        win_range=win_range)
+                self._region(_attention)
 
-                # --- 12. Residual add 1 ---
-                attn_spatial_addr = st['ln_output'] if shift_size > 0 else st['win_reverse']
-                chunk_elems = min(URAM_NEAR_FULL_ELEMENTS, M * dim)
-                for offset in range(0, M * dim, chunk_elems):
-                    take = min(chunk_elems, M * dim - offset)
-                    self.accelerator_memory_to_sram(
-                        accelerator_dram_address=layer_input_addr + offset * 2,
-                        sram_address=0x00000,
-                        element_size=take,
-                    )
-                    self.accelerator_memory_to_sram(
-                        accelerator_dram_address=attn_spatial_addr + offset * 2,
-                        sram_address=0x80000,
-                        element_size=take,
-                    )
-                    self.eltwise_add_core(
-                        vector_A_sram_start_addr=0x00000,
-                        vector_B_sram_start_addr=0x80000,
-                        vector_C_sram_wb_addr=0x00000,
-                        element_size=take,
-                    )
-                    self.sram_to_accelerator_memory(
-                        sram_address=0x00000,
-                        accelerator_dram_address=st['residual1'] + offset * 2,
-                        element_size=take,
+                # --- 11. Reverse cyclic shift (odd layers only; destination rows) ---
+                if shift_size > 0:
+                    def _unshift(ue, e):
+                        r0, nr = self._part(spatial, e)
+                        if nr == 0:
+                            return
+                        cyclic_shift_dram(ue,
+                            INPUT_DRAM_ADDR=st['win_reverse'],
+                            OUTPUT_DRAM_ADDR=st['ln_output'],
+                            H=spatial, W=spatial, C=dim,
+                            shift_h=spatial - shift_size, shift_w=spatial - shift_size,
+                            row_range=None if nr == spatial else (r0, r0 + nr))
+                    self._region(_unshift)
+
+                # --- 12-16. Residual, pre-MLP LN, MLP, residual (token rows) ---
+                def _mlp(ue, e):
+                    t0, n = self._rows64(M, e)
+                    if n == 0:
+                        return
+                    # --- 12. Residual add 1 ---
+                    _residual(ue, layer_input_addr, attn_spatial_addr, st['residual1'],
+                              t0 * dim, n * dim)
+
+                    # --- 13. Pre-MLP LayerNorm ---
+                    _pbi_set_on(ue, gpr_ln, n)
+                    ue.layer_norm_core_dram(
+                        M=n, N=dim,
+                        A_DRAM_ADDR=st['residual1'] + t0 * dim * 2,
+                        OUTPUT_DRAM_ADDR=st['mlp_ln'] + t0 * dim * 2,
+                        GAMMA_DRAM_ADDR=lw['ln_after_gamma'],
+                        BETA_DRAM_ADDR=lw['ln_after_beta'],
+                        gpr_M_reg=gpr_ln,
+                        ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[dim],
+                        INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[dim],
                     )
 
-                # --- 13. Pre-MLP LayerNorm ---
-                self._pbi_set(gpr_ln, M)
-                self.layer_norm_core_dram(
-                    M=M, N=dim,
-                    A_DRAM_ADDR=st['residual1'],
-                    OUTPUT_DRAM_ADDR=st['mlp_ln'],
-                    GAMMA_DRAM_ADDR=lw['ln_after_gamma'],
-                    BETA_DRAM_ADDR=lw['ln_after_beta'],
-                    gpr_M_reg=gpr_ln,
-                    ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[dim],
-                    INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[dim],
-                )
+                    # --- 14. MLP expand ---
+                    _pbi_set_on(ue, gpr_mm, n)
+                    ue.matmat_mul_core(
+                        M=n, K=dim, N=mlp_dim,
+                        A_DRAM_ADDR=st['mlp_ln'] + t0 * dim * 2,
+                        B_DRAM_ADDR=lw['mlp_expand_weight'],
+                        OUTPUT_DRAM_ADDR=st['mlp_mid'] + t0 * mlp_dim * 2,
+                        C_DRAM_ADDR=lw['mlp_expand_bias'],
+                        bias_mode="broadcast_N",
+                        gelu_enable=True,
+                        gpr_M_reg=gpr_mm,
+                    )
 
-                # --- 14. MLP expand ---
-                self._pbi_set(gpr_mm, M)
-                self.matmat_mul_core(
-                    M=M, K=dim, N=mlp_dim,
-                    A_DRAM_ADDR=st['mlp_ln'],
-                    B_DRAM_ADDR=lw['mlp_expand_weight'],
-                    OUTPUT_DRAM_ADDR=st['mlp_mid'],
-                    C_DRAM_ADDR=lw['mlp_expand_bias'],
-                    bias_mode="broadcast_N",
-                    gelu_enable=True,
-                    gpr_M_reg=gpr_mm,
-                )
+                    # --- 15. MLP contract ---
+                    _pbi_set_on(ue, gpr_mm, n)
+                    ue.matmat_mul_core(
+                        M=n, K=mlp_dim, N=dim,
+                        A_DRAM_ADDR=st['mlp_mid'] + t0 * mlp_dim * 2,
+                        B_DRAM_ADDR=lw['mlp_contract_weight'],
+                        OUTPUT_DRAM_ADDR=st['mlp_out'] + t0 * dim * 2,
+                        C_DRAM_ADDR=lw['mlp_contract_bias'],
+                        bias_mode="broadcast_N",
+                        gpr_M_reg=gpr_mm,
+                    )
 
-                # --- 15. MLP contract ---
-                self._pbi_set(gpr_mm, M)
-                self.matmat_mul_core(
-                    M=M, K=mlp_dim, N=dim,
-                    A_DRAM_ADDR=st['mlp_mid'],
-                    B_DRAM_ADDR=lw['mlp_contract_weight'],
-                    OUTPUT_DRAM_ADDR=st['mlp_out'],
-                    C_DRAM_ADDR=lw['mlp_contract_bias'],
-                    bias_mode="broadcast_N",
-                    gpr_M_reg=gpr_mm,
-                )
-
-                # --- 16. Residual add 2 ---
-                layer_output_addr = st['layer_input']
-                chunk_elems = min(URAM_NEAR_FULL_ELEMENTS, M * dim)
-                for offset in range(0, M * dim, chunk_elems):
-                    take = min(chunk_elems, M * dim - offset)
-                    self.accelerator_memory_to_sram(
-                        accelerator_dram_address=st['residual1'] + offset * 2,
-                        sram_address=0x00000,
-                        element_size=take,
-                    )
-                    self.accelerator_memory_to_sram(
-                        accelerator_dram_address=st['mlp_out'] + offset * 2,
-                        sram_address=0x80000,
-                        element_size=take,
-                    )
-                    self.eltwise_add_core(
-                        vector_A_sram_start_addr=0x00000,
-                        vector_B_sram_start_addr=0x80000,
-                        vector_C_sram_wb_addr=0x00000,
-                        element_size=take,
-                    )
-                    self.sram_to_accelerator_memory(
-                        sram_address=0x00000,
-                        accelerator_dram_address=layer_output_addr + offset * 2,
-                        element_size=take,
-                    )
+                    # --- 16. Residual add 2 ---
+                    _residual(ue, st['residual1'], st['mlp_out'], st['layer_input'],
+                              t0 * dim, n * dim)
+                self._region(_mlp)
 
                 _layer_iter += 1
                 if _smoke_layers is not None and _layer_iter >= _smoke_layers:
@@ -1666,123 +1935,136 @@ class Swin_UnifiedEngine(UnifiedEngine):
                 next_M = next_spatial * next_spatial
                 next_dim = dim * 2
 
-                patch_merging_gather_dram(self,
-                    INPUT_DRAM_ADDR=st['layer_input'],
-                    OUTPUT_DRAM_ADDR=st['merge_buf'],
-                    H=spatial, W=spatial, C=dim)
+                def _merge_gather(ue, e):
+                    r0, nr = self._part(next_spatial, e)   # output rows
+                    if nr == 0:
+                        return
+                    patch_merging_gather_dram(ue,
+                        INPUT_DRAM_ADDR=st['layer_input'],
+                        OUTPUT_DRAM_ADDR=st['merge_buf'],
+                        H=spatial, W=spatial, C=dim,
+                        row_range=None if nr == next_spatial else (r0, r0 + nr))
+                self._region(_merge_gather)
 
-                self._pbi_set(gpr_ln, next_M)
-                self.layer_norm_core_dram(
-                    M=next_M, N=4 * dim,
-                    A_DRAM_ADDR=st['merge_buf'],
-                    OUTPUT_DRAM_ADDR=st['merge_buf'],
-                    GAMMA_DRAM_ADDR=pmw['norm_gamma'],
-                    BETA_DRAM_ADDR=pmw['norm_beta'],
-                    gpr_M_reg=gpr_ln,
-                    ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[4 * dim],
-                    INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[4 * dim],
-                )
+                def _merge_reduce(ue, e):
+                    t0, n = self._rows64(next_M, e)
+                    if n == 0:
+                        return
+                    _pbi_set_on(ue, gpr_ln, n)
+                    ue.layer_norm_core_dram(
+                        M=n, N=4 * dim,
+                        A_DRAM_ADDR=st['merge_buf'] + t0 * 4 * dim * 2,
+                        OUTPUT_DRAM_ADDR=st['merge_buf'] + t0 * 4 * dim * 2,
+                        GAMMA_DRAM_ADDR=pmw['norm_gamma'],
+                        BETA_DRAM_ADDR=pmw['norm_beta'],
+                        gpr_M_reg=gpr_ln,
+                        ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[4 * dim],
+                        INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[4 * dim],
+                    )
 
-                self._pbi_set(gpr_mm, next_M)
-                self.matmat_mul_core(
-                    M=next_M, K=4 * dim, N=next_dim,
-                    A_DRAM_ADDR=st['merge_buf'],
-                    B_DRAM_ADDR=pmw['reduction'],
-                    OUTPUT_DRAM_ADDR=self.stage_tensors[s + 1]['layer_input'],
-                    gpr_M_reg=gpr_mm,
-                )
+                    _pbi_set_on(ue, gpr_mm, n)
+                    ue.matmat_mul_core(
+                        M=n, K=4 * dim, N=next_dim,
+                        A_DRAM_ADDR=st['merge_buf'] + t0 * 4 * dim * 2,
+                        B_DRAM_ADDR=pmw['reduction'],
+                        OUTPUT_DRAM_ADDR=self.stage_tensors[s + 1]['layer_input'] + t0 * next_dim * 2,
+                        gpr_M_reg=gpr_mm,
+                    )
+                self._region(_merge_reduce)
 
         # ================================================================
         # POST-ENCODER: final LN + avg pool + classifier (all on HW)
         # ================================================================
+        # Engine 0 only: 144 tokens, and the classifier's HW argmax is read off engine 0.
+        def _post_encoder(ue, e):
+            if e != 0:
+                return
+            # Final LayerNorm
+            ue.layer_norm_core_dram(
+                M=final_M, N=final_C,
+                A_DRAM_ADDR=self.stage_tensors[3]['layer_input'],
+                OUTPUT_DRAM_ADDR=self.FINAL_LN_OUTPUT_DRAM,
+                GAMMA_DRAM_ADDR=self.POST_ENCODER_LN_GAMMA,
+                BETA_DRAM_ADDR=self.POST_ENCODER_LN_BETA,
+                ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[final_C],
+            )
 
-        # Final LayerNorm
-        self.layer_norm_core_dram(
-            M=final_M, N=final_C,
-            A_DRAM_ADDR=self.stage_tensors[3]['layer_input'],
-            OUTPUT_DRAM_ADDR=self.FINAL_LN_OUTPUT_DRAM,
-            GAMMA_DRAM_ADDR=self.POST_ENCODER_LN_GAMMA,
-            BETA_DRAM_ADDR=self.POST_ENCODER_LN_BETA,
-            ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[final_C],
-        )
-
-        # Avg pool via eltwise accumulation: sum all 144 rows, then scale by 1/144
-        # (matmul can't be used here because LN output layout doesn't match B = (N, K))
-        dram_zero_fill(self, self.POOLED_OUTPUT_DRAM, final_C)
-        for row in range(final_M):
-            self.accelerator_memory_to_sram(
-                accelerator_dram_address=self.FINAL_LN_OUTPUT_DRAM + row * final_C * 2,
+            # Avg pool via eltwise accumulation: sum all 144 rows, then scale by 1/144
+            # (matmul can't be used here because LN output layout doesn't match B = (N, K))
+            dram_zero_fill(ue, self.POOLED_OUTPUT_DRAM, final_C)
+            for row in range(final_M):
+                ue.accelerator_memory_to_sram(
+                    accelerator_dram_address=self.FINAL_LN_OUTPUT_DRAM + row * final_C * 2,
+                    sram_address=0x00000,
+                    element_size=final_C,
+                )
+                ue.accelerator_memory_to_sram(
+                    accelerator_dram_address=self.POOLED_OUTPUT_DRAM,
+                    sram_address=0x80000,
+                    element_size=final_C,
+                )
+                ue.eltwise_add_core(
+                    vector_A_sram_start_addr=0x00000,
+                    vector_B_sram_start_addr=0x80000,
+                    vector_C_sram_wb_addr=0x80000,
+                    element_size=final_C,
+                )
+                ue.sram_to_accelerator_memory(
+                    sram_address=0x80000,
+                    accelerator_dram_address=self.POOLED_OUTPUT_DRAM,
+                    element_size=final_C,
+                )
+            # Scale by 1/144
+            ue.accelerator_memory_to_sram(
+                accelerator_dram_address=self.POOLED_OUTPUT_DRAM,
                 sram_address=0x00000,
                 element_size=final_C,
             )
-            self.accelerator_memory_to_sram(
-                accelerator_dram_address=self.POOLED_OUTPUT_DRAM,
-                sram_address=0x80000,
+            ue.broadcast_mul(
+                scalar=1.0 / final_M,
+                sram_start_addr=0x00000,
+                sram_wb_addr=0x00000,
                 element_size=final_C,
             )
-            self.eltwise_add_core(
-                vector_A_sram_start_addr=0x00000,
-                vector_B_sram_start_addr=0x80000,
-                vector_C_sram_wb_addr=0x80000,
-                element_size=final_C,
-            )
-            self.sram_to_accelerator_memory(
-                sram_address=0x80000,
+            ue.sram_to_accelerator_memory(
+                sram_address=0x00000,
                 accelerator_dram_address=self.POOLED_OUTPUT_DRAM,
                 element_size=final_C,
             )
-        # Scale by 1/144
-        self.accelerator_memory_to_sram(
-            accelerator_dram_address=self.POOLED_OUTPUT_DRAM,
-            sram_address=0x00000,
-            element_size=final_C,
-        )
-        self.broadcast_mul(
-            scalar=1.0 / final_M,
-            sram_start_addr=0x00000,
-            sram_wb_addr=0x00000,
-            element_size=final_C,
-        )
-        self.sram_to_accelerator_memory(
-            sram_address=0x00000,
-            accelerator_dram_address=self.POOLED_OUTPUT_DRAM,
-            element_size=final_C,
-        )
 
-        # Classifier: (1, 1536) @ (num_labels_pad, 1536)^T + bias -> (1, num_labels_pad)
-        # matmat_mul_core computes A @ B^T; B stored as (N, K) = (num_labels_pad, 1536)
-        # HW argmax is computed automatically for M=1 matmul
-        # Padded positions have zero weight+bias so they won't win argmax
-        self.matmat_mul_core(
-            M=1, K=final_C, N=self.NUM_LABELS_PAD,
-            A_DRAM_ADDR=self.POOLED_OUTPUT_DRAM,
-            B_DRAM_ADDR=self.CLASSIFIER_WEIGHT_DRAM,
-            OUTPUT_DRAM_ADDR=self.CLASSIFIER_OUTPUT_DRAM,
-            C_DRAM_ADDR=self.CLASSIFIER_BIAS_DRAM,
-            bias_mode="broadcast_N",
-        )
-
-        # HALT must be the LAST captured instruction so the HW stops at the end of
-        # the program; emitting it after stop_capture() (as before) left it out of the
-        # captured buffer entirely, so execution ran off into garbage DRAM and the
-        # queue never went idle (wait_queue timed out → stale argmax).
-        self.generate_instruction_halt()
-        self.stop_capture()
-
-        prog_addr = self.get_program_dram_addr()
-        self.write_captured_instructions_to_dram(prog_addr, chunk_bytes=self.DMA_CHUNK_BYTES)
-        self.allocate_program_dram(self.get_capture_instruction_size_bytes())
-        self.clear_capture_buffer()
-
-        return prog_addr
+            # Classifier: (1, 1536) @ (num_labels_pad, 1536)^T + bias -> (1, num_labels_pad)
+            # matmat_mul_core computes A @ B^T; B stored as (N, K) = (num_labels_pad, 1536)
+            # HW argmax is computed automatically for M=1 matmul
+            # Padded positions have zero weight+bias so they won't win argmax
+            ue.matmat_mul_core(
+                M=1, K=final_C, N=self.NUM_LABELS_PAD,
+                A_DRAM_ADDR=self.POOLED_OUTPUT_DRAM,
+                B_DRAM_ADDR=self.CLASSIFIER_WEIGHT_DRAM,
+                OUTPUT_DRAM_ADDR=self.CLASSIFIER_OUTPUT_DRAM,
+                C_DRAM_ADDR=self.CLASSIFIER_BIAS_DRAM,
+                bias_mode="broadcast_N",
+            )
+        self._region(_post_encoder)
+        return None
 
     def run_full_fused(self, pixel_values: torch.Tensor, program_addr: int, timeout: float = 900.0) -> int:
         """Run the fully-fused forward pass. Returns predicted class index (from HW argmax)."""
         image_chw = pixel_values.squeeze(0).to(torch.bfloat16)
         self.dma_to_accelerator_memory(self.IMAGE_DRAM, image_chw.contiguous().flatten())
+        if self.sched is not None:
+            if not self._flags_cleared:
+                self.sched.preclear_flags()   # recovers engines a killed run left spinning; clears stale flags
+                self._flags_cleared = True
+            self.sched.start_workers(self.worker_progs)   # workers first, every run
         self.start_execute_from_dram(program_addr)
         self.wait_queue(timeout)
         self.last_inference_hw_us = self.report_latency_in_us()  # device latency counter of this program
+        if self.sched is not None:
+            # The primary's last round already waited for every worker; this also surfaces
+            # a worker that never halted.
+            for _i, wk in enumerate(self.sched.workers, start=1):
+                wk.wait_queue(timeout)
+                assert not wk.is_queue_busy(), f"swin: worker engine {_i} did not halt"
         return self.get_arg_max_index()
 
 
@@ -1812,6 +2094,9 @@ def main():
     parser.add_argument("--run-from-bin", dest="run_from_bin", action="store_true",
                         help="Skip params packing and compile; load params.bin + programs.bin from swin_bin/ "
                              "(error if missing or stale). Default: repack and recompile.")
+    parser.add_argument("--engines", default="1", metavar="N|max",
+                        help="engines the forward pass is sharded across (default 1 = the "
+                             "single-engine program; 'max' = every core HW_INFO reports)")
     args = parser.parse_args()
 
     global _SILENT_MODE
@@ -1825,6 +2110,27 @@ def main():
     _original_print(f"FPGA profile: device={args.device}")
     _original_print(user_dma_core.hardware_info_summary())
 
+    # HW_INFO is the authority on how many cores the bitstream has: a worker that does not
+    # exist never raises its flag and the primary spins forever at the first barrier.
+    _cores = user_dma_core.ANDROMEDA_CORE_COUNT
+    if str(args.engines).lower() == "max":
+        assert _cores is not None, "--engines max: HW_INFO reports no core count"
+        engines = int(_cores)
+    else:
+        engines = int(args.engines)
+    assert engines >= 1, f"--engines {engines}: need at least 1"
+    assert _cores is None or engines <= int(_cores), \
+        f"--engines {engines} but the bitstream reports {_cores} core(s)"
+    if engines > 1 and args.run_from_bin:
+        _original_print(f"ERROR: --run-from-bin supports --engines 1 only: swin_bin/ holds the "
+                        f"single-engine program and no worker programs. Drop --run-from-bin to "
+                        f"compile for {engines} engines.")
+        sys.exit(1)
+    if engines > 1:
+        from multi_engine_decode import reset_engine_queues
+        reset_engine_queues(engines)
+    _original_print(f"  Engines: {engines}")
+
     # Load image
     image_path = args.image or os.path.join(SCRIPT_DIR, "../../test_samples/vette.jpg")
     pixel_values = preprocess_image(image_path)
@@ -1834,8 +2140,14 @@ def main():
     # Create engine (loads weights from bin or HF model)
     import time as _time
     t0 = _time.perf_counter()
-    ue = Swin_UnifiedEngine(script_dir=SCRIPT_DIR, run_from_bin=args.run_from_bin)
+    ue = Swin_UnifiedEngine(script_dir=SCRIPT_DIR, run_from_bin=args.run_from_bin,
+                            engines=engines)
     flop_meter = _install_flop_meter(ue)
+    if ue.sched is not None:
+        # Workers emit their shares of the program: count them into the same meter so the
+        # reported FLOPs stay the whole model's work, not engine 0's share.
+        for _wk in ue.sched.workers:
+            _install_flop_meter(_wk, flop_meter)
     t_weights = _time.perf_counter()
     _original_print(f"  Weights: {t_weights - t0:.3f}s")
 
@@ -1862,7 +2174,11 @@ def main():
         ue.program_flops = int(flop_meter["flops"] - flops_before)
         stop_c.set()
         timer_c.join()
-        ue.dump_programs(prog_addr)
+        if ue.NE == 1:
+            ue.dump_programs(prog_addr)
+        else:
+            _original_print(f"\n  Not saving swin_bin/: --engines {ue.NE} (the program image "
+                            f"is single-engine only)")
     t_compile = _time.perf_counter()
     _original_print(f"\r  Compile: {t_compile - t_weights:.3f}s")
 
@@ -1900,7 +2216,7 @@ def main():
     _flops = getattr(ue, "program_flops", None)
     result = {"decoded_text": label}
     result.update(_shared_report(
-        {"image": image_path, "size": f"{_orig}, resized to 384x384"}, 1,
+        {"image": image_path, "size": f"{_orig}, resized to 384x384"}, ue.NE,
         [("full_fused", ue.last_inference_hw_us / 1e6, _flops / 1e9 if _flops is not None else None)]))
     result["output"] = f"top-1: {label} (class {predicted_idx})"
     result["predicted_class"] = int(predicted_idx)
