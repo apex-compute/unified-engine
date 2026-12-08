@@ -805,8 +805,8 @@ TESTS = [
      "clear_dram_zero": True,
      "warning": "locateanything_3b INITIALIZATION IS INCOMPLETE: it reads DRAM it never writes. "
                 "The harness zero-fills DRAM before it; without that it fails on NaN leftovers."},
-    {"name": "mobilenetv2_224",   "script": "models/mobilenetv2/mobilenetv2_224_test.py",                    "max_engines": 1, "pass_check": _check_mbv2_224},
-    {"name": "mobilenetv2_ssd",   "script": "models/mobilenetv2/mobilenetv2_ssd_fpnlite_640_test.py",        "max_engines": 1, "pass_check": _check_mbv2_ssd},
+    {"name": "mobilenetv2_224",   "script": "models/mobilenetv2/mobilenetv2_224_test.py",                    "program_image_max_engines": 1, "pass_check": _check_mbv2_224},
+    {"name": "mobilenetv2_ssd",   "script": "models/mobilenetv2/mobilenetv2_ssd_fpnlite_640_test.py",        "program_image_max_engines": 1, "pass_check": _check_mbv2_ssd},
 
     # Encoder models take no --prompt and emit non-LM output (ASR transcription /
     # segmentation).
