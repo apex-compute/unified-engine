@@ -829,7 +829,7 @@ TESTS = [
      "warning": "mobilesam LEAVES NaN / inf IN DRAM (measured on a zeroed 8 GiB board: 21,248 NaN "
                 "elements at 0xE0000000.., 785,713 inf at 0x80000000.. and 0xD8000000..): a model "
                 "that reads uninitialised DRAM after it (parakeet) breaks."},
-    {"name": "swin",      "script": "models/swin/swin_test.py",                        "max_engines": 1, "pass_check": _check_swin},
+    {"name": "swin",      "script": "models/swin/swin_test.py",                        "program_image_max_engines": 1, "pass_check": _check_swin},
 
     # verapulse (pulsevla): SmolVLA-derived robot policy. No --prompt and no text output
     # -- vision -> prefix -> denoise, emitting a [50, 32] action chunk of which the first
