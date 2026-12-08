@@ -709,6 +709,10 @@ def _check_kokoro(text):
 MATH_PROMPT = "If x + 3 = 5, what is x?"
 
 # Where the default-off conv ports are tested instead (see "default_off" below).
+# The whole-graph ports that shard across engines (yolov5s/n, yolo26n/s, unet, bigcodec)
+# are NOT default-off: they run here at the board's engine count on an 8-engine, 8 GiB
+# board (the U50 nightly). On smaller boards they skip and user_hw_test.py
+# conv_model_tests() remains their single-engine check.
 _CONV_PORT_UHW = "user_hw_test.py conv_model_tests() runs it against its CPU reference (with FPGA cycles); use that"
 _CONV_PORT_NOT = "not in user_hw_test.py conv_model_tests() yet (it runs yolov5s/n, unet, dpdfnet, dpdfnet8khz, bigcodec)"
 
@@ -757,11 +761,13 @@ TESTS = [
     {"name": "gemma4_e4b",  "script": "models/gemma4_e4b/gemma4_e4b_test.py",           "pass_check": _check_gemma4_e4b_vlm, "extra_args": ["--image", "--max-new-tokens", "32"], "mode": "VLM", "image": "test_samples/yosemite.jpg", "prompt_desc": "Describe this image in detail. (default)", "no_device": True, "multi_core_max": 8},
     {"name": "gemma4_e4b_run_from_bin", "follows": "gemma4_e4b", "script": "models/gemma4_e4b/gemma4_e4b_test.py", "pass_check": _check_gemma4_e2b_vette, "run_from_bin": True, "extra_args": ["--image", "test_samples/vette.jpg", "--max-new-tokens", "32"], "mode": "VLM/bin reuse", "image": "test_samples/vette.jpg", "prompt_desc": "Describe this image in detail. (default)", "no_device": True, "multi_core_max": 8},
     {"name": "llama3.2_1b", "script": "models/llama3.2_1b/llama3.2_1b_test.py",  "replay_max_engines": 1, "prompt": MATH_PROMPT, "pass_check": _check_x_equals_2, "multi_core_max": 8},
-    {"name": "llama3.2_3b", "script": "models/llama3.2_3b/llama3.2_3b_test.py", "prompt": MATH_PROMPT, "max_engines": 1, "pass_check": _check_x_equals_2},
+    {"name": "llama3.2_3b", "script": "models/llama3.2_3b/llama3.2_3b_test.py", "replay_max_engines": 1, "prompt": MATH_PROMPT, "pass_check": _check_x_equals_2},
     {"name": "qwen3_0.6b",  "script": "models/qwen3_0.6b/qwen3_0.6b_test.py",    "replay_max_engines": 1, "prompt": MATH_PROMPT, "pass_check": _check_math_opening, "extra_args": ["--max-new-tokens", "32"], "multi_core_max": 8,
      "multi_engine_warning": "qwen3_0.6b PREFILL RUNS ON ONE ENGINE: only decode is sharded, so --multi-core N speeds up decode alone (2 engines on kintex7: prefill 1.00x, decode 1.44x)."},
-    {"name": "qwen3_1.7b",  "script": "models/qwen3_1.7b/qwen3_1.7b_test.py",   "prompt": MATH_PROMPT, "max_engines": 1, "pass_check": _check_math_opening, "extra_args": ["--max-new-tokens", "32"]},
-    {"name": "qwen3_4b",    "script": "models/qwen3_4b/qwen3_4b_test.py",       "prompt": MATH_PROMPT, "max_engines": 1, "pass_check": _check_math_opening, "extra_args": ["--max-new-tokens", "32"]},
+    # qwen3_1.7b / qwen3_4b run at the board's engine count (--engines): prefill rows and
+    # decode columns sharded; above one engine they write no program image.
+    {"name": "qwen3_1.7b",  "script": "models/qwen3_1.7b/qwen3_1.7b_test.py",   "program_image_max_engines": 1, "prompt": MATH_PROMPT, "pass_check": _check_math_opening, "extra_args": ["--max-new-tokens", "32"]},
+    {"name": "qwen3_4b",    "script": "models/qwen3_4b/qwen3_4b_test.py",       "program_image_max_engines": 1, "prompt": MATH_PROMPT, "pass_check": _check_math_opening, "extra_args": ["--max-new-tokens", "32"]},
     {"name": "qwen3.5_2b",  "script": "models/qwen3.5_2b/qwen3.5_2b_test.py",   "program_image_max_engines": 1, "prompt": MATH_PROMPT, "pass_check": _check_math_opening, "extra_args": ["--max-new-tokens", "32"], "multi_core_max": 8,
      "multi_engine_warning": "qwen3.5_2b PREFILL IS SINGLE-ENGINE: only decode counts as multi-engine (2 engines on kintex7: prefill 1.06x, decode ~1.07x, 0.8 tok/s)."},
     # qwen3.5_2b VLM: FPGA vision encoder (--vision-enable defaults to on-FPGA vision)
@@ -797,12 +803,14 @@ TESTS = [
     # behind it decoded only '!' and found no boxes (2026-11-21 single-engine pass at
     # 132af58); on zeroed DRAM it passes. Until its setup is fixed the harness zeroes
     # DRAM before it, and says so loudly.
-    {"name": "locateanything_3b", "script": "models/locateanything_3b/locateanything_3b_test.py",            "max_engines": 1, "pass_check": _check_locateanything,
+    # Runs at the board's engine count (--engines); above one engine it writes no
+    # program image (worker programs are not in programs.bin).
+    {"name": "locateanything_3b", "script": "models/locateanything_3b/locateanything_3b_test.py",            "program_image_max_engines": 1, "pass_check": _check_locateanything,
      "clear_dram_zero": True,
      "warning": "locateanything_3b INITIALIZATION IS INCOMPLETE: it reads DRAM it never writes. "
                 "The harness zero-fills DRAM before it; without that it fails on NaN leftovers."},
-    {"name": "mobilenetv2_224",   "script": "models/mobilenetv2/mobilenetv2_224_test.py",                    "max_engines": 1, "pass_check": _check_mbv2_224},
-    {"name": "mobilenetv2_ssd",   "script": "models/mobilenetv2/mobilenetv2_ssd_fpnlite_640_test.py",        "max_engines": 1, "pass_check": _check_mbv2_ssd},
+    {"name": "mobilenetv2_224",   "script": "models/mobilenetv2/mobilenetv2_224_test.py",                    "program_image_max_engines": 1, "pass_check": _check_mbv2_224},
+    {"name": "mobilenetv2_ssd",   "script": "models/mobilenetv2/mobilenetv2_ssd_fpnlite_640_test.py",        "program_image_max_engines": 1, "pass_check": _check_mbv2_ssd},
 
     # Encoder models take no --prompt and emit non-LM output (ASR transcription /
     # segmentation).
@@ -810,7 +818,8 @@ TESTS = [
     # data mobilesam leaves) it decodes 640 garbage tokens; on zeros, random bf16 or its
     # own previous run it is fine. Until its setup is fixed the harness zeroes DRAM
     # before it, and says so loudly.
-    {"name": "parakeet",  "script": "models/parakeet/parakeet_test.py",        "max_engines": 1, "pass_check": _check_parakeet,
+    # Runs at the run's engine count (--engines): stem + encoder sharded, TDT decoder on engine 0.
+    {"name": "parakeet",  "script": "models/parakeet/parakeet_test.py",        "pass_check": _check_parakeet,
      "clear_dram_zero": True,
      "warning": "parakeet INITIALIZATION IS INCOMPLETE: it reads DRAM it never writes. "
                 "The harness zero-fills DRAM before it; without that it fails on NaN leftovers."},
@@ -820,11 +829,11 @@ TESTS = [
     # the signature matches. Runs at the run's engine count (--engines); the sharded
     # stem/encoder was first HW-checked on 2 engines on 2026-11-21.
     {"name": "moonshine", "script": "models/moonshine/moonshine_test.py",      "pass_check": _check_moonshine},
-    {"name": "mobilesam", "script": "models/mobilesam/mobilesam_test.py",      "max_engines": 1, "pass_check": _check_nonempty,
+    {"name": "mobilesam", "script": "models/mobilesam/mobilesam_test.py",      "program_image_max_engines": 1, "pass_check": _check_nonempty,
      "warning": "mobilesam LEAVES NaN / inf IN DRAM (measured on a zeroed 8 GiB board: 21,248 NaN "
                 "elements at 0xE0000000.., 785,713 inf at 0x80000000.. and 0xD8000000..): a model "
                 "that reads uninitialised DRAM after it (parakeet) breaks."},
-    {"name": "swin",      "script": "models/swin/swin_test.py",                        "max_engines": 1, "pass_check": _check_swin},
+    {"name": "swin",      "script": "models/swin/swin_test.py",                        "program_image_max_engines": 1, "pass_check": _check_swin},
 
     # verapulse (pulsevla): SmolVLA-derived robot policy. No --prompt and no text output
     # -- vision -> prefix -> denoise, emitting a [50, 32] action chunk of which the first
@@ -870,14 +879,14 @@ TESTS = [
     # (conv_model_tests(): FPGA vs CPU reference, FPGA cycles). The entries stay as
     # an interface; name one with --only, or set UE_RUN_CONV_MODELS=1, to run it here.
     # flux2_klein_4b_vae above stays in the default run.
-    {"name": "yolov5s", "script": "models/yolov5s/yolov5s_test.py", "pass_check": _check_yolov5s, "image": "test_samples/vette.jpg", "default_off": _CONV_PORT_UHW},
-    {"name": "yolov5n", "script": "models/yolov5n/yolov5n_test.py", "pass_check": _check_yolov5n, "image": "test_samples/people.jpg", "default_off": _CONV_PORT_UHW},
-    {"name": "yolo26n", "script": "models/yolo26n/yolo26n_test.py", "pass_check": _check_yolo26n, "image": "test_samples/people.jpg", "default_off": _CONV_PORT_NOT},
-    {"name": "yolo26s", "script": "models/yolo26s/yolo26s_test.py", "pass_check": _check_yolo26s, "image": "test_samples/people.jpg", "default_off": _CONV_PORT_NOT},
-    {"name": "unet",    "script": "models/unet/unet_test.py",       "pass_check": _check_unet,    "image": "test_samples/vette.jpg",  "default_off": _CONV_PORT_UHW},
+    {"name": "yolov5s", "script": "models/yolov5s/yolov5s_test.py", "pass_check": _check_yolov5s, "image": "test_samples/vette.jpg", "minimum_engines": 8, "required_dram_gib": 8},
+    {"name": "yolov5n", "script": "models/yolov5n/yolov5n_test.py", "pass_check": _check_yolov5n, "image": "test_samples/people.jpg", "minimum_engines": 8, "required_dram_gib": 8},
+    {"name": "yolo26n", "script": "models/yolo26n/yolo26n_test.py", "pass_check": _check_yolo26n, "image": "test_samples/people.jpg", "minimum_engines": 8, "required_dram_gib": 8},
+    {"name": "yolo26s", "script": "models/yolo26s/yolo26s_test.py", "pass_check": _check_yolo26s, "image": "test_samples/people.jpg", "minimum_engines": 8, "required_dram_gib": 8},
+    {"name": "unet",    "script": "models/unet/unet_test.py",       "pass_check": _check_unet,    "image": "test_samples/vette.jpg",  "minimum_engines": 8, "required_dram_gib": 8},
     {"name": "dpdfnet", "script": "models/dpdfnet/dpdfnet_test.py", "pass_check": _check_dpdfnet, "audio": "test_samples/apex.wav",   "default_off": _CONV_PORT_UHW},
     {"name": "dpdfnet8khz", "script": "models/dpdfnet8khz/dpdfnet8khz_test.py", "pass_check": _check_dpdfnet8khz, "audio": "test_samples/apex.wav", "default_off": _CONV_PORT_UHW},
-    {"name": "bigcodec", "script": "models/bigcodec/bigcodec_test.py", "pass_check": _check_bigcodec, "audio": "test_samples/apex.wav", "default_off": _CONV_PORT_UHW},
+    {"name": "bigcodec", "script": "models/bigcodec/bigcodec_test.py", "pass_check": _check_bigcodec, "audio": "test_samples/apex.wav", "minimum_engines": 8, "required_dram_gib": 8},
 
 ]
 

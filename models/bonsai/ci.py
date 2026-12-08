@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run and verify Bonsai CI benchmarks for the selected 128-lane device.
 
-Run: python models/bonsai/ci.py run --dev xdma0
+Run: python models/bonsai/ci.py run --dev xdma0 [--engines N|max]
 Report: python models/bonsai/ci.py report --results bonsai_results --expected-sha SHA
 
 Model weights, converted files and bundles stay in their model directories.
@@ -62,8 +62,13 @@ def validate_model(directory, model, label, identity):
             'unexpected benchmark context or generation budget')
     version = bundle['format_version']
     require(bundle['format'] == 'andromeda-bonsai-host-decoder'
-            and type(version) is int and version in (3, 4),
+            and type(version) is int and version in (3, 4, 5),
             'obsolete decoder bundle')
+    # Version 5 is the --engines N > 1 image; it must say how many engines ran.
+    engines = bundle['engines']['count'] if version == 5 else 1
+    require(type(engines) is int and engines >= (2 if version == 5 else 1)
+            and report.get('engines', 1) == engines
+            and engines <= identity['hardware']['core_count'], 'engine count mismatch')
     output_mode = bundle.get('output_mode', 'logits' if version == 3 else None)
     require(output_mode in ('argmax', 'logits') and (version != 3 or output_mode == 'logits'),
             'unsupported decoder output mode')
@@ -97,13 +102,16 @@ def validate_model(directory, model, label, identity):
         # count. Version 4 reports must identify their selected output path.
         require(trial.get('output_mode', 'logits' if version == 3 else None) == output_mode,
                 'trial output mode mismatch')
-        if version == 4 or 'argmax_register_bytes' in trial:
+        if version >= 4 or 'argmax_register_bytes' in trial:
             count = trial.get('argmax_register_bytes')
-            require(type(count) is int and count == (len(expected) * 4 if output_mode == 'argmax' else 0),
+            require(type(count) is int and count == (len(expected) * 4 * engines
+                                                     if output_mode == 'argmax' else 0),
                     'invalid argmax readback byte count')
-        if version == 4 or 'logits_readback_bytes' in trial:
+        if version >= 4 or 'logits_readback_bytes' in trial:
+            # N engines compare one 64-byte candidate logit window per engine.
             count = trial.get('logits_readback_bytes')
-            require(type(count) is int and (count == 0 if output_mode == 'argmax'
+            require(type(count) is int and (count == (0 if engines == 1 else len(expected) * 64 * engines)
+                                            if output_mode == 'argmax'
                     else count > 0 and count % (len(expected) * 256) == 0),
                     'invalid logits readback byte count')
         require(trial['prompt_evaluations'] == len(prompt) and trial['decode_evaluations'] == 64
@@ -144,8 +152,10 @@ def validate_model(directory, model, label, identity):
                 program_bytes=report['program_bytes'],
                 time_to_first_token_including_setup_seconds=report['time_to_first_token_including_setup_seconds'])
     # Preserve the saved-summary shape of historical version-3 evidence.
-    if version == 4:
+    if version >= 4:
         result['output_mode'] = output_mode
+    if version == 5:
+        result['engines'] = engines
     return result
 
 
@@ -389,6 +399,9 @@ def run(args):
         validate_identity(identity, identity['host_sha'])
         require(core.UE_VECTOR_SIZE == 128, 'host must select 128 lanes before importing the driver')
         width = identity['hardware']['axi_data_width_bits']
+        cores = identity['hardware']['core_count']
+        engines = cores if args.engines == 'max' else int(args.engines)
+        require(1 <= engines <= cores, f'--engines {args.engines}: the FPGA reports {cores} engine(s)')
         for model, label in MODELS:
             output = directory / f'{model}_benchmark.json'
             output.unlink(missing_ok=True)
@@ -404,14 +417,16 @@ def run(args):
             command = [sys.executable, str(entry)]
             progress(f'{model}_compile')
             run_logged(command + ['--compile-only', '--axi-width', str(width),
-                                  '--context-length', '4096'], directory / f'{model}_compile.log')
+                                  '--context-length', '4096', '--engines', str(engines)],
+                       directory / f'{model}_compile.log')
             shutil.copyfile(model_dir / 'bundle/bundle.json', directory / f'{model}_bundle.json')
             shutil.copyfile(model_dir / 'converted/manifest.json', directory / f'{model}_model.json')
             progress(f'{model}_generation_and_cpu_verification')
             run_logged(command + ['--dev', args.dev, '--expected-version', identity['hardware']['fpga_version'],
                                   '--context-length', '4096', '--prompt', PROMPT,
                                   '--max-new-tokens', '65', '--trials', '3', '--timeout', '600',
-                                  '--verify-readback', '--verify', '--output', str(output)],
+                                  '--verify-readback', '--verify', '--output', str(output),
+                                  '--engines', str(engines)],
                        directory / f'{model}_benchmark.log')
         progress('validating_results')
         require(source_snapshot(args.expected_sha) == (source_identity, patch),
@@ -442,6 +457,8 @@ def main(argv=None):
     execution.add_argument('--results', type=Path, default=PCIE / 'bonsai_results')
     execution.add_argument('--expected-sha', default=os.environ.get('ANDROMEDA_TEST_SHA') or None)
     execution.add_argument('--image', type=Path, default=os.environ.get('ANDROMEDA_TEST_IMAGE') or None)
+    execution.add_argument('--engines', default='1',
+                           help="Engines per model: a number or 'max' (default 1)")
     report = subparsers.add_parser('report', help='Validate raw evidence and write the throughput table')
     report.add_argument('--results', type=Path, required=True)
     report.add_argument('--expected-sha', required=True, help='Expected host source SHA')

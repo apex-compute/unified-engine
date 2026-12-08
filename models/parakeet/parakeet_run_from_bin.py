@@ -98,11 +98,9 @@ PARAKEET_PROGRAM_BASE = 0xF0000000   # 256 MB for compiled instruction programs
 class Parakeet_UnifiedEngine(UnifiedEngine):
     """UnifiedEngine subclass for Parakeet-TDT-0.6B."""
 
-    def __init__(self, script_dir=None, clock_period_ns=None, engine_slave=False):
-        program_base = PARAKEET_PROGRAM_BASE + 0x08000000 if engine_slave else PARAKEET_PROGRAM_BASE
-        engine_base = user_dma_core.UE_0_BASE_ADDR + 0x00010000 if engine_slave else user_dma_core.UE_0_BASE_ADDR
-        super().__init__(BASE_ADDR=engine_base, params_dram_base=PARAKEET_PARAMS_BASE, tensor_dram_base=PARAKEET_TENSOR_BASE, program_dram_base=program_base, clock_period_ns=clock_period_ns)
-        self.engine_slave = engine_slave
+    def __init__(self, script_dir=None, clock_period_ns=None):
+        program_base = PARAKEET_PROGRAM_BASE
+        super().__init__(BASE_ADDR=user_dma_core.UE_0_BASE_ADDR, params_dram_base=PARAKEET_PARAMS_BASE, tensor_dram_base=PARAKEET_TENSOR_BASE, program_dram_base=program_base, clock_period_ns=clock_period_ns)
         self.script_dir = script_dir or SCRIPT_DIR
         # Hang prevention: stop stale execution, write HALT to program base
         self.start_capture()
@@ -144,16 +142,6 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
         self.TOKEN_REG = regs.get("TOKEN_REG", 1)
         self.ENC_T_REG = regs.get("ENC_T_REG", 2)
         self.TMP_REG = regs.get("TMP_REG", 3)
-
-    def copy_dram_layout(self, source):
-        """Copy weight and tensor DRAM addresses from master engine for dual-engine mode."""
-        if hasattr(source, 'w'):
-            self.w = source.w
-        if hasattr(source, 'layer_addrs'):
-            self.layer_addrs = source.layer_addrs
-        for attr in dir(source):
-            if attr.endswith('_DRAM') and isinstance(getattr(source, attr), int):
-                setattr(self, attr, getattr(source, attr))
 
     def isa_add_set_core(self, dst_reg_idx, immediate_value, timeout_s=10.0):
         """Set one ISA register to an immediate value via minimal program execution."""
@@ -327,9 +315,8 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
     def load_programs(self, L_pad):
         """Load compiled programs from bin. Returns dict of {name: dram_addr} or None if not found."""
         bin_dir = os.path.join(self.script_dir, "parakeet_bin")
-        suffix = "_slave" if self.engine_slave else ""
-        bin_path = os.path.join(bin_dir, f"programs{suffix}.bin")
-        meta_path = os.path.join(bin_dir, f"programs{suffix}.json")
+        bin_path = os.path.join(bin_dir, "programs.bin")
+        meta_path = os.path.join(bin_dir, "programs.json")
         if not os.path.exists(bin_path) or not os.path.exists(meta_path):
             return None
         with open(meta_path) as f:
@@ -337,6 +324,8 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
         if manifest.get("L_pad") != L_pad:
             _original_print(f"  Bin L_pad={manifest.get('L_pad')} != current {L_pad}, recompiling")
             return None
+        if manifest.get("engines", 1) != 1:
+            raise SystemExit(_multi_engine_refusal(manifest["engines"]))
         with open(bin_path, "rb") as f:
             all_bytes = f.read()
         addrs = {}
@@ -442,6 +431,13 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
         return tokens
 
 
+def _multi_engine_refusal(n):
+    return (f"parakeet_run_from_bin.py is single-engine only, and the program image in {BIN_DIR} was compiled "
+            f"for --engines {n}. Replay a multi-engine image with "
+            f"`python models/parakeet/parakeet_test.py --run-from-bin --engines {n}`, or rebuild a "
+            f"single-engine image with `parakeet_test.py --engines 1`.")
+
+
 def check_bins_early():
     missing = []
     for name in ("params.bin", "params.json", "programs.bin", "programs.json"):
@@ -468,7 +464,12 @@ def main():
     parser.add_argument("--cycle", type=float, default=None, help='Clock cycle time in ns. Overrides --device default.')
     parser.add_argument("--device", type=str, default="kintex7", help='FPGA board profile (kintex7, rk, puzhi, bittware, bittware_256, alveo, efinix).')
     parser.add_argument("--max-seconds", type=float, default=None)
+    parser.add_argument("--engines", type=str, default="1",
+                        help="Only 1 is supported here; multi-engine images replay via parakeet_test.py --run-from-bin --engines N")
     args = parser.parse_args()
+    if args.engines.strip() != "1":
+        raise SystemExit(f"--engines {args.engines}: parakeet_run_from_bin.py is single-engine only; use "
+                         f"`python models/parakeet/parakeet_test.py --run-from-bin --engines {args.engines}`")
 
     missing = check_bins_early()
     if missing:
@@ -476,6 +477,10 @@ def main():
         for f in missing:
             _original_print(f"  {os.path.join(BIN_DIR, f)}")
         return
+    with open(os.path.join(BIN_DIR, "programs.json")) as _f:
+        _img_engines = json.load(_f).get("engines", 1)
+    if _img_engines != 1:
+        raise SystemExit(_multi_engine_refusal(_img_engines))
 
     cfg = load_config()
     set_dma_device("efinix" if args.device == "efinix" else args.dev)
@@ -502,7 +507,7 @@ def main():
         waveform = waveform[:, :int(args.max_seconds * cfg["preprocessing"]["sample_rate"])]
 
     audio_dur = waveform.shape[1] / cfg["preprocessing"]["sample_rate"]
-    _original_print(f"Parakeet-TDT-0.6B on {user_dma_core.DMA_DEVICE_H2C} ({audio_dur:.1f}s audio) [dual-engine]")
+    _original_print(f"Parakeet-TDT-0.6B on {user_dma_core.DMA_DEVICE_H2C} ({audio_dur:.1f}s audio) [single engine]")
 
     global _SILENT_MODE
     _SILENT_MODE = True
@@ -584,13 +589,6 @@ def main():
     tok_prog       = loaded["tok"]
     dur_prog       = loaded["dur"]
     restore_prog   = loaded["restore"]
-
-    engine2 = Parakeet_UnifiedEngine(clock_period_ns=clock, engine_slave=True)
-    engine2.copy_dram_layout(engine)
-    # Slave engine: only use if programs were compiled for the slave base address.
-    # programs_slave.bin copied from programs.bin has JUMPs targeting the wrong base,
-    # so disable slave execution (single-engine mode matches parakeet_test.py).
-    use_slave = False
 
     engine.progs = {"pred": (pred_prog, 0), "joint_tok": (tok_prog, 0), "joint_dur": (dur_prog, 0), "state_restore": (restore_prog, 0)}
 

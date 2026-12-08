@@ -21,7 +21,7 @@ Hardware needs the RK AXI-256 CONV/MAXPOOL queue-CONFIG image.
 
 Usage:
   python models/bigcodec/bigcodec_test.py --dev xdma0 [--input test_samples/apex.wav]
-                                          [--run-from-bin] [--no-ref]
+                                          [--run-from-bin] [--no-ref] [--engines N|max]
 """
 
 from __future__ import annotations
@@ -108,6 +108,21 @@ def _discard_corrupt(path: Path, *, zip_archive: bool = False, sha256: str | Non
         path.unlink()
 
 
+def _resolve_engines(args) -> int:
+    """--engines N|max -> int; max reads HW_INFO."""
+    value = str(args.engines).strip().lower()
+    if value != "max":
+        engines = int(value)
+        if engines < 1:
+            raise SystemExit("--engines must be >= 1")
+        return engines
+    for path in (MODELS_DIR / "yolov5s", MODELS_DIR.parent):
+        if str(path) not in sys.path:
+            sys.path.insert(0, str(path))
+    from whole_graph_engines import resolve_engines
+    return resolve_engines("max", dev=args.dev, device=args.device)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="BigCodec on the UnifiedEngine FPGA (CI entry)")
     ap.add_argument("--dev", default="xdma0", help="XDMA device name")
@@ -122,13 +137,19 @@ def main(argv=None) -> int:
                     help="skip compiling and run the existing bin (error if missing)")
     ap.add_argument("--no-ref", action="store_true",
                     help="skip the CPU round trip and the waveform/token comparison")
+    ap.add_argument("--engines", default="1",
+                    help="engines to shard the program across (N, or max = what the board "
+                         "reports; default 1). N>1 builds and runs a separate _e<N> bin")
     args = ap.parse_args(argv)
+    engines = _resolve_engines(args)
+    bin_path = BIN if engines == 1 else BIN.with_name(f"{BIN.stem}_e{engines}{BIN.suffix}")
+    engine_args = ["--engines", str(engines)]
 
     py = sys.executable
     clip = args.input.resolve()
     timings = {}
     manifest = json.loads((SCRIPT_DIR / "upstream_manifest.json").read_text())
-    _discard_corrupt(BIN, zip_archive=True, tag="bigcodec_test")
+    _discard_corrupt(bin_path, zip_archive=True, tag="bigcodec_test")
     _discard_corrupt(CHECKPOINT, zip_archive=True, sha256=manifest["checkpoint"]["sha256"],
                      tag="bigcodec_test")
 
@@ -140,26 +161,26 @@ def main(argv=None) -> int:
                 print(f"[bigcodec_test] checkpoint fetch failed (rc={rc})")
                 return rc or 1
         cmd = [py, "-u", str(COMPILE), "--input", str(clip), "--checkpoint", str(CHECKPOINT),
-               "--output", str(BIN)] + COMPILE_FLAGS
+               "--output", str(bin_path)] + COMPILE_FLAGS + engine_args
         cmd.append("--force")
         rc, _, _ = _stream(cmd)
         timings["compile_s"] = round(time.perf_counter() - t0, 3)
-        if rc != 0 or not BIN.is_file():
-            print(f"[bigcodec_test] compile failed (rc={rc}); bin missing: {BIN}")
+        if rc != 0 or not bin_path.is_file():
+            print(f"[bigcodec_test] compile failed (rc={rc}); bin missing: {bin_path}")
             return rc or 1
-    elif not BIN.is_file():
-        print(f"[bigcodec_test] --run-from-bin: bin missing: {BIN} "
+    elif not bin_path.is_file():
+        print(f"[bigcodec_test] --run-from-bin: bin missing: {bin_path} "
               f"(run once without --run-from-bin to compile it)")
         return 1
     else:
-        print(f"[bigcodec_test] reusing bin {BIN}")
+        print(f"[bigcodec_test] reusing bin {bin_path}")
         timings["compile_s"] = 0.0
 
     fpga_wav = BIN_DIR / f"ci_{clip.stem}_fpga.wav"
     fpga_tokens = BIN_DIR / f"ci_{clip.stem}_fpga.tokens.npz"
-    cmd = [py, "-u", str(RUNNER), "--bin", str(BIN), "--input", str(clip),
+    cmd = [py, "-u", str(RUNNER), "--bin", str(bin_path), "--input", str(clip),
            "--output", str(fpga_wav), "--tokens", str(fpga_tokens),
-           "--dev", args.dev, "--device", "rk", "--timeout", str(args.timeout)]
+           "--dev", args.dev, "--device", "rk", "--timeout", str(args.timeout)] + engine_args
     t0 = time.perf_counter()
     rc, result, _ = _stream(cmd)
     timings["run_s"] = round(time.perf_counter() - t0, 3)
@@ -224,8 +245,9 @@ def main(argv=None) -> int:
                 result["ref_compare_error"] = f"decoder-only comparison failed (rc={rc})"
 
     result.update(timings)
+    result.setdefault("engines", engines)
     result["ci_entry"] = "bigcodec_test.py"
-    result["bin"] = str(BIN)
+    result["bin"] = str(bin_path)
     print("TEST_RESULT:" + json.dumps(result, separators=(",", ":"), allow_nan=False), flush=True)
     return 0
 

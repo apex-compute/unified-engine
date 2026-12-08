@@ -18,6 +18,7 @@ from bigcodec_precompiled import (DEFAULT_BIN, StreamingEngine, WholeGraphBacken
                                   load_artifact, udc)
 from bigcodec_layout import layout_for_hardware
 from yolov5_common import configure_hardware_runtime
+from whole_graph_engines import engine_count, engine_suffix, parse_engines, resolve_engines
 
 DEFAULT_INPUT = Path(__file__).resolve().parents[1] / "test_samples" / "apex.wav"
 
@@ -49,9 +50,13 @@ def validate_dram_capacity(hardware, dram_size_gb):
         raise ValueError('FPGA must report a positive integer DRAM capacity in GiB')
     base = udc.DRAM_START_ADDR
     addressable_bytes = min(dram_size_gb * 2**30, 0x100000000 - base)
-    required_end = max(hardware['model_base'] + hardware['model_image'].numel(),
-                       hardware['tensor_end'],
-                       hardware['input_address'] + hardware['input_bytes'])
+    ends = [hardware['model_base'] + hardware['model_image'].numel(), hardware['tensor_end'],
+            hardware['input_address'] + hardware['input_bytes']]
+    multi = hardware.get('multi_engine')
+    if multi is not None:
+        ends += [image['address'] + image['size'] for image in multi['images']]
+        ends += [worker['scratch_address'] + worker['scratch_bytes'] for worker in multi['workers']]
+    required_end = max(ends)
     required_bytes = required_end - base
     if required_bytes <= 0 or required_bytes > addressable_bytes:
         raise ValueError(
@@ -66,7 +71,8 @@ def validate_dram_capacity(hardware, dram_size_gb):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--bin', type=Path, default=DEFAULT_BIN)
+    parser.add_argument('--bin', type=Path,
+                        help='default: bigcodec_bin/bigcodec-andromeda[_e<N>].bin')
     parser.add_argument('--input', type=Path, default=DEFAULT_INPUT, help='WAV input (default: %(default)s)')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--tokens', type=Path)
@@ -78,7 +84,13 @@ def main():
     parser.add_argument('--timeout', type=float, default=300)
     parser.add_argument('--expected-version', type=lambda value: int(value, 0),
                         help='Require this FPGA build before reset/upload (for controlled comparisons)')
+    parser.add_argument('--engines', type=parse_engines, default=1,
+                        help='engines the bin was compiled for (N, or max = what the board reports); '
+                             'a bin built for another count is refused')
     args = parser.parse_args()
+    if args.bin is None and args.engines != 'max':
+        args.bin = DEFAULT_BIN.with_name(
+            DEFAULT_BIN.stem + engine_suffix(args.engines) + DEFAULT_BIN.suffix)
     if args.output.suffix.lower() != '.wav':
         parser.error('--output must be a WAV file')
     if args.tokens is None:
@@ -86,7 +98,8 @@ def main():
     if args.report is None:
         args.report = args.output.with_suffix('.metrics.json')
     try:
-        validate_output_paths(args.input, args.bin, args.output, args.tokens, args.report)
+        validate_output_paths(args.input, DEFAULT_BIN if args.bin is None else args.bin,
+                              args.output, args.tokens, args.report)
     except ValueError as error:
         parser.error(str(error))
     if args.cpu_core is not None and args.cpu_core not in os.sched_getaffinity(0):
@@ -102,12 +115,23 @@ def main():
         device=args.device, dev=args.dev, cycle_override_ns=None)
     if info.axi_data_width_bits != 256:
         parser.error('BigCodec bin requires an AXI256 FPGA')
+    engines = resolve_engines(args.engines)
+    if args.bin is None:
+        args.bin = DEFAULT_BIN.with_name(DEFAULT_BIN.stem + engine_suffix(engines) + DEFAULT_BIN.suffix)
+        try:
+            validate_output_paths(args.input, args.bin, args.output, args.tokens, args.report)
+        except ValueError as error:
+            parser.error(str(error))
     began = time.perf_counter()
     bin_sha256 = sha256_file(args.bin)
     payload = load_artifact(args.bin)
     if sha256_file(args.bin) != bin_sha256:
         raise RuntimeError('BigCodec bin changed while it was being loaded')
     artifact_load_s = time.perf_counter() - began
+    bin_engines = engine_count(payload['hardware'])
+    if bin_engines != engines:
+        raise SystemExit(f'{args.bin} was compiled for {bin_engines} engine(s) but --engines is '
+                         f'{engines}; recompile with bigcodec_compile.py --engines {engines}')
     preprocessing = time.perf_counter()
     audio, metadata = read_audio(args.input)
     padded = pad_audio(audio)

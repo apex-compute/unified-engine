@@ -45,12 +45,14 @@ def add_strategy_arguments(parser):
     return group
 
 
-def strategy_artifact_path(variant='n', strategy='optimized'):
+def strategy_artifact_path(variant='n', strategy='optimized', engines=1):
+    """Bin path per strategy; a multi-engine bin adds ``_e<N>`` (one bin per count)."""
     suffixes = {'native': '', 'winograd': '_winograd', 'optimized': '_optimized'}
     if strategy not in suffixes:
         raise ValueError(f'Unsupported convolution strategy: {strategy!r}')
     _, _, artifact = variant_paths(variant)
-    return artifact.with_name(artifact.stem + suffixes[strategy] + artifact.suffix)
+    engine_tag = '' if int(engines) == 1 else f'_e{int(engines)}'
+    return artifact.with_name(artifact.stem + suffixes[strategy] + engine_tag + artifact.suffix)
 
 
 @contextlib.contextmanager

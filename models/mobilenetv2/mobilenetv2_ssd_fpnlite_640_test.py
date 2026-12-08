@@ -28,6 +28,7 @@ Usage:
     python mobilenetv2_ssd_fpnlite_640_hw_test.py --image path/to/image.jpg
     python mobilenetv2_ssd_fpnlite_640_hw_test.py --dev xdma0 [--cycle 5.16]
     python mobilenetv2_ssd_fpnlite_640_hw_test.py --run-from-bin
+    python mobilenetv2_ssd_fpnlite_640_test.py --engines 8   # shard over 8 engines by image rows (N or max)
 """
 
 import builtins
@@ -65,6 +66,8 @@ def quiet_print(*args, **kwargs):
 builtins.print = quiet_print
 
 import user_dma_core
+sys.path.insert(0, SCRIPT_DIR)
+from mbv2_multi_engine import RowShardMixin, resolve_engines
 from user_dma_core import (
     DMA_DEVICE_H2C, DMA_DEVICE_C2H, DRAM_INSTRUCTION_ADDR,
     URAM_NEAR_FULL_ELEMENTS,
@@ -142,7 +145,7 @@ _FLOP_PER_ELEMENT_OPS = ("eltwise_add_core", "eltwise_mul_core", "eltwise_sub_co
                          "broadcast_mul", "broadcast_add")
 
 
-def _install_flop_meter(ue) -> dict:
+def _install_flop_meter(ue, shared: dict | None = None) -> dict:
     """Sum the theoretical FLOPs of everything captured on ``ue`` (TEST_RESULT accounting only).
 
     Wraps the op methods on this one engine instance; the instruction stream is untouched.
@@ -158,7 +161,7 @@ def _install_flop_meter(ue) -> dict:
     meter = getattr(ue, "_flop_meter", None)
     if meter is not None:
         return meter
-    meter = {"flops": 0, "depth": 0, "loops": [], "runtime_loops": 0}
+    meter = shared if shared is not None else {"flops": 0, "depth": 0, "loops": [], "runtime_loops": 0}
 
     def _counted(orig, count_of):
         def counted(*args, **kwargs):
@@ -308,8 +311,11 @@ def dram_zero_fill(ue: UnifiedEngine, DRAM_ADDR: int, num_elements: int) -> None
 def conv2d_1x1_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
                     WEIGHT_DRAM_ADDR: int, BIAS_DRAM_ADDR: int,
                     H: int, W: int, C_in: int, C_out: int,
-                    relu6_enable: bool = False) -> None:
+                    relu6_enable: bool = False,
+                    rows: tuple[int, int] | None = None) -> None:
     """Conv2d(kernel=1) = matmul. HWC layout. Weight (C_out, C_in).
+    ``rows=(h0, h1)`` computes only image rows h0..h1-1 (one engine's share, whole
+    rows); the default is the whole image, exactly as before.
     relu6_enable -> clamp_enable on the matmul, with clamp_max=6.0 passed so
     the clamp is ReLU6 (upper bound 6.0) rather than plain ReLU (+inf).
 
@@ -320,6 +326,11 @@ def conv2d_1x1_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: i
     (M can reach H*W ~= 25k on early SSD levels) into one hardware loop body.
     Absent the attribute (e.g. the classifier test), the legacy path is used.
     """
+    if rows is not None:
+        h0, h1 = rows
+        INPUT_DRAM_ADDR += h0 * W * C_in * _BPE
+        OUTPUT_DRAM_ADDR += h0 * W * C_out * _BPE
+        H = h1 - h0
     gpr_M_reg = getattr(ue, "_pbi_M_reg", None)
     if gpr_M_reg is not None:
         # matmat_mul_core_pbi grabs 4 isa-regs + 13 inst-ptrs monotonically and
@@ -344,16 +355,18 @@ def conv2d_3x3_stride2_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM
                              IM2COL_DRAM_ADDR: int, WEIGHT_DRAM_ADDR: int, BIAS_DRAM_ADDR: int,
                              ZERO_PAD_DRAM_ADDR: int,
                              H_in: int, W_in: int, C_in: int, C_out: int,
-                             relu6_enable: bool = False) -> None:
+                             relu6_enable: bool = False,
+                             rows: tuple[int, int] | None = None) -> None:
     """Conv2d(kernel=3, stride=2, pad=1) via row-by-row im2col + matmul. HWC layout.
     Weight pre-reshaped (C_out, 9*C_in). C_in and C_out multiples of 64.
     IM2COL_DRAM needs W_out*9*C_in elements (reused per row).
+    ``rows=(h0, h1)`` computes only output rows h0..h1-1 (default: all).
     """
     K = 9 * C_in
     H_out = (H_in - 1) // 2 + 1
     W_out = (W_in - 1) // 2 + 1
     W_CHUNK = max(1, URAM_NEAR_FULL_ELEMENTS // K)
-    for h_out in range(H_out):
+    for h_out in (range(H_out) if rows is None else range(*rows)):
         h_in = h_out * 2
         for w_start in range(0, W_out, W_CHUNK):
             w_end = min(w_start + W_CHUNK, W_out)
@@ -386,8 +399,13 @@ def conv2d_3x3_dw_tapwise_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_D
                                 ACC_DRAM_ADDR: int, IDENTITY_DRAM_ADDR: int, ZERO_PAD_DRAM_ADDR: int,
                                 block_params: list, H_in: int, W_in: int, C: int,
                                 stride: int = 1, W_chunk_max: int = 32,
-                                relu6_enable: bool = True) -> None:
+                                relu6_enable: bool = True,
+                                rows: tuple[int, int] | None = None) -> None:
     """Depthwise Conv2d(kernel=3, pad=1, groups=C) via tap-wise eltwise mul+add.
+
+    ``rows=(h0, h1)`` computes only output rows h0..h1-1 (one engine's share; it reads
+    input rows up to one past either end, so the caller fences after whoever wrote them).
+    ACC is addressed by output pixel, so a share uses ACC rows h0..h1-1 only.
 
     Replaces the block-diagonal matmul (which multiplied through 63/64 zero
     columns per row, wasting 64x the arithmetic) with the exact-compute form:
@@ -430,6 +448,7 @@ def conv2d_3x3_dw_tapwise_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_D
     SCAT_SRAM = 0x00000  # URAM_A — scratch for the final strided scatter
 
     W_chunk = min(W_chunk_max, W_out)
+    r0, r1 = (0, H_out) if rows is None else rows
 
     for blk in range(n_blocks):
         c_off = blk * BLK
@@ -439,7 +458,7 @@ def conv2d_3x3_dw_tapwise_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_D
 
         # (1) Tap-wise accumulate every output pixel of this 64-block into
         #     ACC_DRAM (contiguous (H_out*W_out, 64) layout — single block).
-        for h_out in range(H_out):
+        for h_out in range(r0, r1):
             h_in = h_out * stride
             for w_start in range(0, W_out, W_chunk):
                 w_end = min(w_start + W_chunk, W_out)
@@ -514,17 +533,17 @@ def conv2d_3x3_dw_tapwise_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_D
         #     ReLU6 with bounds (0, 6.0) via clamp_max=6.0.
         if relu6_enable:
             ue.matmat_mul_core(
-                M=H_out * W_out, K=BLK, N=BLK,
-                A_DRAM_ADDR=ACC_DRAM_ADDR,
+                M=(r1 - r0) * W_out, K=BLK, N=BLK,
+                A_DRAM_ADDR=ACC_DRAM_ADDR + r0 * W_out * BLK * _BPE,
                 B_DRAM_ADDR=IDENTITY_DRAM_ADDR,
-                OUTPUT_DRAM_ADDR=ACC_DRAM_ADDR,
+                OUTPUT_DRAM_ADDR=ACC_DRAM_ADDR + r0 * W_out * BLK * _BPE,
                 C_DRAM_ADDR=None, bias_mode="broadcast_N",
                 clamp_enable=True, clamp_max=6.0,
             )
 
         # (3) Strided scatter from contiguous scratch to OUTPUT_DRAM at the
         #     channel offset c_off (HWC interleaved layout, stride C bytes).
-        for h_out in range(H_out):
+        for h_out in range(r0, r1):
             for w_start in range(0, W_out, W_chunk):
                 w_end = min(w_start + W_chunk, W_out)
                 w_count = w_end - w_start
@@ -1411,7 +1430,8 @@ _BPE = 2  # bf16 bytes per element
 
 def nearest_upsample_2x_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int,
                               OUTPUT_DRAM_ADDR: int, H_in: int, W_in: int, C: int,
-                              sram_scratch: int = 0x00000) -> None:
+                              sram_scratch: int = 0x00000,
+                              rows: tuple[int, int] | None = None) -> None:
     """For each input pixel, read C channels into SRAM once then scatter to the
     2x2 output block. Output layout (2*H_in, 2*W_in, C), HWC.
     Same pattern proven in user_hw_test.nearest_upsample_2x_test (SNR=inf dB).
@@ -1419,7 +1439,7 @@ def nearest_upsample_2x_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int,
     pixel_bytes = C * _BPE
     in_row_bytes  = W_in * pixel_bytes
     out_row_bytes = (2 * W_in) * pixel_bytes
-    for i in range(H_in):
+    for i in (range(H_in) if rows is None else range(*rows)):   # input rows (out rows 2i, 2i+1)
         for j in range(W_in):
             in_off = i * in_row_bytes + j * pixel_bytes
             ue.accelerator_memory_to_sram(
@@ -1471,17 +1491,20 @@ SSD_TENSOR_BASE  = 0x40000000
 SSD_PROGRAM_BASE = 0x80000000
 
 
-class SSDFPNLite_UnifiedEngine(UnifiedEngine):
+class SSDFPNLite_UnifiedEngine(RowShardMixin, UnifiedEngine):
     """MobileNetV2-SSD-FPNLite (640x640) on the Unified Engine accelerator."""
 
     ALIGN = 64
     DMA_CHUNK_BYTES = 1 * 1024 * 1024
     DW_W_CHUNK_MAX  = 32
 
-    def __init__(self, script_dir: str = SCRIPT_DIR, run_from_bin: bool = False):
-        super().__init__(params_dram_base=SSD_PARAMS_BASE,
-                         tensor_dram_base=SSD_TENSOR_BASE,
-                         program_dram_base=SSD_PROGRAM_BASE)
+    def __init__(self, script_dir: str = SCRIPT_DIR, run_from_bin: bool = False,
+                 engines: int = 1):
+        assert engines == 1 or not run_from_bin, (
+            "--run-from-bin replays the single-engine image only (no worker programs in it)")
+        # --engines 1: exactly the old super().__init__; N > 1: shifted map + scheduler.
+        self._me_construct(engines, SSD_PARAMS_BASE, SSD_TENSOR_BASE, SSD_PROGRAM_BASE,
+                           lambda **bases: UnifiedEngine.__init__(self, **bases))
 
         self.script_dir = script_dir
         self.cfg = _load_config(script_dir=script_dir)
@@ -1533,6 +1556,12 @@ class SSDFPNLite_UnifiedEngine(UnifiedEngine):
             self.weight_init()
 
         self.tensor_init()
+        # Buffers written as scratch at fixed addresses: the stem's im2col staging and the
+        # depthwise accumulator. Every other written buffer is indexed by pixel row.
+        self._me_register([
+            ("im2col", self.IM2COL_DRAM, self.IM2COL_BYTES),
+            ("dw_acc", self.DW_ACC_DRAM, self.DW_ACC_BYTES),
+        ])
 
     # ------------------------------------------------------------------
     # Helpers
@@ -1826,6 +1855,7 @@ class SSDFPNLite_UnifiedEngine(UnifiedEngine):
         # IM2COL scratch (used only by the stem); same sizing as 224 model.
         max_im2col_stem = max(1, URAM_NEAR_FULL_ELEMENTS // (9 * 64)) * 9 * 64
         self.IM2COL_DRAM = self._alloc_tensor(max_im2col_stem)
+        self.IM2COL_BYTES = max_im2col_stem * _BPE
 
         # Stem output: 320x320x64.
         stem_spatial = self.IMAGE_SIZE // 2
@@ -1840,6 +1870,7 @@ class SSDFPNLite_UnifiedEngine(UnifiedEngine):
             80 * 80 * 64,  # tower stage on P3 (and FPN smooth_p3)
         )
         self.DW_ACC_DRAM = self._alloc_tensor(max_dw_acc_elems)
+        self.DW_ACC_BYTES = max_dw_acc_elems * _BPE
 
         # Per-block scratch (expanded, dw_out, block_out).
         self.block_tensors: list[dict] = []
@@ -1958,7 +1989,7 @@ class SSDFPNLite_UnifiedEngine(UnifiedEngine):
             f.write(buf)
         with open(meta_path, "w") as f:
             # "flops": the program's counted theoretical FLOPs, so a run from bin can report them.
-            json.dump({"size": size, "flops": getattr(self, "program_flops", None)}, f)
+            json.dump({"size": size, "engines": int(self.NE), "flops": getattr(self, "program_flops", None)}, f)
         _original_print(f"  Program dumped: {size / 1024**2:.1f} MB → {bin_path}")
 
     def load_programs(self) -> int | None:
@@ -1967,6 +1998,16 @@ class SSDFPNLite_UnifiedEngine(UnifiedEngine):
         meta_path = os.path.join(bin_dir, "programs.json")
         if not os.path.exists(bin_path) or not os.path.exists(meta_path):
             return None
+        try:
+            with open(meta_path) as f:
+                _img_engines = json.load(f).get("engines", 1)
+        except (OSError, ValueError):
+            _img_engines = 1
+        if _img_engines != 1 or self.NE != 1:
+            raise SystemExit(
+                f"{bin_path} is a {_img_engines}-engine image and this run uses {self.NE} "
+                f"engine(s): the image holds the single-engine program only (no worker "
+                f"programs). Rebuild it with --engines 1, or drop --run-from-bin.")
         with open(bin_path, "rb") as f:
             data = f.read()
         try:
@@ -1984,28 +2025,38 @@ class SSDFPNLite_UnifiedEngine(UnifiedEngine):
     # Compile: stem -> backbone -> head -> FPN -> SSD head (single program)
     # ------------------------------------------------------------------
 
-    def _sepconv(self, sep_w: dict, src: int, dw_out: int, dst: int,
-                 H_in: int, W_in: int, stride: int) -> None:
-        """SeparableConv2D = dw(no BN, no clamp) -> pw + BN-folded bias + ReLU6."""
-        H_out = (H_in - 1) // stride + 1 if stride > 1 else H_in
-        W_out = (W_in - 1) // stride + 1 if stride > 1 else W_in
+    def _dw(self, ue, e, src: int, dst: int, block_params: list, H_in: int, W_in: int,
+            C: int, stride: int, relu6: bool, rows: tuple) -> None:
+        """Depthwise 3x3 on output rows ``rows`` (engine e's private accumulator)."""
         conv2d_3x3_dw_tapwise_dram(
-            self,
-            INPUT_DRAM_ADDR=src, OUTPUT_DRAM_ADDR=dw_out,
-            ACC_DRAM_ADDR=self.DW_ACC_DRAM,
+            ue,
+            INPUT_DRAM_ADDR=src, OUTPUT_DRAM_ADDR=dst,
+            ACC_DRAM_ADDR=self._pe("dw_acc", self.DW_ACC_DRAM, e),
             IDENTITY_DRAM_ADDR=self.IDENTITY_64,
             ZERO_PAD_DRAM_ADDR=self.ZERO_PAD,
-            block_params=sep_w["dw_blocks"],
-            H_in=H_in, W_in=W_in, C=self.FPN_CH,
+            block_params=block_params,
+            H_in=H_in, W_in=W_in, C=C,
             stride=stride, W_chunk_max=self.DW_W_CHUNK_MAX,
-            relu6_enable=False,
+            relu6_enable=relu6, rows=rows,
         )
+
+    def _sepconv(self, ue, e, sep_w: dict, src: int, dw_out: int, dst: int,
+                 H_in: int, W_in: int, stride: int) -> None:
+        """SeparableConv2D = dw(no BN, no clamp) -> pw + BN-folded bias + ReLU6, on engine
+        e's output rows (the dw reads its input's halo rows: fence before this)."""
+        H_out = (H_in - 1) // stride + 1 if stride > 1 else H_in
+        W_out = (W_in - 1) // stride + 1 if stride > 1 else W_in
+        rows = self._rows(H_out, e)
+        if rows[1] == rows[0]:
+            return
+        self._dw(ue, e, src, dw_out, sep_w["dw_blocks"], H_in, W_in, self.FPN_CH,
+                 stride, False, rows)
         conv2d_1x1_dram(
-            self,
+            ue,
             INPUT_DRAM_ADDR=dw_out, OUTPUT_DRAM_ADDR=dst,
             WEIGHT_DRAM_ADDR=sep_w["pw_w"], BIAS_DRAM_ADDR=sep_w["pw_b"],
             H=H_out, W=W_out, C_in=self.FPN_CH, C_out=self.FPN_CH,
-            relu6_enable=True,
+            relu6_enable=True, rows=rows,
         )
 
     def _tower_level(self, level: int, src: int, H: int, W: int) -> None:
@@ -2013,227 +2064,89 @@ class SSDFPNLite_UnifiedEngine(UnifiedEngine):
         dw kernels are shared (TOWER_DW[s]); pw weights/bias are level-specific
         (TOWER_PW_W/B[level][s]) since BN is per-level.
         After the tower, cls and box use shared dw + level-shared final pw with bias.
+
+        Rounds under --engines N: from stage 1 on the dw reads TOWER_B's halo rows while
+        the same stage's pw rewrites TOWER_B, so dw and pw are separate rounds there.
         """
         FCH = self.FPN_CH
+
+        def _tower_dw(s, cur):
+            def body(ue, e):
+                rows = self._rows(H, e)
+                if rows[1] > rows[0]:
+                    # dw (no BN, no clamp): cur -> TOWER_A
+                    self._dw(ue, e, cur, self.TOWER_A, self.TOWER_DW[s], H, W, FCH, 1, False, rows)
+            return body
+
+        def _tower_pw(s):
+            def body(ue, e):
+                rows = self._rows(H, e)
+                if rows[1] > rows[0]:
+                    # pw + BN-folded bias + ReLU6: TOWER_A -> TOWER_B
+                    conv2d_1x1_dram(
+                        ue,
+                        INPUT_DRAM_ADDR=self.TOWER_A, OUTPUT_DRAM_ADDR=self.TOWER_B,
+                        WEIGHT_DRAM_ADDR=self.TOWER_PW_W[level][s],
+                        BIAS_DRAM_ADDR=self.TOWER_PW_B[level][s],
+                        H=H, W=W, C_in=FCH, C_out=FCH,
+                        relu6_enable=True, rows=rows,
+                    )
+            return body
+
         cur = src
         for s in range(self.N_TOWER):
-            # dw (no BN, no clamp): cur -> TOWER_A
-            conv2d_3x3_dw_tapwise_dram(
-                self,
-                INPUT_DRAM_ADDR=cur, OUTPUT_DRAM_ADDR=self.TOWER_A,
-                ACC_DRAM_ADDR=self.DW_ACC_DRAM,
-                IDENTITY_DRAM_ADDR=self.IDENTITY_64,
-                ZERO_PAD_DRAM_ADDR=self.ZERO_PAD,
-                block_params=self.TOWER_DW[s],
-                H_in=H, W_in=W, C=FCH,
-                stride=1, W_chunk_max=self.DW_W_CHUNK_MAX,
-                relu6_enable=False,
-            )
-            # pw + BN-folded bias + ReLU6: TOWER_A -> TOWER_B
-            conv2d_1x1_dram(
-                self,
-                INPUT_DRAM_ADDR=self.TOWER_A, OUTPUT_DRAM_ADDR=self.TOWER_B,
-                WEIGHT_DRAM_ADDR=self.TOWER_PW_W[level][s],
-                BIAS_DRAM_ADDR=self.TOWER_PW_B[level][s],
-                H=H, W=W, C_in=FCH, C_out=FCH,
-                relu6_enable=True,
-            )
+            if s == 0:
+                # Stage 0 reads the FPN level, not TOWER_B: dw + pw share one round.
+                dw_b, pw_b = _tower_dw(s, cur), _tower_pw(s)
+                self._region(lambda ue, e, dw_b=dw_b, pw_b=pw_b: (dw_b(ue, e), pw_b(ue, e)), H)
+            else:
+                self._region(_tower_dw(s, cur), H)
+                self._region(_tower_pw(s), H)
             cur = self.TOWER_B
 
-        # cls: dw (shared, no BN, no clamp) -> TOWER_A ; pw + TF bias (no act) -> CLS_OUT
-        conv2d_3x3_dw_tapwise_dram(
-            self,
-            INPUT_DRAM_ADDR=cur, OUTPUT_DRAM_ADDR=self.TOWER_A,
-            ACC_DRAM_ADDR=self.DW_ACC_DRAM,
-            IDENTITY_DRAM_ADDR=self.IDENTITY_64,
-            ZERO_PAD_DRAM_ADDR=self.ZERO_PAD,
-            block_params=self.CLS_DW,
-            H_in=H, W_in=W, C=FCH,
-            stride=1, W_chunk_max=self.DW_W_CHUNK_MAX,
-            relu6_enable=False,
-        )
-        conv2d_1x1_dram(
-            self,
-            INPUT_DRAM_ADDR=self.TOWER_A, OUTPUT_DRAM_ADDR=self.CLS_OUT_DRAM[level],
-            WEIGHT_DRAM_ADDR=self.CLS_PW_W, BIAS_DRAM_ADDR=self.CLS_PW_B,
-            H=H, W=W, C_in=FCH, C_out=self.CLS_OUT_CH_PAD,
-            relu6_enable=False,
-        )
-
-        # box (same shape; reuses TOWER_A scratch after cls is done writing to CLS_OUT).
-        conv2d_3x3_dw_tapwise_dram(
-            self,
-            INPUT_DRAM_ADDR=cur, OUTPUT_DRAM_ADDR=self.TOWER_A,
-            ACC_DRAM_ADDR=self.DW_ACC_DRAM,
-            IDENTITY_DRAM_ADDR=self.IDENTITY_64,
-            ZERO_PAD_DRAM_ADDR=self.ZERO_PAD,
-            block_params=self.BOX_DW,
-            H_in=H, W_in=W, C=FCH,
-            stride=1, W_chunk_max=self.DW_W_CHUNK_MAX,
-            relu6_enable=False,
-        )
-        conv2d_1x1_dram(
-            self,
-            INPUT_DRAM_ADDR=self.TOWER_A, OUTPUT_DRAM_ADDR=self.BOX_OUT_DRAM[level],
-            WEIGHT_DRAM_ADDR=self.BOX_PW_W, BIAS_DRAM_ADDR=self.BOX_PW_B,
-            H=H, W=W, C_in=FCH, C_out=self.BOX_OUT_CH_PAD,
-            relu6_enable=False,
-        )
+        def _cls_box(ue, e):
+            rows = self._rows(H, e)
+            if rows[1] == rows[0]:
+                return
+            # cls: dw (shared, no BN, no clamp) -> TOWER_A ; pw + TF bias (no act) -> CLS_OUT
+            self._dw(ue, e, cur, self.TOWER_A, self.CLS_DW, H, W, FCH, 1, False, rows)
+            conv2d_1x1_dram(
+                ue,
+                INPUT_DRAM_ADDR=self.TOWER_A, OUTPUT_DRAM_ADDR=self.CLS_OUT_DRAM[level],
+                WEIGHT_DRAM_ADDR=self.CLS_PW_W, BIAS_DRAM_ADDR=self.CLS_PW_B,
+                H=H, W=W, C_in=FCH, C_out=self.CLS_OUT_CH_PAD,
+                relu6_enable=False, rows=rows,
+            )
+            # box (same shape; reuses TOWER_A scratch after cls is done writing to CLS_OUT).
+            # Each engine reuses only its own TOWER_A rows, so no fence is needed between.
+            self._dw(ue, e, cur, self.TOWER_A, self.BOX_DW, H, W, FCH, 1, False, rows)
+            conv2d_1x1_dram(
+                ue,
+                INPUT_DRAM_ADDR=self.TOWER_A, OUTPUT_DRAM_ADDR=self.BOX_OUT_DRAM[level],
+                WEIGHT_DRAM_ADDR=self.BOX_PW_W, BIAS_DRAM_ADDR=self.BOX_PW_B,
+                H=H, W=W, C_in=FCH, C_out=self.BOX_OUT_CH_PAD,
+                relu6_enable=False, rows=rows,
+            )
+        self._region(_cls_box, H)
 
     def compile_full_fused(self) -> int:
-        """Emit one instruction stream: stem -> 17 IR -> head -> FPN -> SSD-head."""
+        """Emit one instruction stream: stem -> 17 IR -> head -> FPN -> SSD-head.
+
+        Under --engines N every engine takes a block of whole image rows (mbv2_multi_engine).
+        A round starts at every op that reads rows another engine wrote: each depthwise
+        (3x3 halo), each FPN add (its upsampled input was written on the coarser level's
+        row partition), and each tower dw from stage 1 on (which also must not race the
+        pw that rewrites TOWER_B). Rounds with fewer rows than engines run on engine 0
+        and are merged.
+        """
         self.start_capture()
-
-        # PBI: one GPR holds the per-layer M=H*W for every 1x1 conv. conv2d_1x1_dram
-        # primes it via ADD_SET and passes gpr_M_reg, so each pointwise GEMM's M-tile
-        # loop runs as a runtime hardware loop instead of a compile-time unroll. Held
-        # for the whole program (never freed) so matmat_mul_core_pbi's internal tile
-        # registers get distinct indices from alloc_isa_reg.
-        self._pbi_M_reg = self.alloc_isa_reg()
-
-        # =================== STEM ===================
-        conv2d_3x3_stride2_dram(
-            self,
-            INPUT_DRAM_ADDR=self.IMAGE_DRAM,
-            OUTPUT_DRAM_ADDR=self.STEM_OUT_DRAM,
-            IM2COL_DRAM_ADDR=self.IM2COL_DRAM,
-            WEIGHT_DRAM_ADDR=self.STEM_W, BIAS_DRAM_ADDR=self.STEM_B,
-            ZERO_PAD_DRAM_ADDR=self.ZERO_PAD,
-            H_in=self.IMAGE_SIZE, W_in=self.IMAGE_SIZE,
-            C_in=64, C_out=64,
-            relu6_enable=True,
-        )
-
-        # =================== 17 IR BLOCKS ===================
-        prev_out = self.STEM_OUT_DRAM
-        for i, b in enumerate(self.blocks):
-            bw = self.block_weights[i]
-            bt = self.block_tensors[i]
-
-            # Expand 1x1 + ReLU6 (skipped for block 0).
-            if b["expand_ratio"] != 1:
-                conv2d_1x1_dram(
-                    self,
-                    INPUT_DRAM_ADDR=prev_out, OUTPUT_DRAM_ADDR=bt["expanded"],
-                    WEIGHT_DRAM_ADDR=bw["expand_w"], BIAS_DRAM_ADDR=bw["expand_b"],
-                    H=b["H_in"], W=b["W_in"],
-                    C_in=b["in_ch_p"], C_out=b["mid_ch_p"],
-                    relu6_enable=True,
-                )
-                dw_in = bt["expanded"]
-            else:
-                dw_in = prev_out
-
-            # Depthwise 3x3 (BN-folded) + ReLU6.
-            conv2d_3x3_dw_tapwise_dram(
-                self,
-                INPUT_DRAM_ADDR=dw_in, OUTPUT_DRAM_ADDR=bt["dw_out"],
-                ACC_DRAM_ADDR=self.DW_ACC_DRAM,
-                IDENTITY_DRAM_ADDR=self.IDENTITY_64,
-                ZERO_PAD_DRAM_ADDR=self.ZERO_PAD,
-                block_params=bw["dw_blocks"],
-                H_in=b["H_in"], W_in=b["W_in"], C=b["mid_ch_p"],
-                stride=b["stride"], W_chunk_max=self.DW_W_CHUNK_MAX,
-                relu6_enable=True,
-            )
-
-            # Project 1x1 (LINEAR, BN-folded — no activation).
-            conv2d_1x1_dram(
-                self,
-                INPUT_DRAM_ADDR=bt["dw_out"], OUTPUT_DRAM_ADDR=bt["block_out"],
-                WEIGHT_DRAM_ADDR=bw["project_w"], BIAS_DRAM_ADDR=bw["project_b"],
-                H=b["H_out"], W=b["W_out"],
-                C_in=b["mid_ch_p"], C_out=b["out_ch_p"],
-                relu6_enable=False,
-            )
-
-            # Residual add when stride==1 and in==out.
-            if b["has_residual"]:
-                eltwise_add_dram(
-                    self,
-                    A_ADDR=prev_out, B_ADDR=bt["block_out"],
-                    OUT_ADDR=bt["block_out"],
-                    num_elements=b["H_out"] * b["W_out"] * b["out_ch_p"],
-                )
-
-            prev_out = bt["block_out"]
-
-        # Remember C3 / C4 / C5 addresses for the FPN.
-        C3_ADDR = self.block_tensors[self.C3_BLOCK_IDX]["block_out"]   # 80x80x64 (32 padded)
-        C4_ADDR = self.block_tensors[self.C4_BLOCK_IDX]["block_out"]   # 40x40x128 (96 padded)
-
-        # =================== HEAD 1x1 (-> C5) ===================
-        last_spatial = self.blocks[-1]["H_out"]
-        conv2d_1x1_dram(
-            self,
-            INPUT_DRAM_ADDR=prev_out, OUTPUT_DRAM_ADDR=self.HEAD_OUT_DRAM,
-            WEIGHT_DRAM_ADDR=self.HEAD_W, BIAS_DRAM_ADDR=self.HEAD_B,
-            H=last_spatial, W=last_spatial,
-            C_in=self.pad_dim(320), C_out=self.pad_dim(self.HEAD_OUT),
-            relu6_enable=True,
-        )
-        C5_ADDR = self.HEAD_OUT_DRAM   # 20x20x1280
-
-        # =================== FPN-LITE ===================
-        # P5 = lat_c5(C5)   [1x1 + bias, no activation]
-        conv2d_1x1_dram(
-            self,
-            INPUT_DRAM_ADDR=C5_ADDR, OUTPUT_DRAM_ADDR=self.P5_DRAM,
-            WEIGHT_DRAM_ADDR=self.LAT_C5_W, BIAS_DRAM_ADDR=self.LAT_C5_B,
-            H=20, W=20, C_in=self.pad_dim(1280), C_out=self.FPN_CH,
-            relu6_enable=False,
-        )
-        # P5 upsampled to 40x40.
-        nearest_upsample_2x_dram(
-            self, INPUT_DRAM_ADDR=self.P5_DRAM, OUTPUT_DRAM_ADDR=self.P5_UP_DRAM,
-            H_in=20, W_in=20, C=self.FPN_CH,
-        )
-        # P4_lat = lat_c4(C4)   [C4 is 40x40x128, last 32 channels padded to 0]
-        conv2d_1x1_dram(
-            self,
-            INPUT_DRAM_ADDR=C4_ADDR, OUTPUT_DRAM_ADDR=self.P4_LAT_DRAM,
-            WEIGHT_DRAM_ADDR=self.LAT_C4_W, BIAS_DRAM_ADDR=self.LAT_C4_B,
-            H=40, W=40, C_in=self.pad_dim(96), C_out=self.FPN_CH,
-            relu6_enable=False,
-        )
-        eltwise_add_dram(
-            self, A_ADDR=self.P4_LAT_DRAM, B_ADDR=self.P5_UP_DRAM,
-            OUT_ADDR=self.P4_ADD_DRAM, num_elements=40 * 40 * self.FPN_CH,
-        )
-        # smooth_p4 SepConv -> P4
-        self._sepconv(self.FPN_SMOOTH_P4, self.P4_ADD_DRAM, self.P4_DW_DRAM, self.P4_DRAM,
-                      H_in=40, W_in=40, stride=1)
-        # P4 upsampled to 80x80.
-        nearest_upsample_2x_dram(
-            self, INPUT_DRAM_ADDR=self.P4_DRAM, OUTPUT_DRAM_ADDR=self.P4_UP_DRAM,
-            H_in=40, W_in=40, C=self.FPN_CH,
-        )
-        # P3_lat = lat_c3(C3)   [C3 is 80x80x64, last 32 channels padded to 0]
-        conv2d_1x1_dram(
-            self,
-            INPUT_DRAM_ADDR=C3_ADDR, OUTPUT_DRAM_ADDR=self.P3_LAT_DRAM,
-            WEIGHT_DRAM_ADDR=self.LAT_C3_W, BIAS_DRAM_ADDR=self.LAT_C3_B,
-            H=80, W=80, C_in=self.pad_dim(32), C_out=self.FPN_CH,
-            relu6_enable=False,
-        )
-        eltwise_add_dram(
-            self, A_ADDR=self.P3_LAT_DRAM, B_ADDR=self.P4_UP_DRAM,
-            OUT_ADDR=self.P3_ADD_DRAM, num_elements=80 * 80 * self.FPN_CH,
-        )
-        # smooth_p3 SepConv -> P3
-        self._sepconv(self.FPN_SMOOTH_P3, self.P3_ADD_DRAM, self.P3_DW_DRAM, self.P3_DRAM,
-                      H_in=80, W_in=80, stride=1)
-        # coarse_p6 SepConv(P5, stride=2) -> P6
-        self._sepconv(self.FPN_COARSE_P6, self.P5_DRAM, self.P6_DW_DRAM, self.P6_DRAM,
-                      H_in=20, W_in=20, stride=2)
-        # coarse_p7 SepConv(P6, stride=2) -> P7
-        self._sepconv(self.FPN_COARSE_P7, self.P6_DRAM, self.P7_DW_DRAM, self.P7_DRAM,
-                      H_in=10, W_in=10, stride=2)
-
-        # =================== SSD HEAD (tower + cls + box, per level) ===================
-        for level in range(self.N_LEVELS):
-            H, W = self.LEVEL_HW[level]
-            self._tower_level(level, src=self.feat_addrs[level], H=H, W=W)
+        self._me_begin()
+        try:
+            self._emit_forward()
+            self._me_finish()     # last round closed, workers halted + flushed
+        except Exception:
+            self._me_abort()
+            raise
 
         self.stop_capture()
         self.generate_instruction_halt()
@@ -2243,7 +2156,206 @@ class SSDFPNLite_UnifiedEngine(UnifiedEngine):
         inst_count = self.capture_count
         self.allocate_program_dram(inst_count * 32)
         self.clear_capture_buffer()
+        self._check_program_bounds()
         return prog_addr, inst_count
+
+    def _emit_forward(self) -> None:
+        # PBI: one GPR holds the per-layer M=H*W for every 1x1 conv. conv2d_1x1_dram
+        # primes it via ADD_SET and passes gpr_M_reg, so each pointwise GEMM's M-tile
+        # loop runs as a runtime hardware loop instead of a compile-time unroll. Held
+        # for the whole program (never freed) so matmat_mul_core_pbi's internal tile
+        # registers get distinct indices from alloc_isa_reg. Under --engines N every
+        # engine holds the same register number, primed with its own row count.
+        self._pbi_M_reg = self.alloc_isa_reg()
+        self._me_sync_workers(_pbi_M_reg=self._pbi_M_reg)
+
+        def _expand(ue, i, rows):
+            """Block i's expand 1x1 + ReLU6 on input rows ``rows`` (skipped for ratio 1)."""
+            b, bw, bt = self.blocks[i], self.block_weights[i], self.block_tensors[i]
+            if b["expand_ratio"] == 1:
+                return
+            prev = self.STEM_OUT_DRAM if i == 0 else self.block_tensors[i - 1]["block_out"]
+            conv2d_1x1_dram(
+                ue,
+                INPUT_DRAM_ADDR=prev, OUTPUT_DRAM_ADDR=bt["expanded"],
+                WEIGHT_DRAM_ADDR=bw["expand_w"], BIAS_DRAM_ADDR=bw["expand_b"],
+                H=b["H_in"], W=b["W_in"],
+                C_in=b["in_ch_p"], C_out=b["mid_ch_p"],
+                relu6_enable=True, rows=rows,
+            )
+
+        # Remember C3 / C4 / C5 addresses for the FPN.
+        C3_ADDR = self.block_tensors[self.C3_BLOCK_IDX]["block_out"]   # 80x80x64 (32 padded)
+        C4_ADDR = self.block_tensors[self.C4_BLOCK_IDX]["block_out"]   # 40x40x128 (96 padded)
+        C5_ADDR = self.HEAD_OUT_DRAM   # 20x20x1280
+        last_spatial = self.blocks[-1]["H_out"]
+
+        def _head_p5(ue, rows):
+            """After the last block, on its output rows: head 1x1 (-> C5), P5 = lat_c5(C5),
+            and P5's 2x upsample from those same P5 rows."""
+            # =================== HEAD 1x1 (-> C5) ===================
+            conv2d_1x1_dram(
+                ue,
+                INPUT_DRAM_ADDR=self.block_tensors[-1]["block_out"], OUTPUT_DRAM_ADDR=self.HEAD_OUT_DRAM,
+                WEIGHT_DRAM_ADDR=self.HEAD_W, BIAS_DRAM_ADDR=self.HEAD_B,
+                H=last_spatial, W=last_spatial,
+                C_in=self.pad_dim(320), C_out=self.pad_dim(self.HEAD_OUT),
+                relu6_enable=True, rows=rows,
+            )
+            # =================== FPN-LITE ===================
+            # P5 = lat_c5(C5)   [1x1 + bias, no activation]
+            conv2d_1x1_dram(
+                ue,
+                INPUT_DRAM_ADDR=C5_ADDR, OUTPUT_DRAM_ADDR=self.P5_DRAM,
+                WEIGHT_DRAM_ADDR=self.LAT_C5_W, BIAS_DRAM_ADDR=self.LAT_C5_B,
+                H=20, W=20, C_in=self.pad_dim(1280), C_out=self.FPN_CH,
+                relu6_enable=False, rows=rows,
+            )
+            # P5 upsampled to 40x40.
+            nearest_upsample_2x_dram(
+                ue, INPUT_DRAM_ADDR=self.P5_DRAM, OUTPUT_DRAM_ADDR=self.P5_UP_DRAM,
+                H_in=20, W_in=20, C=self.FPN_CH, rows=rows,
+            )
+
+        # =================== STEM ===================
+        stem_H = self.IMAGE_SIZE // 2
+
+        def _stem(ue, e):
+            rows = self._rows(stem_H, e)
+            if rows[1] == rows[0]:
+                return
+            conv2d_3x3_stride2_dram(
+                ue,
+                INPUT_DRAM_ADDR=self.IMAGE_DRAM,
+                OUTPUT_DRAM_ADDR=self.STEM_OUT_DRAM,
+                IM2COL_DRAM_ADDR=self._pe("im2col", self.IM2COL_DRAM, e),
+                WEIGHT_DRAM_ADDR=self.STEM_W, BIAS_DRAM_ADDR=self.STEM_B,
+                ZERO_PAD_DRAM_ADDR=self.ZERO_PAD,
+                H_in=self.IMAGE_SIZE, W_in=self.IMAGE_SIZE,
+                C_in=64, C_out=64,
+                relu6_enable=True, rows=rows,
+            )
+            _expand(ue, 0, rows)     # block 0's input rows are the stem's output rows
+        self._region(_stem, stem_H)
+
+        # =================== 17 IR BLOCKS ===================
+        for i, b in enumerate(self.blocks):
+            bw = self.block_weights[i]
+            bt = self.block_tensors[i]
+            prev_out = self.STEM_OUT_DRAM if i == 0 else self.block_tensors[i - 1]["block_out"]
+            dw_in = bt["expanded"] if b["expand_ratio"] != 1 else prev_out
+
+            def _block(ue, e, i=i, b=b, bw=bw, bt=bt, prev_out=prev_out, dw_in=dw_in):
+                rows = self._rows(b["H_out"], e)
+                if rows[1] == rows[0]:
+                    return
+                h0, h1 = rows
+                # Depthwise 3x3 (BN-folded) + ReLU6.
+                self._dw(ue, e, dw_in, bt["dw_out"], bw["dw_blocks"], b["H_in"], b["W_in"],
+                         b["mid_ch_p"], b["stride"], True, rows)
+
+                # Project 1x1 (LINEAR, BN-folded — no activation).
+                conv2d_1x1_dram(
+                    ue,
+                    INPUT_DRAM_ADDR=bt["dw_out"], OUTPUT_DRAM_ADDR=bt["block_out"],
+                    WEIGHT_DRAM_ADDR=bw["project_w"], BIAS_DRAM_ADDR=bw["project_b"],
+                    H=b["H_out"], W=b["W_out"],
+                    C_in=b["mid_ch_p"], C_out=b["out_ch_p"],
+                    relu6_enable=False, rows=rows,
+                )
+
+                # Residual add when stride==1 and in==out.
+                if b["has_residual"]:
+                    row_el = b["W_out"] * b["out_ch_p"]
+                    eltwise_add_dram(
+                        ue,
+                        A_ADDR=prev_out + h0 * row_el * _BPE,
+                        B_ADDR=bt["block_out"] + h0 * row_el * _BPE,
+                        OUT_ADDR=bt["block_out"] + h0 * row_el * _BPE,
+                        num_elements=(h1 - h0) * row_el,
+                    )
+
+                # The next block's expand on the same rows; after the last block, the
+                # head 1x1 + P5 lateral + P5 upsample.
+                if i + 1 < len(self.blocks):
+                    _expand(ue, i + 1, rows)
+                else:
+                    _head_p5(ue, rows)
+            self._region(_block, b["H_out"])
+
+        # P4_lat = lat_c4(C4) [C4 is 40x40x128, last 32 channels padded to 0], + P5_up
+        def _p4_lat_add(ue, e):
+            h0, h1 = self._rows(40, e)
+            if h1 == h0:
+                return
+            conv2d_1x1_dram(
+                ue,
+                INPUT_DRAM_ADDR=C4_ADDR, OUTPUT_DRAM_ADDR=self.P4_LAT_DRAM,
+                WEIGHT_DRAM_ADDR=self.LAT_C4_W, BIAS_DRAM_ADDR=self.LAT_C4_B,
+                H=40, W=40, C_in=self.pad_dim(96), C_out=self.FPN_CH,
+                relu6_enable=False, rows=(h0, h1),
+            )
+            row_el = 40 * self.FPN_CH
+            eltwise_add_dram(
+                ue, A_ADDR=self.P4_LAT_DRAM + h0 * row_el * _BPE,
+                B_ADDR=self.P5_UP_DRAM + h0 * row_el * _BPE,
+                OUT_ADDR=self.P4_ADD_DRAM + h0 * row_el * _BPE,
+                num_elements=(h1 - h0) * row_el,
+            )
+        self._region(_p4_lat_add, 40)
+
+        # smooth_p4 SepConv -> P4, then P4 upsampled to 80x80 from the same P4 rows.
+        def _p4_smooth_up(ue, e):
+            self._sepconv(ue, e, self.FPN_SMOOTH_P4, self.P4_ADD_DRAM, self.P4_DW_DRAM, self.P4_DRAM,
+                          H_in=40, W_in=40, stride=1)
+            rows = self._rows(40, e)
+            if rows[1] > rows[0]:
+                nearest_upsample_2x_dram(
+                    ue, INPUT_DRAM_ADDR=self.P4_DRAM, OUTPUT_DRAM_ADDR=self.P4_UP_DRAM,
+                    H_in=40, W_in=40, C=self.FPN_CH, rows=rows,
+                )
+        self._region(_p4_smooth_up, 40)
+
+        # P3_lat = lat_c3(C3) [C3 is 80x80x64, last 32 channels padded to 0], + P4_up
+        def _p3_lat_add(ue, e):
+            h0, h1 = self._rows(80, e)
+            if h1 == h0:
+                return
+            conv2d_1x1_dram(
+                ue,
+                INPUT_DRAM_ADDR=C3_ADDR, OUTPUT_DRAM_ADDR=self.P3_LAT_DRAM,
+                WEIGHT_DRAM_ADDR=self.LAT_C3_W, BIAS_DRAM_ADDR=self.LAT_C3_B,
+                H=80, W=80, C_in=self.pad_dim(32), C_out=self.FPN_CH,
+                relu6_enable=False, rows=(h0, h1),
+            )
+            row_el = 80 * self.FPN_CH
+            eltwise_add_dram(
+                ue, A_ADDR=self.P3_LAT_DRAM + h0 * row_el * _BPE,
+                B_ADDR=self.P4_UP_DRAM + h0 * row_el * _BPE,
+                OUT_ADDR=self.P3_ADD_DRAM + h0 * row_el * _BPE,
+                num_elements=(h1 - h0) * row_el,
+            )
+        self._region(_p3_lat_add, 80)
+
+        # smooth_p3 SepConv -> P3, and coarse_p6 SepConv(P5, stride=2) -> P6: independent
+        # (P6 reads only P5, finished two rounds ago), so they share a round.
+        def _p3_smooth_p6(ue, e):
+            self._sepconv(ue, e, self.FPN_SMOOTH_P3, self.P3_ADD_DRAM, self.P3_DW_DRAM, self.P3_DRAM,
+                          H_in=80, W_in=80, stride=1)
+            self._sepconv(ue, e, self.FPN_COARSE_P6, self.P5_DRAM, self.P6_DW_DRAM, self.P6_DRAM,
+                          H_in=20, W_in=20, stride=2)
+        self._region(_p3_smooth_p6, 80)
+
+        # coarse_p7 SepConv(P6, stride=2) -> P7 (reads P6's halo: its own round)
+        def _p7(ue, e):
+            self._sepconv(ue, e, self.FPN_COARSE_P7, self.P6_DRAM, self.P7_DW_DRAM, self.P7_DRAM,
+                          H_in=10, W_in=10, stride=2)
+        self._region(_p7, 5)
+
+        # =================== SSD HEAD (tower + cls + box, per level) ===================
+        for level in range(self.N_LEVELS):
+            H, W = self.LEVEL_HW[level]
+            self._tower_level(level, src=self.feat_addrs[level], H=H, W=W)
 
     # ------------------------------------------------------------------
     # Run + DMA-back -> per-level cls/box tensors -> CPU postprocess
@@ -2264,9 +2376,11 @@ class SSDFPNLite_UnifiedEngine(UnifiedEngine):
         image_hwc_p[:, :, :3] = image_hwc
         self.dma_to_accelerator_memory(self.IMAGE_DRAM, image_hwc_p.contiguous().flatten())
 
+        self._me_start_workers()          # --engines N: workers first, every run
         t0 = time.perf_counter()
         self.start_execute_from_dram(program_addr)
         self.wait_queue(timeout)
+        self._me_wait_workers(timeout)   # every engine halted before any readback
         self.last_inference_seconds = time.perf_counter() - t0
         self.last_inference_hw_us = self.report_latency_in_us()  # device latency counter of this program
 
@@ -2346,6 +2460,9 @@ def main():
     parser.add_argument("--run-from-bin", dest="run_from_bin", action="store_true",
                         help="Skip weight packing and compile; load params.bin + programs.bin from "
                              "mobilenetv2_ssd_fpnlite_bin/ (error if missing). Default: regenerate and recompile.")
+    parser.add_argument("--engines", default="1", metavar="N|max",
+                        help="engines the forward pass is sharded across by image rows (default 1 "
+                             "= the single-engine program; 'max' = every core HW_INFO reports)")
     args = parser.parse_args()
 
     global _SILENT_MODE
@@ -2358,6 +2475,14 @@ def main():
     user_dma_core.configure_clock_from_hardware()
     _original_print(f"FPGA profile: device={args.device}")
     _original_print(user_dma_core.hardware_info_summary())
+
+    engines = resolve_engines(args.engines)
+    if engines > 1 and args.run_from_bin:
+        _original_print(f"ERROR: --run-from-bin supports --engines 1 only: mobilenetv2_ssd_fpnlite_bin/ "
+                        f"holds the single-engine program and no worker programs. Drop "
+                        f"--run-from-bin to compile for {engines} engines.")
+        sys.exit(1)
+    _original_print(f"  Engines: {engines}")
 
     image_path = args.image or os.path.join(SCRIPT_DIR, "../../test_samples/vette.jpg")
     _image_size = _load_config(SCRIPT_DIR)["model"]["image_size"]
@@ -2372,9 +2497,18 @@ def main():
             _original_print(f"\r  {label} ({elapsed:.0f}s)", end="", flush=True)
 
     t0 = time.perf_counter()
-    ue = SSDFPNLite_UnifiedEngine(script_dir=SCRIPT_DIR, run_from_bin=args.run_from_bin)
-    ue.software_reset()
+    ue = SSDFPNLite_UnifiedEngine(script_dir=SCRIPT_DIR, run_from_bin=args.run_from_bin,
+                                  engines=engines)
+    if engines == 1:
+        ue.software_reset()
+    else:
+        # Its 16 KB DRAM self-test at DRAM_START_ADDR could land on the shifted weights.
+        ue.software_reset(run_dram_self_test=False)
     flop_meter = _install_flop_meter(ue)
+    if ue.sched is not None:
+        # Workers emit their row shares: one shared count keeps the whole model's FLOPs.
+        for _wk in ue.sched.workers:
+            _install_flop_meter(_wk, flop_meter)
     t_w = time.perf_counter()
     _original_print(f"  Weights: {t_w - t0:.1f}s")
 
@@ -2392,8 +2526,12 @@ def main():
         ue.program_flops = int(flop_meter["flops"] - flops_before)
         stop_c.set(); timer_c.join()
         t_c = time.perf_counter()
-        ue.dump_params()
-        ue.dump_programs(prog_addr)
+        if engines == 1:
+            ue.dump_params()
+            ue.dump_programs(prog_addr)
+        else:
+            _original_print(f"\n  Not saving mobilenetv2_ssd_fpnlite_bin/: --engines {engines} "
+                            f"(the program image is single-engine only)")
         _original_print(f"\r  Compile: {t_c - t_w:.1f}s (instructions={inst_count:,})")
     else:
         t_c = time.perf_counter()
@@ -2448,7 +2586,7 @@ def main():
         "n_detections": len(det_labels),
     }
     result.update(_shared_report(
-        {"image": image_path, "size": f"{W0}x{H0}, resized to {size}x{size}"}, 1,
+        {"image": image_path, "size": f"{W0}x{H0}, resized to {size}x{size}"}, ue.NE,
         [("full_fused", ue.last_inference_hw_us / 1e6, _flops / 1e9 if _flops is not None else None)]))
     if det_labels:
         result["output"] = f"{len(det_labels)} detection(s) at score >= {args.score_thresh}: " + ", ".join(

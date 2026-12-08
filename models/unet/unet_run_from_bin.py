@@ -9,6 +9,9 @@ from PIL import Image
 import torch
 import torch.nn.functional as F
 from unet_common import Backend, execute, load_artifact, udc
+import unet_precompiled  # noqa: F401  (puts models/yolov5s on sys.path)
+from whole_graph_engines import engine_count, engine_suffix, parse_engines, resolve_engines
+
 
 HERE = Path(__file__).resolve().parent
 
@@ -28,6 +31,9 @@ def main():
     parser.add_argument('--progress', action='store_true')
     parser.add_argument('--trace-tail', type=Path, metavar='DIR',
                         help='Export the final whole-graph BRAM tail after the single HALT')
+    parser.add_argument('--engines', type=parse_engines, default=1,
+                        help="engines the bin was compiled for (N or 'max' = what the board "
+                             'reports); a bin built for another count is refused')
     args = parser.parse_args()
     if args.trace_tail is not None and args.backend != 'hardware':
         parser.error('--trace-tail requires --backend hardware')
@@ -38,16 +44,27 @@ def main():
     except ValueError:
         parser.error('resolution must be WIDTHxHEIGHT, each >=16')
     torch.set_num_threads(min(4,torch.get_num_threads()))
-    args.bin = args.bin or HERE/('unet_bin/unet-andromeda-router.bin' if args.conv_router
-                                 else 'unet_bin/unet-andromeda.bin')
     clock = None
+    engines = args.engines
     if args.backend == 'hardware':
         udc.set_dma_device('efinix' if args.device == 'efinix' else args.dev)
         clock = udc.configure_clock_from_hardware()
         info = udc.configured_hardware_info()
         if info.axi_data_width_bits not in (256,512):
             raise RuntimeError('U-Net requires AXI-256 or AXI-512')
+        engines = resolve_engines(args.engines)
+    elif engines == 'max':
+        if args.bin is None:
+            parser.error('--engines max without the board needs an explicit --bin')
+        engines = None          # the bin's own count (CPU backends only)
+    args.bin = args.bin or HERE/(('unet_bin/unet-andromeda-router' if args.conv_router
+                                  else 'unet_bin/unet-andromeda') + engine_suffix(engines) + '.bin')
     payload, layers = load_artifact(args.bin)
+    bin_engines = engine_count(payload['hardware']) if payload.get('full_graph') else 1
+    engines = bin_engines if engines is None else engines
+    if bin_engines != engines:
+        raise SystemExit(f'{args.bin} was compiled for {bin_engines} engine(s) but --engines is '
+                         f'{engines}; recompile with unet_compile.py --engines {engines}')
     if args.conv_router != any(layer.get('wino') for layer in layers.values()):
         parser.error('--conv-router must match how the bin was compiled')
     if args.backend == 'hardware':
@@ -86,7 +103,9 @@ def main():
         result = dict(model='unet_carvana', backend=args.backend,
                       input_resolution=args.resolution, full_graph=engine is not None,
                       execution_elapsed_s=elapsed, program_kicks=backend.kicks,
-                      checkpoint_sha256=payload['checkpoint_sha256'])
+                      checkpoint_sha256=payload['checkpoint_sha256'], engines=engines)
+        if engine is not None and engines > 1:
+            result['worker_starts'] = backend.worker_starts
         if args.compare:
             ref = execute(layers,x,Backend('cpu-quantized'))
             error = (logits.float()-ref.float()).square().mean()
@@ -110,6 +129,9 @@ def main():
                       model_upload_s=backend.model_upload_s, model_upload_writes=1,
                       input_upload_writes=1,output_reads=1,
                       intermediate_upload_writes=0,intermediate_output_reads=0)
+        if engines > 1:
+            result.update(worker_upload_writes=backend.workers.upload_writes,
+                          worker_upload_bytes=backend.workers.upload_bytes)
         if backend.trace_result is not None:
             result['trace_tail'] = backend.trace_result
             result['trace_export_s'] = backend.trace_export_s

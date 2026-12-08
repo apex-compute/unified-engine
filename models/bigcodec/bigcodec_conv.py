@@ -384,20 +384,65 @@ def _stage_window(engine, plan, window, zero_address):
                                           memcpy_length_bytes=take * row_bytes)
 
 
+def stage_window_rows(engine, plan, window, zero_address, row_begin, row_end):
+    """Rows [row_begin, row_end) of :func:`_stage_window`'s padded window.
+
+    Same bytes as the full staging for those rows: pad rows are zero-filled,
+    in-range rows are copied whole (each copied row overwrites its zeros in the
+    full version). Disjoint row ranges can be staged by different engines.
+    """
+    source, destination = plan["input_address"], plan["padded_input_address"]
+    if source == destination or row_end <= row_begin:
+        return
+    row_bytes = packed_bytes((1, plan["input_shape"][1]))
+    length, start = window["input_length"], window["input_start"]
+    step = window.get("input_step", 1)
+    row_begin, row_end = max(0, row_begin), min(length, row_end)
+    first = min(length, max(0, (-start + step - 1) // step))
+    stop = max(first, min(length, (plan["input_shape"][0] - 1 - start) // step + 1))
+    for lo, hi in ((row_begin, min(row_end, first)), (max(row_begin, stop), row_end)):
+        size = (hi - lo) * row_bytes
+        for offset in range(0, max(0, size), ZERO_BYTES):
+            take = min(ZERO_BYTES, size - offset)
+            engine.accelerator_memory_to_sram(zero_address, 0, 0, memcpy_length_bytes=take)
+            engine.sram_to_accelerator_memory(0, destination + lo * row_bytes + offset, 0,
+                                              memcpy_length_bytes=take)
+    block_rows = max(1, ZERO_BYTES // row_bytes)
+    copy_begin, copy_end = max(first, row_begin), min(stop, row_end)
+    for row in range(copy_begin, copy_end, block_rows):
+        take = min(block_rows, copy_end - row)
+        shared._copy_contiguous_or_strided_read(
+            engine, source=source + (start + row * step) * row_bytes,
+            sram=0, total=take * row_bytes, chunk=row_bytes, jump=step * row_bytes)
+        engine.sram_to_accelerator_memory(0, destination + row * row_bytes, 0,
+                                          memcpy_length_bytes=take * row_bytes)
+
+
 def _emit_subplans(engine, plans, *, output_shape, output_address, phase,
-                    output_step, zero_address, scratch_address):
+                    output_step, zero_address, scratch_address, select=None):
+    """``select(plan_index, tile_index)`` keeps a subset of tiles (multi-engine).
+
+    ``None`` emits every tile, exactly as before. A selection must keep or drop
+    a tile for every chunk of its plan, so both OC32 halves of an output line
+    come from the same engine.
+    """
     pixel_bytes = packed_bytes((1, output_shape[1]))
-    for plan in plans:
+    for plan_index, plan in enumerate(plans):
         operation = plan["operation"]
         ct = math.ceil(plan["convolution_c"] / 64)
         for chunk in plan["chunks"]:
             oc = plan["channel_offset"] + chunk["oc0"]
             for start, stop, th, tw, _, win_w in plan["groups"]:
+                tiles = range(start, stop)
+                if select is not None:
+                    tiles = [index for index in tiles if select(plan_index, index)]
+                    if not tiles:
+                        continue
                 blocks = plan["gather_chunks"] if plan["use_gather"] else plan["kernel_w"] * ct
                 engine.accelerator_memory_to_scale_sram(chunk["scale_address"], plan["oc_chunk"] * blocks)
                 if chunk["bias_address"] is not None:
                     engine.accelerator_memory_to_bias_sram(chunk["bias_address"], plan["oc_chunk"])
-                for tile in plan["tiles"][start:stop]:
+                for tile in (plan["tiles"][index] for index in tiles):
                     shared._stage_conv_window(engine, plan["source"], tile, 0, zero_address)
                     engine.start_queue_for_conv2d_operation(
                         act_sram_start_addr=0, output_sram_wb_addr=shared._WB_SRAM_ADDRESS,

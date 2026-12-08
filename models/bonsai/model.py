@@ -28,14 +28,40 @@ ROW_BYTES = LANES * 2
 DRAM_BYTES = 2 * 1024**3
 PROGRAM_BYTES = 16 * 1024**2
 CONSTANT_BYTES = 1024**2
+# --engines N > 1: each worker engine runs its own resident program, kept in a
+# private region directly below the primary's instruction reservation.
+WORKER_PROGRAM_BYTES = 8 * 1024**2
+# Per-engine register block stride; matches MultiEngineScheduler's default.
+ENGINE_BASE_STRIDE = 0x00010000
+ENGINE_LAYOUT = 'decode-columns-128/shared-weights/worker-programs-v1'
 
 
 def align(value, boundary=ROW_BYTES):
     return (value + boundary - 1) // boundary * boundary
 
 
-def memory_plan(manifest, context_length=512, dram_base=0x80000000, dram_bytes=DRAM_BYTES):
+def column_split(N, num_engines, block=LANES):
+    """[(first column, columns)] per engine: whole 128-column blocks, in engine order.
+
+    An INT2 weight is row-major [N padded to 128, K] with one bf16 scale per
+    128 lanes of each row, so a 128-column block is a contiguous row block of
+    both the packed weight and its scale blob. Only the last block may be
+    partial (the argmax head's unpadded vocabulary).
+    """
+    blocks = (N + block - 1) // block
+    split = []
+    for engine in range(num_engines):
+        first, last = engine * blocks // num_engines, (engine + 1) * blocks // num_engines
+        start = first * block
+        split.append((start, max(0, min(last * block, N) - start)))
+    return split
+
+
+def memory_plan(manifest, context_length=512, dram_base=0x80000000, dram_bytes=DRAM_BYTES,
+                num_engines=1):
     """Plan every live allocation before writing device memory."""
+    if type(num_engines) is not int or num_engines < 1:
+        raise ValueError(f'num_engines must be a positive integer, got {num_engines!r}')
     validate_memory_window(dram_base, dram_bytes)
     if dram_bytes <= PROGRAM_BYTES:
         raise MemoryError('DRAM window cannot hold the reserved instruction region')
@@ -76,25 +102,48 @@ def memory_plan(manifest, context_length=512, dram_base=0x80000000, dram_bytes=D
     ):
         reserve(name, elements * 2)
     program_base = dram_base + dram_bytes - PROGRAM_BYTES
-    if cursor > program_base:
+    # Worker programs and their flag-clear slots sit directly below the primary
+    # program. Weights, KV and activations are shared, so N engines cost only this.
+    instructions = PROGRAM_BYTES
+    if num_engines > 1:
+        instructions += (num_engines - 1) * WORKER_PROGRAM_BYTES + ROW_BYTES * num_engines
+    if cursor > dram_base + dram_bytes - instructions:
         raise MemoryError(f"model, KV, and scratch need {cursor-dram_base:,} bytes; "
-                          f"only {dram_bytes-PROGRAM_BYTES:,} available before instructions")
+                          f"only {dram_bytes-instructions:,} available before instructions"
+                          + (f" for {num_engines} engines" if num_engines > 1 else ""))
     regions['program'] = {'address': program_base, 'bytes': PROGRAM_BYTES}
-    return {'dram_base': dram_base, 'dram_bytes': dram_bytes,
+    plan = {'dram_base': dram_base, 'dram_bytes': dram_bytes,
             'context_length': context_length, 'cache_capacity': capacity,
             'data_bytes': cursor-dram_base, 'reserved_bytes': cursor-dram_base+PROGRAM_BYTES,
             'regions': regions}
+    if num_engines > 1:
+        top = program_base
+        for engine in range(1, num_engines):
+            top -= WORKER_PROGRAM_BYTES
+            regions[f'worker_program_{engine}'] = {'address': top, 'bytes': WORKER_PROGRAM_BYTES}
+        # One 256-byte FLAG_CLEAR+HALT slot per engine, written by the runtime.
+        top -= ROW_BYTES * num_engines
+        regions['flag_clear'] = {'address': top, 'bytes': ROW_BYTES * num_engines}
+        plan['reserved_bytes'] = cursor - dram_base + instructions
+        plan['instruction_base'] = top
+    return plan
 
 
 class BonsaiModel:
     """Offline compiler for the single resident decoder used by both model sizes."""
 
-    def __init__(self, model_dir, engine, *, context_length=512, verbose=False):
+    def __init__(self, model_dir, engine, *, context_length=512, verbose=False, workers=()):
         self.model_dir = Path(model_dir)
         self.manifest = load_manifest(self.model_dir)
         self.config = self.manifest['config']
         self.engine = engine
-        self.plan = memory_plan(self.manifest, context_length, engine.dram_base, engine.dram_bytes)
+        # --engines N > 1: capture engines for engines 1..N-1. Empty = the
+        # original single-engine compiler, instruction for instruction.
+        self.workers = list(workers)
+        self.num_engines = 1 + len(self.workers)
+        self.sched = None
+        self.plan = memory_plan(self.manifest, context_length, engine.dram_base, engine.dram_bytes,
+                                num_engines=self.num_engines)
         self.verbose = verbose
         self.context_length = context_length
         self.capacity = self.plan['cache_capacity']
@@ -120,6 +169,15 @@ class BonsaiModel:
         engine._tensor_dram_addr = self.address('hidden')
         engine._program_dram_base = self.address('program')
         engine._next_program_dram_addr = self.address('program')
+        for index, worker in enumerate(self.workers, start=1):
+            # Worker programs are written at their region. Matmul shards need no
+            # constants or scratch; params/tensor cursors start at the region's
+            # end and compile_decoder refuses a worker that allocated anything.
+            region = self.plan['regions'][f'worker_program_{index}']
+            end = region['address'] + region['bytes']
+            worker._program_dram_base = worker._next_program_dram_addr = region['address']
+            worker._params_dram_base = worker._next_params_dram_addr = end
+            worker._tensor_dram_base = worker._tensor_dram_addr = worker._tensor_dram_peak = end
 
         self.axi_width = core.UE_AXI_DATA_WIDTH_BITS
         beat = self.axi_width // 8
@@ -220,6 +278,58 @@ class BonsaiModel:
             OUTPUT_DRAM_ADDR=destination, SCALE_DRAM_ADDR=self.tensor_address(name, True),
             data_type=core.TYPE.INT2, silu_enable=silu)
 
+    def _linear_shard(self, engine, name, source, destination, first, columns, *,
+                      silu=False, write_back_disable=False):
+        """Output columns [first, first+columns) of one INT2 projection on ``engine``.
+
+        Zero-copy: B, its scales and the output are the shared tensors shifted by
+        the column offset (first is a multiple of 128, so every address stays
+        256-byte aligned). The static kernel addresses its own strips the same way.
+        """
+        K = self.manifest['tensors'][name]['shape'][1]
+        engine.quantized_matmat_core(
+            M=1, K=K, N=columns, A_DRAM_ADDR=source,
+            B_DRAM_ADDR=self.tensor_address(name) + core.ue_weight_bytes(first * K, core.TYPE.INT2),
+            OUTPUT_DRAM_ADDR=destination + first * 2,
+            SCALE_DRAM_ADDR=self.tensor_address(name, True) + first * K // LANES * 2,
+            data_type=core.TYPE.INT2, silu_enable=silu, write_back_disable=write_back_disable)
+
+    def _project(self, ops):
+        """Independent projections that read one input. One engine: the original
+        back-to-back calls. N engines: one rendezvous round, each engine taking
+        its 128-column block of every projection."""
+        if self.sched is None:
+            for name, source, destination, silu in ops:
+                self._linear(name, source, destination, silu=silu)
+            return
+        self._round([(name, source, destination, silu,
+                      column_split(align(self.manifest['tensors'][name]['shape'][0], LANES),
+                                   self.num_engines))
+                     for name, source, destination, silu in ops])
+
+    def _round(self, ops, *, worker_skip_reg=None):
+        """One master/worker round. Every engine runs every round, with or
+        without columns in it; workers skip the head round on the same header
+        bit as the primary, never on their own."""
+        sched = self.sched
+        sched.release()
+        for index, engine in enumerate(sched.engines):
+            patch = None
+            if index:
+                if worker_skip_reg is not None:
+                    patch = engine._emit_forward_skip_jz(
+                        worker_skip_reg, self.address(f'worker_program_{index}'))
+                sched.begin_worker_round(index)
+            for name, source, destination, silu, split in ops:
+                first, columns = split[index]
+                if columns:
+                    self._linear_shard(engine, name, source, destination, first, columns, silu=silu)
+            if index:
+                sched.end_worker_round(index)
+                if patch is not None:
+                    patch()
+        sched.join()
+
     def _norm(self, source, dest, gamma, *, rows=1, width=None):
         self.engine.rms_norm_core_dram_epsilon(
             M=rows, N=width or self.h, A_DRAM_ADDR=source,
@@ -233,11 +343,14 @@ class BonsaiModel:
     def _reserve(self, name, size):
         start = align(self.plan['dram_base'] + self.plan['data_bytes'])
         size = align(size)
-        if start + size > self.address('program'):
-            raise MemoryError('decoder tables exceed available model memory')
+        limit = self.plan.get('instruction_base', self.address('program'))
+        if start + size > limit:
+            raise MemoryError('decoder tables exceed available model memory'
+                              + (f' for {self.num_engines} engines' if self.num_engines > 1 else ''))
         self.plan['regions'][name] = {'address': start, 'bytes': size}
         self.plan['data_bytes'] = start + size - self.plan['dram_base']
-        self.plan['reserved_bytes'] = self.plan['data_bytes'] + PROGRAM_BYTES
+        self.plan['reserved_bytes'] = (self.plan['data_bytes']
+                                       + self.plan['dram_base'] + self.plan['dram_bytes'] - limit)
 
     def _embedding_address(self, scales=False):
         name = 'embedding_scales' if scales else 'embedding_data'
@@ -287,8 +400,8 @@ class BonsaiModel:
     def _dynamic_layer(self, layer, pos, tmp, batch, sequence, bias):
         e, addr, prefix = self.engine, self.address, f'blk.{layer}.'
         self._norm(addr('hidden'), addr('normalized'), prefix+'attn_norm.weight')
-        for name, dest in (('attn_q', 'query'), ('attn_k', 'key'), ('attn_v', 'value')):
-            self._linear(prefix+name+'.weight', addr('normalized'), addr(dest))
+        self._project([(prefix+name+'.weight', addr('normalized'), addr(dest), False)
+                       for name, dest in (('attn_q', 'query'), ('attn_k', 'key'), ('attn_v', 'value'))])
         self._norm(addr('query'), addr('query_norm'), prefix+'attn_q_norm.weight', rows=self.q, width=self.d)
         self._norm(addr('key'), addr('key_norm'), prefix+'attn_k_norm.weight', rows=self.kv, width=self.d)
         for head in range(self.q):
@@ -311,17 +424,33 @@ class BonsaiModel:
                 OUTPUT_DRAM_ADDR=addr('attention')+head*ratio*self.d*2,
                 SCRATCH_DRAM_ADDR=addr('attention_scratch'), IDENTITY_DRAM_ADDR=addr('identity'),
                 gpr_batch_reg=batch, gpr_aligned_seq_len_reg=sequence, gpr_bias_addr=bias)
-        self._linear(prefix+'attn_output.weight', addr('attention'), addr('attention_output'))
+        self._project([(prefix+'attn_output.weight', addr('attention'), addr('attention_output'), False)])
         self._elementwise(addr('hidden'), addr('attention_output'), addr('hidden'), self.h, core.UE_MODE.ELTWISE_ADD)
         self._norm(addr('hidden'), addr('normalized'), prefix+'ffn_norm.weight')
-        self._linear(prefix+'ffn_gate.weight', addr('normalized'), addr('gate'), silu=True)
-        self._linear(prefix+'ffn_up.weight', addr('normalized'), addr('up'))
+        self._project([(prefix+'ffn_gate.weight', addr('normalized'), addr('gate'), True),
+                       (prefix+'ffn_up.weight', addr('normalized'), addr('up'), False)])
         self._elementwise(addr('gate'), addr('up'), addr('gate'), self.f, core.UE_MODE.ELTWISE_MUL)
-        self._linear(prefix+'ffn_down.weight', addr('gate'), addr('down'))
+        self._project([(prefix+'ffn_down.weight', addr('gate'), addr('down'), False)])
         self._elementwise(addr('hidden'), addr('down'), addr('hidden'), self.h, core.UE_MODE.ELTWISE_ADD)
 
-    def output_head(self, output_mode):
-        """Leave the final token in ARGMAX1, or write BF16 logits for sampling."""
+    def head_split(self, output_mode):
+        """Per-engine output-head columns. Argmax excludes padded vocabulary rows."""
+        width = self.vocab if output_mode == 'argmax' else align(self.vocab, LANES)
+        return column_split(width, self.num_engines)
+
+    def output_head(self, output_mode, worker_skip_reg=None):
+        """Leave the final token in ARGMAX1, or write BF16 logits for sampling.
+
+        N engines: each engine reduces its own vocabulary block into its own
+        ARGMAX1 with writeback ON, so the host can compare the N candidates'
+        logits (there is no max-value register).
+        """
+        if self.sched is not None:
+            if output_mode not in ('argmax', 'logits'):
+                raise ValueError('output_mode must be argmax or logits')
+            self._round([('output.weight', self.address('normalized'), self.address('logits'),
+                          False, self.head_split(output_mode))], worker_skip_reg=worker_skip_reg)
+            return
         if output_mode == 'argmax':
             # The kernel clears the reduction once, then retains its context and
             # index across output strips. N excludes synthetic vocabulary rows.
@@ -344,6 +473,7 @@ class BonsaiModel:
             raise ValueError('output_mode must be argmax or logits')
         e, patches = self.engine, {}
         base = self.address('program')
+        worker_patches, worker_skip = [], None
         with self._quiet():
             e.start_capture()
             allocated = []
@@ -354,6 +484,27 @@ class BonsaiModel:
                                                ('include_logits', include_logits, 1)):
                     patches[name] = e.capture_count * 32
                     e.generate_instruction_add_set(register, value)
+                if self.workers:
+                    from multi_engine_shard import MultiEngineScheduler
+                    # Caller-owned capture workers: the scheduler builds no engine
+                    # and touches no device; it only emits the rendezvous rounds.
+                    self.sched = MultiEngineScheduler(
+                        e, num_engines=self.num_engines, workers=self.workers,
+                        engine_base_stride=ENGINE_BASE_STRIDE, handshake='four_phase',
+                        region_rendezvous='master_worker', allow_unaligned_rows=True,
+                        allow_more_than_two_engines=True)
+                    self.sched.begin_program()
+                    # Each worker's own 128-byte header carries the same
+                    # include_logits bit, so it skips the head round exactly
+                    # when the primary does; a one-sided skip would hang.
+                    skip_registers = set()
+                    for worker in self.workers:
+                        worker_patches.append({'include_logits': worker.capture_count * 32})
+                        worker_skip = worker.alloc_isa_reg()
+                        skip_registers.add(worker_skip)
+                        worker.generate_instruction_add_set(worker_skip, 1)
+                    if len(skip_registers) != 1:
+                        raise AssertionError('worker header registers diverged')
                 e.generate_instruction_add_set(batch, self.q // self.kv)
                 self.device_embedding(token, tmp)
                 e.generate_instruction_add_imm(pos, LANES, sequence)
@@ -364,9 +515,14 @@ class BonsaiModel:
                     self._dynamic_layer(layer, pos, tmp, batch, sequence, bias)
                 skip_logits = e._emit_forward_skip_jz(include_logits, base)
                 self._norm(self.address('hidden'), self.address('normalized'), 'output_norm.weight')
-                self.output_head(output_mode)
+                self.output_head(output_mode, worker_skip_reg=worker_skip)
                 skip_logits()
                 e.generate_instruction_halt()
+                worker_addresses = self.sched.finalize() if self.sched is not None else []
+            except BaseException:
+                if self.sched is not None:
+                    self.sched.abort_program()
+                raise
             finally:
                 for _ in allocated:
                     e.release_isa_reg()
@@ -377,5 +533,31 @@ class BonsaiModel:
         constants = self.plan['regions']['constants']
         if e.get_params_dram_addr() > constants['address'] + constants['bytes']:
             raise MemoryError('decoder kernel constants exceed reserved memory')
-        return {'program': raw, 'program_address': base, 'patches': patches, 'output_mode': output_mode,
-                'memory': self.plan, 'hardware': {'axi_width': self.axi_width, 'vector_size': LANES}}
+        compiled = {'program': raw, 'program_address': base, 'patches': patches, 'output_mode': output_mode,
+                    'memory': self.plan, 'hardware': {'axi_width': self.axi_width, 'vector_size': LANES}}
+        if self.workers:
+            compiled['engines'] = self._worker_manifest(worker_addresses, worker_patches, output_mode)
+        return compiled
+
+    def _worker_manifest(self, addresses, patches, output_mode):
+        """Check each finalized worker program and describe the N-engine layout."""
+        workers = []
+        for index, (worker, address, patch) in enumerate(zip(self.workers, addresses, patches), start=1):
+            region = self.plan['regions'][f'worker_program_{index}']
+            end = region['address'] + region['bytes']
+            size = worker.get_program_dram_addr() - address
+            if address != region['address'] or not 128 <= size <= region['bytes']:
+                raise MemoryError(f'worker {index} program ({size:,} bytes) does not fit its '
+                                  f'{region["bytes"]:,}-byte region')
+            if worker.get_params_dram_addr() != end or worker._tensor_dram_addr != end:
+                raise MemoryError(f'worker {index} allocated device memory; only matmul '
+                                  'shards may run on a worker')
+            if set(worker.setup_writes) != {address} or len(worker.setup_writes[address]) != size:
+                raise ValueError(f'worker {index} wrote device memory other than its program')
+            workers.append({'engine': index, 'program_address': address, 'bytes': size,
+                            'patches': patch})
+        return {'count': self.num_engines, 'layout': ENGINE_LAYOUT,
+                'register_stride': ENGINE_BASE_STRIDE,
+                'flag_clear_address': self.address('flag_clear'),
+                'head_columns': [list(item) for item in self.head_split(output_mode)],
+                'workers': workers}

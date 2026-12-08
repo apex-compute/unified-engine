@@ -21,13 +21,34 @@ Weights:
   - Default: llama3.2_3b_bin/params.bin (generated from HF model if missing; sidecar params.json records size).
   - --local-weights: use llama3.2_3b_bin/full_model_weights.bin instead.
 
+Multi-engine (--engines N|max, default 1 = the original single-engine programs, byte for byte):
+  - Decode: every IF4 projection (q/k/v/o, gate/up/down, LM head) is column-split by
+    multi_engine_decode.ControllerShardedDecoder; each engine's column block is copied into its
+    private window and each projection is one master/worker round. RMSNorm, RoPE, the KV-cache
+    scatters, attention and the residual adds stay on engine 0 (M = 1 vector ops: a rendezvous
+    would cost more than the work). The token is the global argmax over the engines' LM-head shards
+    (the penalty bias, a broadcast_N C term, is sliced with the columns).
+  - Prefill: the MLP block (pre-FFN RMSNorm, gate/up, gate*up, down, residual) is split by rows in
+    one master/worker region per layer. QKV, RoPE, attention and o_proj stay on engine 0. A row
+    split bakes each engine's row count, so with N > 1 the prefill is compiled for the actual
+    prompt length (not the 128-token template); prompts shorter than N tokens keep the MLP on
+    engine 0.
+  - DRAM: the 4 GiB model map (params 0x0, tensors 0x70000000, programs 0xE0000000) moves up by
+    model_base = N private windows. Windows are 512 MiB (multi_engine_shard.model_multicore_layout)
+    when an engine's decode shard fits 480 MiB of weights (N >= 4), else 1 GiB (N = 2, 3). Needs
+    the 8 GiB board; on a 4 GiB board N > 1 falls back to one engine with a warning. With N > 1 the prefill worker programs take the
+    top 256 MiB of the program region (model_base + 0xF0000000..).
+  - --run-from-bin is single-engine only (worker programs and shard copies are made at compile).
+
 Usage:
   python llama3.2_3b_test.py
   python llama3.2_3b_test.py --prompt "your prompt"
   python llama3.2_3b_test.py --dev xdma0 [--cycle 5.15]
   python llama3.2_3b_test.py --local-weights
+  python llama3.2_3b_test.py --engines max
 """
 
+import hashlib
 import json
 import os
 import sys
@@ -126,6 +147,90 @@ def _shared_report(input_desc, engines, stages, prefill_tokens=None, decoded_tok
         "decode_first_tok_s": _num(decode_first_tok_s, 3),
         "decode_avg_tok_s": _num(decode_avg_tok_s, 3),
     }
+
+
+# --engines N > 1: the model's whole 4 GiB map (params / tensors / programs) is rebased above the
+# engines' private decode windows. The offsets inside it are the single-engine ones.
+LLAMA3B_MODEL_MAP_BYTES = 0x1_0000_0000
+LLAMA3B_PARAMS_OFF = 0x00000000
+LLAMA3B_TENSOR_OFF = 0x70000000
+LLAMA3B_PROGRAM_OFF = 0xE0000000
+LLAMA3B_PREFILL_WORKER_OFF = 0xF0000000   # N > 1: prefill worker ISA band (256 MiB) atop the program region
+# Projections the decode sharder copies into each engine's window: (name, cfg prefix, K, N, layers).
+_DECODE_SHARDS = (
+    ("q_proj", "Q_PROJ", "H", "Q", "L"), ("k_proj", "K_PROJ", "H", "KV", "L"),
+    ("v_proj", "V_PROJ", "H", "KV", "L"), ("attn_proj", "ATTN_PROJ", "Q", "H", "L"),
+    ("mlp_gate", "MLP_GATE", "H", "MLP", "L"), ("mlp_up", "MLP_UP", "H", "MLP", "L"),
+    ("mlp_down", "MLP_DOWN", "MLP", "H", "L"),
+)
+
+
+def resolve_engines(value) -> int:
+    """--engines N|max -> engine count, checked against the bitstream's HW_INFO core count.
+    (FLAG_CHECK has no timeout: a barrier aimed at an engine the board lacks spins forever.)"""
+    if user_dma_core.ANDROMEDA_CORE_COUNT is None:
+        user_dma_core.configure_clock_from_hardware()
+    cores = user_dma_core.ANDROMEDA_CORE_COUNT
+    if str(value).strip().lower() == "max":
+        n = int(cores) if cores else 1
+    else:
+        try:
+            n = int(value)
+        except ValueError:
+            raise SystemExit(f"--engines must be an integer or 'max', got {value!r}")
+    if n < 1:
+        raise SystemExit(f"--engines must be >= 1, got {n}")
+    if n > 1 and (cores is None or n > cores):
+        raise SystemExit(f"--engines {n}: the bitstream reports {cores} engine(s)")
+    return n
+
+
+def _decode_shard_bytes(fi: dict, engines: int) -> int:
+    """Upper bound of one engine's private decode weights (IF4 blocks + bf16 scales), using the
+    largest column block split_cols can hand an engine (ceil of the 64-column blocks)."""
+    H, MLP, V = fi["hidden_size"], fi["mlp_elements"], fi["embedding_vocab"]
+    dims = {"H": H, "Q": fi["head_dim"] * fi["group_size"], "KV": fi["head_dim"], "MLP": MLP}
+    L = fi["num_layers"]
+
+    def one(K, N, layers):
+        cols = -(-(N // UE_VECTOR_SIZE) // engines) * UE_VECTOR_SIZE
+        return (cols * K // 2 + (cols * K // UE_VECTOR_SIZE) * 2) * layers
+
+    total = sum(one(dims[k], dims[n], L) for _, _, k, n, _ in _DECODE_SHARDS)
+    return total + one(H, V, 1)   # LM head
+
+
+def llama3b_multicore_layout(engines: int, fi: dict):
+    """(private_windows, model_base) for --engines N > 1, or ValueError with the reason.
+
+    512 MiB windows (the library default) leave 480 MiB of weights per engine after the 16 MiB ISA
+    and tensor tails; the decode shards fit that from N = 4 up (~407 MiB at 4, ~204 MiB at 8). At
+    N = 2 / 3 (~814 / ~548 MiB) the windows grow to 1 GiB (992 MiB of weights). Either way the
+    4 GiB model map sits right above the windows: 8 x 512 MiB + 4 GiB is exactly the 8 GiB U50;
+    a 4 GiB board cannot hold any N > 1."""
+    from multi_engine_shard import (model_multicore_layout, sequential_windows,
+                                    MULTICORE_WINDOW_BYTES, PRIVATE_ISA_BYTES, PRIVATE_TENSOR_BYTES)
+    try:
+        windows, model_base = model_multicore_layout(engines, model_bytes=LLAMA3B_MODEL_MAP_BYTES)
+    except ValueError as exc:
+        raise ValueError(f"--engines {engines}: no multi-engine DRAM map on this board ({exc}). "
+                         f"Llama-3.2-3B's own map is 4 GiB, so N > 1 needs the 8 GiB board; "
+                         f"run with --engines 1.")
+    need = _decode_shard_bytes(fi, engines)
+    tails = PRIVATE_ISA_BYTES + PRIVATE_TENSOR_BYTES
+    if need > MULTICORE_WINDOW_BYTES - tails:
+        big = 1 << 30
+        dram = int(user_dma_core.AVAILABLE_DRAM_SIZE_GB) << 30
+        if windows[0][0] != 0 or engines * big + LLAMA3B_MODEL_MAP_BYTES > dram or need > big - tails:
+            raise ValueError(
+                f"--engines {engines}: each engine needs {need / 2**20:.0f} MiB of decode shards, more "
+                f"than a {MULTICORE_WINDOW_BYTES >> 20} MiB window holds, and 1 GiB windows plus the "
+                f"4 GiB model map do not fit {dram >> 30} GiB. Use --engines 4 or more.")
+        windows, model_base = sequential_windows(engines, big, base=0), engines * big
+    weight_room = windows[0][1] - tails
+    assert need <= weight_room, (need, weight_room)
+    assert model_base + LLAMA3B_MODEL_MAP_BYTES <= int(user_dma_core.AVAILABLE_DRAM_SIZE_GB) << 30
+    return windows, model_base
 
 
 def _parse_offset(val) -> int:
@@ -352,20 +457,45 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
       - LM head weight tied to input embedding.
     """
 
-    def __init__(self, script_dir: str | None = None, hf_model_dir: str | None = None, weights_bin: str | None = None):
+    def __init__(self, script_dir: str | None = None, hf_model_dir: str | None = None, weights_bin: str | None = None,
+                 engines: int = 1):
         # Full 4 GB DRAM layout (mirrors qwen3_1.7b): the default split reserves only
         # 512 MB for the tensor region, which overflows at max_context_size=4096
-        # (attention + activation buffers in tensor_init scale with context). The
-        # tensor region here is 0x58000000..0xE0000000 = 2.25 GB.
-        #   params : 0x00000000 .. 0x58000000  (1.375 GB)  weights + host RoPE
-        #   tensor : 0x58000000 .. 0xE0000000  (2.25 GB)   activations + KV cache
+        # (attention + activation buffers in tensor_init scale with context).
+        #   params : 0x00000000 .. 0x70000000  (1.75 GB)   weights + host RoPE
+        #   tensor : 0x70000000 .. 0xE0000000  (1.75 GB)   activations + KV cache
         #   program: 0xE0000000 .. 0x100000000 (512 MB)    unified instruction bin
+        # --engines N > 1 moves this whole map up by model_base (llama3b_multicore_layout) and gives
+        # the top 256 MB of the program region to the prefill worker programs.
+        script_dir = script_dir or os.path.dirname(os.path.abspath(__file__))
+        if not isinstance(engines, int) or engines < 1:
+            raise ValueError(f"engines must be a positive integer, got {engines!r}")
+        self.num_engines = engines
+        self._decode_sharder = None
+        self._decode_windows = None
+        self._prefill_scheduler = None
+        self._prefill_worker_addrs = []
+        model_base = 0
+        if engines > 1:
+            if user_dma_core.ANDROMEDA_CORE_COUNT is None:
+                user_dma_core.configure_clock_from_hardware()
+            cores = user_dma_core.ANDROMEDA_CORE_COUNT
+            if cores is None or engines > cores:
+                raise ValueError(f"engines={engines} but the bitstream reports {cores} engine(s)")
+            self._decode_windows, model_base = llama3b_multicore_layout(
+                engines, _load_config(script_dir)["file_info"])
+        self._model_base = model_base
         super().__init__(
-            params_dram_base=0x00000000,
-            tensor_dram_base=0x70000000,
-            program_dram_base=0xE0000000,
+            params_dram_base=model_base + LLAMA3B_PARAMS_OFF,
+            tensor_dram_base=model_base + LLAMA3B_TENSOR_OFF,
+            program_dram_base=model_base + LLAMA3B_PROGRAM_OFF,
         )
-        self.script_dir = script_dir or os.path.dirname(os.path.abspath(__file__))
+        # Prefill worker ISA band (N > 1): one slice per worker, ending at the map's end. The primary's
+        # image must then stay below it (compile_llama asserts).
+        self.WORKER_ISA_BASE = model_base + LLAMA3B_PREFILL_WORKER_OFF
+        self.WORKER_ISA_STRIDE = ((LLAMA3B_MODEL_MAP_BYTES - LLAMA3B_PREFILL_WORKER_OFF)
+                                  // max(1, engines - 1)) & ~0xFFFF
+        self.script_dir = script_dir
         self._cfg = _load_config(self.script_dir)
         self.weight_defs = self._cfg["_weight_defs"]
 
@@ -419,6 +549,63 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
             self.weight_bin = f.read()
         self.weight_init()
         self.tensor_init()
+
+    # ---- multi-engine (--engines N > 1); nothing here runs at N == 1 ---------------------------
+    def _ensure_decode_sharder(self):
+        """Build (once, after the weights are in DRAM) the column-sharded decoder: copies each
+        engine's column block of every decode projection into its private window."""
+        if self.num_engines <= 1:
+            return None
+        if self._decode_sharder is None:
+            from multi_engine_decode import ControllerShardedDecoder
+            fi = self._cfg["file_info"]
+            dims = {"H": self.vector_length, "Q": self.head_dim * self.group_size,
+                    "KV": self.head_dim, "MLP": self.mlp_elements}
+            decoder = ControllerShardedDecoder(self, self.num_engines, self._decode_windows)
+            for name, prefix, k, n, _ in _DECODE_SHARDS:
+                decoder.add_weight(
+                    name, getattr(self, f"DRAM_ADDR_LAYER0_{prefix}_QUANT"),
+                    getattr(self, f"DRAM_ADDR_LAYER0_{prefix}_SCALE"), dims[k], dims[n],
+                    self.LAYER_SIZE, self.weight_defs["LAYER_WEIGHT_SIZE"])
+            decoder.add_weight("lm_head", self.DRAM_ADDR_LM_HEAD_QUANT, self.DRAM_ADDR_LM_HEAD_SCALE,
+                               self.vector_length, self.EMBEDDING_ELEMENTS, 1, 0)
+            used = max(decoder.scheduler.arena.usage())
+            assert used <= _decode_shard_bytes(fi, self.num_engines) + (16 << 20), (
+                f"decode shards use {used} B/engine, above the layout's bound")
+            self._decode_sharder = decoder
+        return self._decode_sharder
+
+    def _ensure_prefill_scheduler(self):
+        """Build (once) the row-sharding scheduler for the prefill MLP block. Workers hold only their
+        prefill program, in the WORKER_ISA band; every buffer they touch is a shared llama tensor
+        addressed absolutely, so they need no params/tensor arena. Never the scheduler's default
+        worker arena: it would land inside this model's map."""
+        if self.num_engines <= 1:
+            return None
+        if self._prefill_scheduler is None:
+            from multi_engine_shard import MultiEngineScheduler
+            band_end = self.WORKER_ISA_BASE + (self.num_engines - 1) * self.WORKER_ISA_STRIDE
+            if band_end > self._model_base + LLAMA3B_MODEL_MAP_BYTES:
+                raise MemoryError(f"prefill worker band ends at 0x{band_end:X}, past the model map")
+            # allow_unaligned_rows: the MLP kernels take their row count from a GPR (the single-engine
+            # prefill already runs them at any prompt length), so a 16-row shard of a 128-token
+            # prompt, or a 5-row one, is the same kernel at a different M.
+            self._prefill_scheduler = MultiEngineScheduler(
+                self, num_engines=self.num_engines,
+                worker_dram_base=self.WORKER_ISA_BASE, worker_dram_stride=self.WORKER_ISA_STRIDE,
+                worker_tensor_offset=0, worker_program_offset=0,
+                handshake="four_phase", region_rendezvous="master_worker",
+                allow_unaligned_rows=True, allow_more_than_two_engines=self.num_engines > 2)
+        return self._prefill_scheduler
+
+    def _decode_projection(self, M: int, K: int, N: int, **kwargs) -> int:
+        """Every decode projection goes through here: the column-sharded projection when the weight
+        is registered with the decode sharder (--engines N > 1), else the original kernel."""
+        if self._decode_sharder is not None:
+            sharded = self._decode_sharder.projection(M=M, K=K, N=N, **kwargs)
+            if sharded is not None:
+                return sharded
+        return self.quantized_matmat_core(M=M, K=K, N=N, **kwargs)
 
     def get_embedding_for_tokens(self, token_ids: list[int] | tuple) -> torch.Tensor:
         """Return (len(token_ids), vector_length) bfloat16 tensor from self.embedding_weight (HF, scale applied)."""
@@ -589,7 +776,7 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
 
         print(f"    Allocate tensor dram end at DRAM address: 0x{self.get_tensor_dram_addr():X}, usage: {self.get_tensor_dram_usage()} bytes")
 
-    def _compile_prefill_program(self, template_seq_len: int, layer_size: int) -> dict:
+    def _compile_prefill_program(self, template_seq_len: int, layer_size: int, prefill_scheduler=None) -> dict:
         """Compile prefill into the active capture session.
 
         ``template_seq_len`` is used only for FLOPs accounting and static M= args;
@@ -785,42 +972,93 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
                 gpr_M_reg=self.gpr_seq_len,
             )
 
-            # LLaMA: post_attention_layernorm IS the pre-FFN norm
-            total_flops += self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
-                              OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off,
-                              gpr_M_reg=self.gpr_seq_len)
-            total_flops += self.matmat_mul_core(M=seq_len, K=self.vector_length, N=self.mlp_elements,
-                A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_GATE_DRAM,
-                is_B_quantized=True, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_SCALE + layer_off, data_type=TYPE.IF4, silu_enable=True,
-                gpr_M_reg=self.gpr_seq_len)
-            total_flops += self.matmat_mul_core(M=seq_len, K=self.vector_length, N=self.mlp_elements,
-                A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_UP_DRAM,
-                is_B_quantized=True, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_SCALE + layer_off, data_type=TYPE.IF4,
-                gpr_M_reg=self.gpr_seq_len)
-            # gate × up — per-row PBI loop (gpr_seq_len trips); one row of mlp_elements per iter.
-            self.eltwise_core_dram(
-                M=seq_len, N=self.mlp_elements,
-                dram_a=self.LAYER0_MLP_GATE_DRAM,
-                dram_b=self.LAYER0_MLP_UP_DRAM,
-                dram_out=self.LAYER0_MLP_MULT_DRAM,
-                mode=UE_MODE.ELTWISE_MUL,
-                gpr_M_reg=self.gpr_seq_len,
-            )
-            total_flops += self.matmat_mul_core(M=seq_len, K=self.mlp_elements, N=self.vector_length,
-                A_DRAM_ADDR=self.LAYER0_MLP_MULT_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM,
-                is_B_quantized=True, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_SCALE + layer_off, data_type=TYPE.IF4,
-                gpr_M_reg=self.gpr_seq_len)
+            # ---- MLP block (pre-FFN norm .. residual): row-local, so with --engines N > 1 and a
+            # prompt of at least N tokens it is split by rows: engine e handles rows
+            # [row_offset, row_offset + rows) of every buffer and reads the shared weights.
+            if prefill_scheduler is None:
+                # LLaMA: post_attention_layernorm IS the pre-FFN norm
+                total_flops += self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
+                                  OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off,
+                                  gpr_M_reg=self.gpr_seq_len)
+                total_flops += self.matmat_mul_core(M=seq_len, K=self.vector_length, N=self.mlp_elements,
+                    A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_GATE_DRAM,
+                    is_B_quantized=True, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_SCALE + layer_off, data_type=TYPE.IF4, silu_enable=True,
+                    gpr_M_reg=self.gpr_seq_len)
+                total_flops += self.matmat_mul_core(M=seq_len, K=self.vector_length, N=self.mlp_elements,
+                    A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_UP_DRAM,
+                    is_B_quantized=True, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_SCALE + layer_off, data_type=TYPE.IF4,
+                    gpr_M_reg=self.gpr_seq_len)
+                # gate × up — per-row PBI loop (gpr_seq_len trips); one row of mlp_elements per iter.
+                self.eltwise_core_dram(
+                    M=seq_len, N=self.mlp_elements,
+                    dram_a=self.LAYER0_MLP_GATE_DRAM,
+                    dram_b=self.LAYER0_MLP_UP_DRAM,
+                    dram_out=self.LAYER0_MLP_MULT_DRAM,
+                    mode=UE_MODE.ELTWISE_MUL,
+                    gpr_M_reg=self.gpr_seq_len,
+                )
+                total_flops += self.matmat_mul_core(M=seq_len, K=self.mlp_elements, N=self.vector_length,
+                    A_DRAM_ADDR=self.LAYER0_MLP_MULT_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM,
+                    is_B_quantized=True, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_SCALE + layer_off, data_type=TYPE.IF4,
+                    gpr_M_reg=self.gpr_seq_len)
 
-            # LLaMA: no post-FFN norm; add residual directly to down_proj output.
-            # Per-row PBI loop (gpr_seq_len trips) — layer_output = POST_ATTN_RESIDUAL + MLP_DOWN.
-            self.eltwise_core_dram(
-                M=seq_len, N=self.vector_length,
-                dram_a=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
-                dram_b=self.LAYER0_MLP_DOWN_DRAM,
-                dram_out=self.LAYER0_OUTPUT_DRAM,
-                mode=UE_MODE.ELTWISE_ADD,
-                gpr_M_reg=self.gpr_seq_len,
-            )
+                # LLaMA: no post-FFN norm; add residual directly to down_proj output.
+                # Per-row PBI loop (gpr_seq_len trips) — layer_output = POST_ATTN_RESIDUAL + MLP_DOWN.
+                self.eltwise_core_dram(
+                    M=seq_len, N=self.vector_length,
+                    dram_a=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
+                    dram_b=self.LAYER0_MLP_DOWN_DRAM,
+                    dram_out=self.LAYER0_OUTPUT_DRAM,
+                    mode=UE_MODE.ELTWISE_ADD,
+                    gpr_M_reg=self.gpr_seq_len,
+                )
+            else:
+                vlb = self.vector_length * self.bytes_per_element
+                mlpb = self.mlp_elements * self.bytes_per_element
+                _mlp_flops = [0]
+
+                def _emit_mlp_shard(ctx, layer_off=layer_off):
+                    ue = ctx.unsafe_ue
+                    # Every engine takes a fresh register for its row count and releases it: on the
+                    # primary, r6 (gpr_q_seq_len) must survive, the next layer's attention reads it.
+                    m = ue.alloc_isa_reg()
+                    ue.generate_instruction_add_set(m, ctx.rows)
+                    _mlp_flops[0] += ue.rms_norm_core_dram(M=ctx.rows, N=self.vector_length,
+                        A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, vlb),
+                        OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_PRE_MLP_NORM_DRAM, vlb),
+                        GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off, gpr_M_reg=m) or 0
+                    _mlp_flops[0] += ue.matmat_mul_core(M=ctx.rows, K=self.vector_length, N=self.mlp_elements,
+                        A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_PRE_MLP_NORM_DRAM, vlb),
+                        B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_QUANT + layer_off,
+                        OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_MLP_GATE_DRAM, mlpb),
+                        is_B_quantized=True, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_SCALE + layer_off,
+                        data_type=TYPE.IF4, silu_enable=True, gpr_M_reg=m) or 0
+                    _mlp_flops[0] += ue.matmat_mul_core(M=ctx.rows, K=self.vector_length, N=self.mlp_elements,
+                        A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_PRE_MLP_NORM_DRAM, vlb),
+                        B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_QUANT + layer_off,
+                        OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_MLP_UP_DRAM, mlpb),
+                        is_B_quantized=True, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_SCALE + layer_off,
+                        data_type=TYPE.IF4, gpr_M_reg=m) or 0
+                    ue.eltwise_core_dram(M=ctx.rows, N=self.mlp_elements,
+                        dram_a=ctx.rows_addr(self.LAYER0_MLP_GATE_DRAM, mlpb),
+                        dram_b=ctx.rows_addr(self.LAYER0_MLP_UP_DRAM, mlpb),
+                        dram_out=ctx.rows_addr(self.LAYER0_MLP_MULT_DRAM, mlpb),
+                        mode=UE_MODE.ELTWISE_MUL, gpr_M_reg=m)
+                    _mlp_flops[0] += ue.matmat_mul_core(M=ctx.rows, K=self.mlp_elements, N=self.vector_length,
+                        A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_MLP_MULT_DRAM, mlpb),
+                        B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_QUANT + layer_off,
+                        OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_MLP_DOWN_DRAM, vlb),
+                        is_B_quantized=True, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_SCALE + layer_off,
+                        data_type=TYPE.IF4, gpr_M_reg=m) or 0
+                    ue.eltwise_core_dram(M=ctx.rows, N=self.vector_length,
+                        dram_a=ctx.rows_addr(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, vlb),
+                        dram_b=ctx.rows_addr(self.LAYER0_MLP_DOWN_DRAM, vlb),
+                        dram_out=ctx.rows_addr(self.LAYER0_OUTPUT_DRAM, vlb),
+                        mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m)
+                    ue.release_isa_reg()
+
+                prefill_scheduler.sharded_region(seq_len, _emit_mlp_shard)
+                total_flops += _mlp_flops[0]
         self.generate_instruction_halt()
         prefill_program_size = (self.capture_count - count_at_start) * INSTRUCTION_SIZE_BYTES
         _SILENT_MODE = False
@@ -846,13 +1084,13 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
                     self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_INPUT_DRAM, element_size=self.vector_length)
                 total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
                               OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off)
-                total_flops += self.quantized_matmat_core(M=1, K=self.vector_length, N=self.head_dim * self.group_size,
+                total_flops += self._decode_projection(M=1, K=self.vector_length, N=self.head_dim * self.group_size,
                     A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_Q_DRAM,
                     SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_PROJ_SCALE + layer_off, data_type=TYPE.IF4)
-                total_flops += self.quantized_matmat_core(M=1, K=self.vector_length, N=self.head_dim,
+                total_flops += self._decode_projection(M=1, K=self.vector_length, N=self.head_dim,
                     A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_K_DRAM,
                     SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_PROJ_SCALE + layer_off, data_type=TYPE.IF4)
-                total_flops += self.quantized_matmat_core(M=1, K=self.vector_length, N=self.head_dim,
+                total_flops += self._decode_projection(M=1, K=self.vector_length, N=self.head_dim,
                     A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_V_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_FLASH_V_DRAM,
                     SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_V_PROJ_SCALE + layer_off, data_type=TYPE.IF4)
 
@@ -967,7 +1205,7 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
                         self.LAYER0_FLASH_OUT_HEAD_DRAM, 0x40000, qpkv * ahd)
                     self.sram_to_accelerator_memory(
                         0x40000, self.LAYER0_FLASH_OUTPUT_DRAM + kv_h * qpkv * ahd * bpe, qpkv * ahd)
-                total_flops += self.quantized_matmat_core(M=1, K=self.head_dim * self.group_size, N=self.vector_length,
+                total_flops += self._decode_projection(M=1, K=self.head_dim * self.group_size, N=self.vector_length,
                     A_DRAM_ADDR=self.LAYER0_FLASH_OUTPUT_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_ATTN_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM,
                     SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_ATTN_PROJ_SCALE + layer_off, data_type=TYPE.IF4)
 
@@ -981,10 +1219,10 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
                 total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
                               OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off)
 
-                total_flops += self.quantized_matmat_core(M=1, K=self.vector_length, N=self.mlp_elements,
+                total_flops += self._decode_projection(M=1, K=self.vector_length, N=self.mlp_elements,
                     A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_GATE_DRAM,
                     SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_SCALE + layer_off, data_type=TYPE.IF4, silu_enable=True)
-                total_flops += self.quantized_matmat_core(M=1, K=self.vector_length, N=self.mlp_elements,
+                total_flops += self._decode_projection(M=1, K=self.vector_length, N=self.mlp_elements,
                     A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_UP_DRAM,
                     SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_SCALE + layer_off, data_type=TYPE.IF4)
 
@@ -993,7 +1231,7 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
                 self.eltwise_mul_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.mlp_elements)
                 self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_MLP_MULT_DRAM, element_size=self.mlp_elements)
 
-                total_flops += self.quantized_matmat_core(M=1, K=self.mlp_elements, N=self.vector_length,
+                total_flops += self._decode_projection(M=1, K=self.mlp_elements, N=self.vector_length,
                     A_DRAM_ADDR=self.LAYER0_MLP_MULT_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM,
                     SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_SCALE + layer_off, data_type=TYPE.IF4)
 
@@ -1008,7 +1246,7 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
                 OUTPUT_DRAM_ADDR=self.OUTPUT_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_OUTPUT_NORM_GAMMA)
             penalty_kwargs = dict(C_DRAM_ADDR=self.PENALTY_BIAS_DRAM, bias_mode="broadcast_N") \
                 if bool(getattr(self, "fpga_penalty", False)) else {}
-            total_flops += self.quantized_matmat_core(M=1, K=self.vector_length, N=self.EMBEDDING_ELEMENTS,
+            total_flops += self._decode_projection(M=1, K=self.vector_length, N=self.EMBEDDING_ELEMENTS,
                 A_DRAM_ADDR=self.OUTPUT_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LM_HEAD_QUANT, OUTPUT_DRAM_ADDR=self.LOGITS_DRAM,
                 SCALE_DRAM_ADDR=self.DRAM_ADDR_LM_HEAD_SCALE, data_type=TYPE.IF4,
                 write_back_disable=True, **penalty_kwargs)
@@ -1044,6 +1282,20 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
             instruction_meta_path = instruction_meta_path.replace(".json", "_fpgapenalty.json")
             self._instruction_bin_path = instruction_bin_path
             self._instruction_meta_path = instruction_meta_path
+        # Multi-engine image: its own file name, carrying the engine count, a hash of the DRAM
+        # placement and the prompt length it was compiled for, so it never clobbers (or is taken for)
+        # the single-engine image. (A programs_fpgapenalty_mc8.bin from an old experiment is never read.)
+        if self.num_engines > 1:
+            if run_from_bin:
+                sys.exit(f"ERROR: --run-from-bin is single-engine only; --engines {self.num_engines} "
+                         "compiles its worker programs and copies its decode shards every run.")
+            _rows = len(self.prefill_seq or self._cfg["default_prefill_tokens"]) - 1
+            placement = json.dumps([self._model_base, self._decode_windows, _rows]).encode()
+            tag = f"_e{self.num_engines}_{hashlib.sha256(placement).hexdigest()[:12]}"
+            instruction_bin_path = instruction_bin_path.replace(".bin", f"{tag}.bin")
+            instruction_meta_path = instruction_meta_path.replace(".json", f"{tag}.json")
+            self._instruction_bin_path = instruction_bin_path
+            self._instruction_meta_path = instruction_meta_path
         if run_from_bin:
             if not (os.path.exists(instruction_bin_path) and os.path.exists(instruction_meta_path)):
                 sys.exit(f"ERROR: --run-from-bin: {instruction_bin_path} (+ .json) not found; "
@@ -1056,18 +1308,58 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
         # handles any actual prompt length <= PREFILL_CONTEXT_SIZE; template_seq_len is
         # used only for FLOPs accounting and the flash bucket count.
         template_seq_len = self.PREFILL_CONTEXT_SIZE
+        prefill_scheduler = None
+        decode_sharder = self._ensure_decode_sharder()
+        if self.num_engines > 1:
+            # A row split bakes each engine's row count, so the multi-engine prefill is compiled for
+            # THIS prompt's length (run_llama checks it). Every other prefill op stays GPR-driven
+            # and now sees static sizes equal to its runtime ones. Fewer rows than engines: the MLP
+            # stays on engine 0 (split_rows gives every engine at least one row).
+            template_seq_len = len(self.prefill_seq or self._cfg["default_prefill_tokens"]) - 1
+            if template_seq_len >= self.num_engines:
+                prefill_scheduler = self._ensure_prefill_scheduler()
 
         self.clear_inst_id()
         self.start_capture()
+        if prefill_scheduler is not None:
+            prefill_scheduler.begin_program()
 
-        print(f"Compiling prefill (template_seq_len={template_seq_len})...")
+        print(f"Compiling prefill (template_seq_len={template_seq_len}; engines={self.num_engines})...")
         t0 = time.perf_counter()
-        prefill_prog = self._compile_prefill_program(template_seq_len=template_seq_len, layer_size=layer_size)
+        try:
+            prefill_prog = self._compile_prefill_program(template_seq_len=template_seq_len, layer_size=layer_size,
+                                                         prefill_scheduler=prefill_scheduler)
+            if prefill_scheduler is not None:
+                self._prefill_worker_addrs = prefill_scheduler.finalize()
+        except Exception:
+            if prefill_scheduler is not None:
+                prefill_scheduler.abort_program()
+            raise
         print(f"  prefill compiled: {prefill_prog['size_bytes']} bytes, {time.perf_counter() - t0:.1f}s")
+        if prefill_scheduler is not None:
+            # Each worker program must stay inside its own WORKER_ISA_STRIDE slice.
+            for engine_idx, (worker, worker_addr) in enumerate(
+                    zip(prefill_scheduler.workers, self._prefill_worker_addrs), start=1):
+                worker_end = worker_addr + worker.get_capture_instruction_size_bytes()
+                slice_limit = self.WORKER_ISA_BASE + engine_idx * self.WORKER_ISA_STRIDE
+                if worker_end > slice_limit:
+                    raise MemoryError(f"prefill worker{engine_idx} ISA overflow: end=0x{worker_end:X} > "
+                                      f"slice_limit=0x{slice_limit:X}")
+            print(f"  prefill workers: {len(self._prefill_worker_addrs)} program(s), "
+                  f"{prefill_scheduler.worker_program_bytes()} bytes total")
 
         print("Compiling decoder...")
         t0 = time.perf_counter()
-        decoder_prog = self._compile_decoder_program(layer_size=layer_size)
+        if decode_sharder is not None:
+            decode_sharder.begin()
+        try:
+            decoder_prog = self._compile_decoder_program(layer_size=layer_size)
+            if decode_sharder is not None:
+                decode_sharder.finalize()
+        except Exception:
+            if decode_sharder is not None:
+                decode_sharder.scheduler.abort_program()
+            raise
         print(f"  decoder compiled: {decoder_prog['program_size_bytes']} bytes, {time.perf_counter() - t0:.1f}s")
 
         self.stop_capture()
@@ -1076,6 +1368,12 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
         instruction_bytes = bytearray()
         for inst in self.capture_buffer:
             instruction_bytes.extend(inst.get_bytes())
+        if self.num_engines > 1:
+            # The primary image (+ the run-time preamble) must stay below the prefill worker band.
+            room = self.WORKER_ISA_BASE - self.get_program_dram_addr() - 0x10000
+            if len(instruction_bytes) > room:
+                raise MemoryError(f"instruction image {len(instruction_bytes)} B exceeds the {room} B left "
+                                  f"below the prefill worker band at 0x{self.WORKER_ISA_BASE:X}")
         with open(instruction_bin_path, "wb") as f:
             f.write(instruction_bytes)
         self.clear_capture_buffer()
@@ -1095,6 +1393,10 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
             "decoder_program_start_addr": f"0x{decoder_program_addr:X}",
             "decoder_program_size": decoder_prog["program_size_bytes"],
             "decoder_total_flops": decoder_prog["total_flops"],
+            "engines": self.num_engines,
+            "model_base": self._model_base,
+            "private_windows": self._decode_windows,
+            "prefill_mlp_row_sharded": prefill_scheduler is not None,
         }
         with open(instruction_meta_path, "w") as f:
             json.dump(metadata, f, indent=2)
@@ -1163,6 +1465,9 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
             os.path.join(self.script_dir, paths_cfg.get("instruction_meta", "llama3.2_3b_bin/programs.json"))
         with open(meta_path, "r") as f:
             meta = json.load(f)
+        if int(meta.get("engines", 1)) != self.num_engines:
+            raise RuntimeError(f"{meta_path} was compiled for --engines {meta.get('engines', 1)}, "
+                               f"this run uses --engines {self.num_engines}")
 
         self.load_program_instructions_from_file(os.path.join(self.script_dir, meta["instruction_bin"]))
         preamble_addr = self.get_program_dram_addr()
@@ -1189,6 +1494,9 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
         aligned_seq_len = ((q_seq_len + 63) // 64) * 64
         bucket_idx = aligned_seq_len // UE_VECTOR_SIZE
         flops_prefill = flops_prefill_template * prefill_seq_len // max(template_seq_len, 1)
+        if self.num_engines > 1 and template_seq_len != prefill_seq_len:
+            raise RuntimeError(f"multi-engine prefill was compiled for {template_seq_len} rows, the prompt "
+                               f"has {prefill_seq_len}: recompile (the row split is baked)")
 
         # Prefill preamble: prime gpr_seq_len + gpr_bucket_idx (+ gpr_q_seq_len / gpr_aligned_seq_len
         # for unified_attention_core's dynamic batch / aligned_seq_len), then jump into cached prefill.
@@ -1217,7 +1525,19 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
         print(f"\n--- Starting prefill (seq_len={prefill_seq_len}) ---")
         print(f"Prompt ({len(self.prefill_seq)}) tokens: {self.prefill_seq}")
         timer = time.perf_counter()
+        prefill_scheduler = self._prefill_scheduler if self._prefill_worker_addrs else None
+        if prefill_scheduler is not None:
+            # Workers first (they wait at the first barrier), flags cleared once before.
+            prefill_scheduler.preclear_flags()
+            prefill_scheduler.start_workers(self._prefill_worker_addrs)
         hw_lat_prefill_us, _ = self.program_execute(preamble_addr, flops=flops_prefill)
+        if prefill_scheduler is not None:
+            if self.is_queue_busy():
+                raise TimeoutError("Llama prefill primary did not halt")
+            for w in prefill_scheduler.workers:
+                w.wait_queue(10.0)
+                if w.is_queue_busy():
+                    raise TimeoutError("Llama prefill worker did not halt")
         latency_prefill = time.perf_counter() - timer
         print(f"Prefill done in {latency_prefill:.2f}s\n")
 
@@ -1309,13 +1629,20 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
             if _fpga_penalty and (self.seq_len - prefill_seq_len) > _greedy_until:
                 self._write_penalty_bias(self._generated_tokens)
 
+            if self._decode_sharder is not None:
+                self._decode_sharder.start()
             hw_lat_dec_us, _ = self.program_execute(preamble_addr, flops=decoder_flops_per_token)
+            if self._decode_sharder is not None:
+                self._decode_sharder.wait()
             hw_decode_lats_us.append(hw_lat_dec_us)
             # Token selection: read the HW argmax register. In penalty mode the LM-head matmul
             # already added the bias, so the register holds the penalized token; in plain mode it's
             # pure greedy. No logit readback. (The compare/calibration tool overrides
             # get_arg_max_index to apply a host-side penalty against the writeback-on plain bin.)
-            token_id = self.get_arg_max_index(rank=1)
+            # (--engines N > 1: the LM head is column-split, so the token is the argmax over the
+            # engines' shards of LOGITS_DRAM, penalty bias included.)
+            token_id = (self._decode_sharder.global_argmax("lm_head", self.LOGITS_DRAM)
+                        if self._decode_sharder is not None else self.get_arg_max_index(rank=1))
             self._generated_tokens.append(token_id)
             token_char = self.tokenizer.decode([token_id])
             _SILENT_MODE = False
@@ -1355,7 +1682,7 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
             # "input" is filled in by main(). decode_first_tok_s is the HW-latency rate of the
             # first decode step, decode_avg_tok_s the wall-clock average printed above.
             **_shared_report(
-                None, 1,
+                None, self.num_engines,
                 [("prefill", hw_lat_prefill_us / 1e6, flops_prefill / 1e9),
                  ("decode", hw_decode_total_us / 1e6,
                   decoder_flops_per_token * len(hw_decode_lats_us) / 1e9)],
@@ -1399,6 +1726,10 @@ def main():
     pen_group.add_argument('--rep-window', type=int, default=256,
                         help='count tokens over the last N (never penalizes punctuation/whitespace/'
                              'special tokens). Default 256. Validated 3B params: see notes_repetition_penalty_fpga_bias.md.')
+    parser.add_argument('--engines', type=str, default="1",
+                        help="N or 'max' (default 1 = the single-engine programs unchanged): column-shard "
+                             "the decode projections and row-shard the prefill MLP over N engines. Needs "
+                             "the 8 GiB board; --run-from-bin is single-engine only.")
     args = parser.parse_args()
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -1419,8 +1750,27 @@ def main():
     effective_dma = "pcie_dma0" if args.device == "efinix" else args.dev
     print(f"FPGA profile: device={args.device}")
     print(user_dma_core.hardware_info_summary())
+    engines = resolve_engines(args.engines)
+    if engines > 1:
+        # A board whose DRAM cannot hold N private windows + the 4 GiB model map (the 4 GiB boards)
+        # falls back to one engine, loudly; the report then says engines = 1.
+        try:
+            llama3b_multicore_layout(engines, _load_config(script_dir)["file_info"])
+        except ValueError as exc:
+            print(f"WARNING: {exc}\nWARNING: falling back to --engines 1.")
+            _original_print(f"WARNING: --engines {engines} does not fit this board's DRAM; running on 1 engine.")
+            engines = 1
+    if engines > 1:
+        if args.run_from_bin:
+            sys.exit(f"ERROR: --run-from-bin is single-engine only (--engines {engines} compiles its "
+                     "worker programs and copies its decode shards every run).")
+        from multi_engine_decode import reset_engine_queues
+        reset_engine_queues(engines)   # before any engine is built: a killed run can leave queues busy
 
-    ue = Llama32_3b_UnifiedEngine(script_dir=script_dir, weights_bin=weights_bin_rel)
+    ue = Llama32_3b_UnifiedEngine(script_dir=script_dir, weights_bin=weights_bin_rel, engines=engines)
+    if engines > 1:
+        print(f"Multi-engine: {engines} engines, model map at 0x{ue._model_base:X}, private windows "
+              f"{ue._decode_windows[0][1] >> 20} MiB x {engines}")
     cfg = _load_config(script_dir)
 
     if args.prompt is not None:
@@ -1469,6 +1819,11 @@ def main():
     run_result["input"] = (args.prompt if args.prompt is not None
                            else ue.tokenizer.decode(list(ue.prefill_seq)))
     run_result["dram_weight_regions"] = _weight_dram_no_rope(ue)
+    # --engines N > 1: every engine's private decode shard copies are weights too.
+    _arena = getattr(getattr(ue._decode_sharder, "scheduler", None), "arena", None)
+    if _arena is not None:
+        run_result["dram_weight_regions"] += [[int(_a["base"]), int(_a["base"] + _a["size"])]
+                                              for _a in _arena.weight_allocations()]
     print("Llama-3.2-3B test ends.")
     _original_print(f"TEST_RESULT: {json.dumps(run_result, ensure_ascii=False)}")
 

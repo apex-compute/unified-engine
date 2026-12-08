@@ -270,7 +270,18 @@ def _write_sram_rows(engine, *, source, destination, rows, outputs, destination_
         engine.release_inst_ptr(pointer)
 
 
-def _emit_sram_phase(engine, plan, phase, row_bytes):
+def sram_phase_tiles(plan, phase, row_bytes):
+    """Output tiles ``(residue, first, take)`` of one SRAM phase, in emission order."""
+    _, _, max_rows, period, _ = _sram_phase_geometry(phase, row_bytes)
+    tiles = []
+    for residue in range(min(period, phase["output_length"])):
+        length = (phase["output_length"] - residue + period - 1) // period
+        for first in range(0, length, max_rows):
+            tiles.append((residue, first, min(max_rows, length - first)))
+    return tiles
+
+
+def _sram_phase_geometry(phase, row_bytes):
     K, outputs = phase["K"], phase["N"]
     strip = min(outputs, (udc.URAM_NEAR_FULL_ELEMENTS // K) // 64 * 64,
                 (4095 // (K // 64)) // 64 * 64)
@@ -287,11 +298,26 @@ def _emit_sram_phase(engine, plan, phase, row_bytes):
                    // (inner_stride * row_bytes + shared._align_up(strip, 64) * 2))
     if max_rows < 1:
         raise ValueError("BF16 convolution input/output tile exceeds SRAM")
+    return strip, inner_stride, max_rows, period, outputs
+
+
+def _emit_sram_phase(engine, plan, phase, row_bytes, select=None):
+    """``select(tile_index)`` keeps a subset of :func:`sram_phase_tiles` (multi-engine).
+
+    A tile owns whole output rows, every column strip included, so engines
+    that take different tiles never write the same output line.
+    """
+    K = phase["K"]
+    strip, inner_stride, max_rows, period, outputs = _sram_phase_geometry(phase, row_bytes)
     output_row_bytes = outputs * 2
+    tile_index = -1
     for residue in range(min(period, phase["output_length"])):
         length = (phase["output_length"] - residue + period - 1) // period
         for first in range(0, length, max_rows):
             take = min(max_rows, length - first)
+            tile_index += 1
+            if select is not None and not select(tile_index):
+                continue
             input_rows = (take - 1) * inner_stride + phase["kernel"]
             input_bytes = input_rows * row_bytes
             output_index = residue + first * period

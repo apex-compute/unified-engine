@@ -117,6 +117,10 @@ class MobileSAM_UE_Run(UnifiedEngine):
             manifest = json.load(f)
         if manifest.get("artifact_version") != MOBILESAM_ARTIFACT_VERSION:
             raise RuntimeError("MobileSAM program artifact is stale; rebuild it with mobilesam_test.py")
+        if manifest.get("engines", 1) != 1:
+            raise RuntimeError(
+                f"MobileSAM programs.bin was built for {manifest['engines']} engines; the run-from-bin "
+                f"image is single-engine only. Rebuild it with mobilesam_test.py --engines 1")
         with open(bin_path, "rb") as f:
             all_bytes = f.read()
         addrs = {}

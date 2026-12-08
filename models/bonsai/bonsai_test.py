@@ -4,6 +4,10 @@
     python bonsai_test.py --prompt "Answer in English: solve x^2 + 1 = 0."
     python bonsai_test.py --recompile
     python bonsai_test.py --compile-only
+    python bonsai_test.py --engines max
+
+--engines N|max (default 1) splits every decode projection and the output head
+by 128-column blocks over N engines; --engines 1 is the original program.
 
 All generated files stay beside this script: source/, converted/, bundle/,
 tokenizer/, and run.json. A compatible compiled bundle is reused automatically.
@@ -50,7 +54,7 @@ def _dependencies():
 
 
 def compiler_signature(manifest, axi_width, context_length, *,
-                       dram_base=DRAM_BASE, dram_bytes=DRAM_BYTES, output_mode='argmax'):
+                       dram_base=DRAM_BASE, dram_bytes=DRAM_BYTES, output_mode='argmax', engines=1):
     """Invalidate generated instructions on compiler, model, or profile changes.
 
     Hash source bytes rather than the Git commit so a rebase or squash does not
@@ -72,16 +76,22 @@ def compiler_signature(manifest, axi_width, context_length, *,
     return dict(version=1, compiler_sha256=digest.hexdigest(),
                 model_manifest_sha256=hashlib.sha256(model_bytes).hexdigest(),
                 axi_width=axi_width, context_length=context_length,
-                dram_base=dram_base, dram_bytes=dram_bytes, vector_size=128, output_mode=output_mode)
+                dram_base=dram_base, dram_bytes=dram_bytes, vector_size=128, output_mode=output_mode,
+                # A bundle is never replayed at another engine count: the
+                # primary of an N-engine image waits on N-1 worker programs.
+                num_engines=engines,
+                engine_layout='single' if engines == 1 else 'decode-columns-128')
 
 
 def reusable_bundle(directory, signature, load_bundle):
     """Only reuse a complete, hash-verified bundle from the same compiler inputs."""
     try:
         manifest = json.loads((directory / 'bundle.json').read_text())
+        engines = signature.get('num_engines', 1)
         if (not isinstance(manifest, dict)
                 or manifest.get('compiler_signature') != signature
-                or manifest.get('format_version') != 4
+                or manifest.get('format_version') != (4 if engines == 1 else 5)
+                or manifest.get('engines', {}).get('count', 1) != engines
                 or manifest.get('output_mode') != signature['output_mode']
                 or manifest.get('vector_size') != 128
                 or not isinstance(manifest.get('hardware'), dict)
@@ -134,19 +144,21 @@ def prepare_bundle(args, session, weights):
     manifest = weights.load_manifest(converted)
     if manifest.get('source', {}).get('sha256') != pinned['sha256']:
         raise ValueError(f'converted/ does not contain the pinned Ternary Bonsai {model_size.upper()} model')
+    engines = getattr(args, 'engines', 1)
     signature = compiler_signature(manifest, args.axi_width, args.context_length,
-                                   dram_base=dram_base, dram_bytes=dram_bytes, output_mode=args.output_mode)
+                                   dram_base=dram_base, dram_bytes=dram_bytes, output_mode=args.output_mode,
+                                   engines=engines)
+    label = f'AXI {args.axi_width}, context {args.context_length}, {engines} engine(s)'
     if args.recompile or not reusable_bundle(bundle, signature, session.load_bundle):
-        print(f'Compiling bundle/ for AXI {args.axi_width}, context {args.context_length} ...',
-              file=sys.stderr, flush=True)
+        print(f'Compiling bundle/ for {label} ...', file=sys.stderr, flush=True)
         session.compile_bundle(argparse.Namespace(
             model_dir=converted, bundle=bundle, axi_width=args.axi_width,
             context_length=args.context_length, dram_base=dram_base,
-            dram_bytes=dram_bytes, output_mode=args.output_mode, recompile=True))
+            dram_bytes=dram_bytes, output_mode=args.output_mode, recompile=True,
+            engines=engines))
         _stamp_bundle(bundle, signature)
     else:
-        print(f'Reusing bundle/ (AXI {args.axi_width}, context {args.context_length}).',
-              file=sys.stderr, flush=True)
+        print(f'Reusing bundle/ ({label}).', file=sys.stderr, flush=True)
     return bundle
 
 
@@ -172,6 +184,24 @@ def detect_axi_width(core, device, requested=None, *, model_size='1.7b'):
     if width not in (256, 512):
         raise ValueError(f'unsupported FPGA AXI width: {width}')
     return width
+
+
+def resolve_engines(requested, cores=None):
+    """--engines N|max -> engine count. Without a device (--compile-only) only
+    a number is accepted; with one, N may not exceed the HW_INFO core count."""
+    if requested == 'max':
+        if cores is None:
+            raise ValueError('--engines max reads the FPGA core count; pass a number with --compile-only')
+        return cores
+    try:
+        engines = int(requested)
+    except ValueError:
+        raise ValueError(f"--engines takes a number or 'max', got {requested!r}") from None
+    if engines < 1:
+        raise ValueError('--engines must be at least 1')
+    if cores is not None and engines > cores:
+        raise ValueError(f'--engines {engines}: the FPGA reports {cores} engine(s)')
+    return engines
 
 
 def main(argv=None, *, model_size='1.7b', model_dir=None):
@@ -201,6 +231,8 @@ def main(argv=None, *, model_size='1.7b', model_dir=None):
     parser.add_argument('--expected-version', type=lambda value: int(value, 0),
                         help='Require this FPGA version register value')
     parser.add_argument('--output', type=Path, default=model_dir / 'run.json', help='Timing report (default: model-local run.json)')
+    parser.add_argument('--engines', default='1',
+                        help="Engines to run on: a number or 'max' (default 1, the single-engine program)")
     args = parser.parse_args(argv)
     args.model_size = model_size
     args.model_dir = model_dir
@@ -216,6 +248,7 @@ def main(argv=None, *, model_size='1.7b', model_dir=None):
             raise RuntimeError('Bonsai requires INT2 with 128 lanes; start a fresh process without a 64-lane override')
         if args.compile_only:
             args.axi_width = args.axi_width or 256
+            args.engines = resolve_engines(args.engines)
         else:
             try:
                 args.axi_width = detect_axi_width(session.core, args.dev, args.axi_width,
@@ -227,12 +260,17 @@ def main(argv=None, *, model_size='1.7b', model_dir=None):
                 # stale throughput when this device cannot run the model.
                 report = dict(status='skipped', model='Ternary Bonsai 8B',
                               reason=message, throughput_valid=False, trials=[],
+                              requested_engines=args.engines,
                               hardware=dict(device=error.device,
                                             dram_size_gb=error.available_gb),
                               required_dram_size_gb=error.required_gb)
                 args.output.parent.mkdir(parents=True, exist_ok=True)
                 args.output.write_text(json.dumps(report, indent=2) + '\n')
                 return 0
+            args.engines = resolve_engines(args.engines, session.core.read_hardware_info().core_count)
+        if args.engines > 1:
+            print(f'Engines: {args.engines} (decode projections and output head split by columns).',
+                  file=sys.stderr, flush=True)
         bundle = prepare_bundle(args, session, weights)
         if args.compile_only:
             print('Bundle ready in bundle/.', file=sys.stderr)

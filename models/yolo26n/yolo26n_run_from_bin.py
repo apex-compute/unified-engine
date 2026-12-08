@@ -10,7 +10,9 @@ import torch
 
 from yolo26_common import (HERE, add_strategy_arguments, decode_heads,
                            strategy_artifact_path, variant_paths)
-from yolo26_artifact import artifact_variant, execute_cpu, load_artifact, select_profile
+from yolo26_artifact import (artifact_engines, artifact_variant, execute_cpu, load_artifact,
+                             select_profile)
+from whole_graph_engines import parse_engines, resolve_engines
 from yolov5_common import (configure_hardware_runtime, draw_detections,
                            letterbox_image, restore_boxes)
 from yolov5_precompiled import WholeGraphAndromedaBackend
@@ -37,8 +39,20 @@ def main(argv=None, *, pinned_variant='n'):
     parser.add_argument('--dev', default='xdma0')
     parser.add_argument('--device', default='kintex7')
     parser.add_argument('--timeout', type=float, default=300)
+    parser.add_argument('--engines', type=parse_engines, default=1,
+                        help="engines the bin was compiled for (N or 'max' = what the board "
+                             'reports); a bin built for another count is refused')
     args = parser.parse_args(argv)
-    args.bin = args.bin or strategy_artifact_path(pinned_variant, args.strategy)
+    if not args.cpu and not args.list_resolutions:
+        clock, info, _ = configure_hardware_runtime(device=args.device, dev=args.dev, cycle_override_ns=None)
+        engines = resolve_engines(args.engines)
+    elif args.engines == 'max':
+        if args.bin is None:
+            parser.error('--engines max without the board needs an explicit --bin')
+        engines = None          # the bin's own count (CPU reference only)
+    else:
+        engines = args.engines
+    args.bin = args.bin or strategy_artifact_path(pinned_variant, args.strategy, engines)
     if args.warmup < 0 or args.repeat < 1:
         parser.error('--warmup must be nonnegative and --repeat must be positive')
     if not 0 <= args.conf_thres <= 1 or not 1 <= args.max_det <= 300:
@@ -49,6 +63,11 @@ def main(argv=None, *, pinned_variant='n'):
     payload = load_artifact(args.bin)
     if artifact_variant(payload) != pinned_variant:
         raise RuntimeError(f'This runner requires {model_name}, but the artifact contains another variant')
+    bin_engines = artifact_engines(payload)
+    engines = bin_engines if engines is None else engines
+    if bin_engines != engines:
+        raise SystemExit(f'{args.bin} was compiled for {bin_engines} engine(s) but --engines is '
+                         f'{engines}; recompile with --engines {engines}')
     if args.list_resolutions:
         print('\n'.join(payload['profiles']))
         return
@@ -56,7 +75,6 @@ def main(argv=None, *, pinned_variant='n'):
     original, image, letterbox = letterbox_image(args.image, tuple(selected['model']['input_shape'][1:]))
     backend = None
     if not args.cpu:
-        clock, info, _ = configure_hardware_runtime(device=args.device, dev=args.dev, cycle_override_ns=None)
         engine = user_dma_core.UnifiedEngine(clock_period_ns=clock,
             conv_geometry_mode=user_dma_core.CONV_GEOMETRY_QUEUE_CONFIG)
         engine.software_reset(run_dram_self_test=False)
@@ -96,8 +114,16 @@ def main(argv=None, *, pinned_variant='n'):
         detections=[dict(label=d.label, class_id=d.class_id, confidence=round(d.score, 6),
                          box_xyxy=[round(x, 2) for x in d.box]) for d in detections],
         host_execution_s=elapsed, median_host_execution_s=statistics.median(elapsed),
-        warmup=args.warmup, repeat=args.repeat)
+        warmup=args.warmup, repeat=args.repeat, engines=engines)
     if backend:
+        if engines > 1:
+            # 1 input, 1 primary kick plus N-1 worker starts per run, 1 readback.
+            runs = args.warmup + args.repeat
+            if backend.worker_starts != runs * (engines - 1):
+                raise RuntimeError('whole-graph worker-start contract was violated')
+            result.update(worker_starts=backend.worker_starts,
+                          worker_upload_writes=backend.worker_upload_writes,
+                          worker_upload_bytes=backend.worker_upload_bytes)
         result.update(full_graph=True, hardware_version=f'0x{backend.hw_version:08x}',
             clock_period_ns=clock, cycles=cycles,
             fpga_execution_ms=[c * clock / 1e6 for c in cycles],

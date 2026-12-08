@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import collections
 import copy
+import dataclasses
 import hashlib
 import json
 import os
@@ -31,6 +32,7 @@ from yolov5_precompiled import (
     precompiled_manifest_sha256,
     validate_precompiled_hardware,
 )
+from whole_graph_engines import engine_count
 
 from yolov5_common import (
     QuantizedConv,
@@ -149,6 +151,11 @@ def artifact_variant(payload: dict) -> str:
         if format_name == spec.format:
             return key
     raise RuntimeError(f"unsupported YOLO artifact format {format_name!r}")
+
+
+def artifact_engine_count(payload: dict) -> int:
+    """Engines every profile of this bin was compiled for (1 = historical bin)."""
+    return engine_count(payload["hardware"])
 
 
 def parse_input_resolution(value: str | int | Sequence[int]) -> tuple[int, int]:
@@ -523,8 +530,12 @@ def compile_single_bin(model: torch.nn.Module, output_path: Path, *,
                        image_size: int = 256,
                        input_resolutions: Sequence[str] | None = None,
                        checkpoint_sha256: str,
-                       variant: str = "s", winograd: bool = False) -> dict:
-    """Compile canonical weights and several fixed shapes into one bin."""
+                       variant: str = "s", winograd: bool = False,
+                       engines: int = 1) -> dict:
+    """Compile canonical weights and several fixed shapes into one bin.
+
+    ``engines > 1`` gives every profile one primary and N-1 worker programs;
+    the bin then only runs on exactly that many engines."""
     profile = get_yolov5_variant(variant)
     artifact_spec = get_canonical_artifact(profile.key, winograd=winograd)
     resolutions = tuple(input_resolutions or SUPPORTED_INPUT_RESOLUTIONS)
@@ -575,7 +586,8 @@ def compile_single_bin(model: torch.nn.Module, output_path: Path, *,
         "profiles": {},
     }
     payload["graph_sha256"] = _graph_sha256(payload)
-    payload["hardware"] = compile_precompiled_hardware(payload, winograd=winograd)
+    payload["hardware"] = compile_precompiled_hardware(
+        payload, winograd=winograd, engines=engines)
     for resolution in resolutions[1:]:
         height, width = parse_input_resolution(resolution)
         input_shape = [3, height, width]
@@ -588,7 +600,8 @@ def compile_single_bin(model: torch.nn.Module, output_path: Path, *,
             "weights": payload["weights"],
         }
         selected["graph_sha256"] = _graph_sha256(selected)
-        hardware = compile_precompiled_hardware(selected, winograd=winograd)
+        hardware = compile_precompiled_hardware(
+            selected, winograd=winograd, engines=engines)
         payload["profiles"][resolution] = {
             "input_shape": input_shape,
             "graph_sha256": selected["graph_sha256"],
@@ -616,6 +629,7 @@ def compile_single_bin(model: torch.nn.Module, output_path: Path, *,
         "convolutions": len(backend.weights),
         "model_bytes": payload["hardware"]["model_image"].numel(),
         "program_bytes": payload["hardware"]["program_size"],
+        "engines": artifact_engine_count(payload),
         "profile_program_bytes": {
             key: selected["hardware"]["program_size"]
             for key, selected in ((
@@ -812,6 +826,15 @@ def validate_single_bin(payload: dict) -> None:
     hardware = payload["hardware"]
     if ("winograd_layers" in hardware) != winograd:
         raise RuntimeError("YOLO convolution strategy differs from artifact version")
+    engines = engine_count(hardware)
+    if engines != 1:
+        # A multi-engine image carries its own primary program (it has the
+        # rendezvous flags), so the pinned single-engine image/program/manifest
+        # digests cannot apply. The weights digest above still pins the model;
+        # every worker image is digest-checked by validate_precompiled_hardware.
+        artifact_spec = dataclasses.replace(
+            artifact_spec, model_sha256="", program_sha256="", manifest_sha256="",
+            bundle_sha256="", model_bytes=0, program_bytes=0)
     if (artifact_spec.model_bytes
             and (hardware["model_image"].numel() != artifact_spec.model_bytes
                  or hardware["model_sha256"] != artifact_spec.model_sha256)):
@@ -866,6 +889,9 @@ def validate_single_bin(payload: dict) -> None:
         validate_precompiled_hardware(selected)
         if ("winograd_layers" in selected["hardware"]) != winograd:
             raise RuntimeError("YOLO profile convolution strategy differs from artifact version")
+        if engine_count(selected["hardware"]) != engines:
+            raise RuntimeError(
+                f"YOLO profile {key} was built for a different engine count")
 
     computed_bundle = _bundle_sha256(payload)
     if payload.get("bundle_sha256") != computed_bundle:

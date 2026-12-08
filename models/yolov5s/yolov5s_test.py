@@ -98,6 +98,23 @@ def _discard_corrupt(path: Path, *, zip_archive: bool = False, sha256: str | Non
         path.unlink()
 
 
+def _resolve_engines(args) -> int:
+    """--engines N|max -> int. 'max' reads HW_INFO (a CPU run uses 1)."""
+    value = str(args.engines).strip().lower()
+    if value != "max":
+        engines = int(value)
+        if engines < 1:
+            raise SystemExit("--engines must be >= 1")
+        return engines
+    if args.cpu:
+        return 1
+    for path in (SCRIPT_DIR, MODELS_DIR.parent):
+        if str(path) not in sys.path:
+            sys.path.insert(0, str(path))
+    from whole_graph_engines import resolve_engines
+    return resolve_engines("max", dev=args.dev, device=args.device)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="YOLOv5s on the UnifiedEngine FPGA (CI entry)")
     ap.add_argument("--dev", default="xdma0", help="XDMA device name")
@@ -117,12 +134,18 @@ def main(argv=None) -> int:
                           help="Use the native convolution baseline")
     ap.add_argument("--cpu", action="store_true",
                     help="run the quantized CPU backend instead of the FPGA (host smoke test)")
+    ap.add_argument("--engines", default="1",
+                    help="engines to shard the graph across: N or 'max' (what the board "
+                         "reports). The bin is per engine count (<name>_e<N>.bin)")
     args = ap.parse_args(argv)
+    engines = _resolve_engines(args)
 
     py = sys.executable
     bin_path = _bin_path()
     if args.winograd:
         bin_path = bin_path.with_name(bin_path.stem + '_winograd.bin')
+    if engines > 1:
+        bin_path = bin_path.with_name(f"{bin_path.stem}_e{engines}{bin_path.suffix}")
     timings = {}
     cfg = _config()
     _discard_corrupt(bin_path, zip_archive=True, tag="yolov5s_test")
@@ -131,7 +154,7 @@ def main(argv=None) -> int:
 
     if not args.run_from_bin:
         t0 = time.perf_counter()
-        rc, _ = _stream([py, "-u", str(COMPILE), "--force"]
+        rc, _ = _stream([py, "-u", str(COMPILE), "--force", "--engines", str(engines)]
                         + (["--winograd"] if args.winograd else ["--native"]))
         timings["compile_s"] = round(time.perf_counter() - t0, 3)
         if rc != 0 or not bin_path.is_file():
@@ -150,7 +173,8 @@ def main(argv=None) -> int:
     output = out_dir / f"ci_{args.image.stem}_{args.resolution}.jpg"
     cmd = [py, "-u", str(RUNNER), "--bin", str(bin_path),
            "--image", str(args.image.resolve()), "--resolution", args.resolution,
-           "--output", str(output), "--timeout", str(args.timeout)]
+           "--output", str(output), "--timeout", str(args.timeout),
+           "--engines", str(engines)]
     if args.cpu:
         cmd += ["--cpu"]
     else:
@@ -167,6 +191,7 @@ def main(argv=None) -> int:
         return 1
 
     result.update(timings)
+    result.setdefault("engines", engines)
     result["ci_entry"] = "yolov5s_test.py"
     result["bin"] = str(bin_path)
     print("TEST_RESULT:" + json.dumps(result, separators=(",", ":")), flush=True)

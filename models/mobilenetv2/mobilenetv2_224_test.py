@@ -18,6 +18,7 @@ Usage:
   python mobilenetv2_test.py --image path/to/image.jpg
   python mobilenetv2_test.py --dev xdma0 [--device kintex7] [--cycle 5.15]
   python mobilenetv2_test.py --run-from-bin   # reuse mobilenetv2_bin/ params + programs
+  python mobilenetv2_224_test.py --engines 8   # shard over 8 engines by image rows (N or max)
 
 Every run regenerates params and recompiles the program, then dumps params.bin,
 programs.bin and labels.json to mobilenetv2_bin/ (params carry compile-time layout,
@@ -59,6 +60,8 @@ def quiet_print(*args, **kwargs):
 builtins.print = quiet_print
 
 import user_dma_core
+sys.path.insert(0, SCRIPT_DIR)
+from mbv2_multi_engine import RowShardMixin, resolve_engines
 from user_dma_core import (
     DMA_DEVICE_H2C, DMA_DEVICE_C2H, DRAM_INSTRUCTION_ADDR, TYPE,
     UE_VECTOR_SIZE, URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS,
@@ -147,7 +150,7 @@ _FLOP_PER_ELEMENT_OPS = ("eltwise_add_core", "eltwise_mul_core", "eltwise_sub_co
                          "broadcast_mul", "broadcast_add")
 
 
-def _install_flop_meter(ue) -> dict:
+def _install_flop_meter(ue, shared: dict | None = None) -> dict:
     """Sum the theoretical FLOPs of everything captured on ``ue`` (TEST_RESULT accounting only).
 
     Wraps the op methods on this one engine instance; the instruction stream is untouched.
@@ -163,7 +166,7 @@ def _install_flop_meter(ue) -> dict:
     meter = getattr(ue, "_flop_meter", None)
     if meter is not None:
         return meter
-    meter = {"flops": 0, "depth": 0, "loops": [], "runtime_loops": 0}
+    meter = shared if shared is not None else {"flops": 0, "depth": 0, "loops": [], "runtime_loops": 0}
 
     def _counted(orig, count_of):
         def counted(*args, **kwargs):
@@ -250,8 +253,11 @@ def dram_zero_fill(ue: UnifiedEngine, DRAM_ADDR: int, num_elements: int) -> None
 def conv2d_1x1_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
                     WEIGHT_DRAM_ADDR: int, BIAS_DRAM_ADDR: int,
                     H: int, W: int, C_in: int, C_out: int,
-                    relu6_enable: bool = False) -> None:
+                    relu6_enable: bool = False,
+                    rows: tuple[int, int] | None = None) -> None:
     """Conv2d(kernel=1) = matmul. HWC layout. Weight (C_out, C_in).
+    ``rows=(h0, h1)`` computes only image rows h0..h1-1 (one engine's share, whole
+    rows); the default is the whole image, exactly as before.
     relu6_enable -> clamp_enable on the matmul, with clamp_max=6.0 passed so
     the clamp is ReLU6 (upper bound 6.0) rather than plain ReLU (+inf).
 
@@ -262,6 +268,11 @@ def conv2d_1x1_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: i
     (M can reach H*W ~= 25k on early SSD levels) into one hardware loop body.
     Absent the attribute (e.g. the classifier test), the legacy path is used.
     """
+    if rows is not None:
+        h0, h1 = rows
+        INPUT_DRAM_ADDR += h0 * W * C_in * _BPE
+        OUTPUT_DRAM_ADDR += h0 * W * C_out * _BPE
+        H = h1 - h0
     gpr_M_reg = getattr(ue, "_pbi_M_reg", None)
     if gpr_M_reg is not None:
         # matmat_mul_core_pbi grabs 4 isa-regs + 13 inst-ptrs monotonically and
@@ -286,16 +297,18 @@ def conv2d_3x3_stride2_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM
                              IM2COL_DRAM_ADDR: int, WEIGHT_DRAM_ADDR: int, BIAS_DRAM_ADDR: int,
                              ZERO_PAD_DRAM_ADDR: int,
                              H_in: int, W_in: int, C_in: int, C_out: int,
-                             relu6_enable: bool = False) -> None:
+                             relu6_enable: bool = False,
+                             rows: tuple[int, int] | None = None) -> None:
     """Conv2d(kernel=3, stride=2, pad=1) via row-by-row im2col + matmul. HWC layout.
     Weight pre-reshaped (C_out, 9*C_in). C_in and C_out multiples of 64.
     IM2COL_DRAM needs W_out*9*C_in elements (reused per row).
+    ``rows=(h0, h1)`` computes only output rows h0..h1-1 (default: all).
     """
     K = 9 * C_in
     H_out = (H_in - 1) // 2 + 1
     W_out = (W_in - 1) // 2 + 1
     W_CHUNK = max(1, URAM_NEAR_FULL_ELEMENTS // K)
-    for h_out in range(H_out):
+    for h_out in (range(H_out) if rows is None else range(*rows)):
         h_in = h_out * 2
         for w_start in range(0, W_out, W_CHUNK):
             w_end = min(w_start + W_CHUNK, W_out)
@@ -328,8 +341,13 @@ def conv2d_3x3_dw_tapwise_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_D
                                 ACC_DRAM_ADDR: int, IDENTITY_DRAM_ADDR: int, ZERO_PAD_DRAM_ADDR: int,
                                 block_params: list, H_in: int, W_in: int, C: int,
                                 stride: int = 1, W_chunk_max: int = 32,
-                                relu6_enable: bool = True) -> None:
+                                relu6_enable: bool = True,
+                                rows: tuple[int, int] | None = None) -> None:
     """Depthwise Conv2d(kernel=3, pad=1, groups=C) via tap-wise eltwise mul+add.
+
+    ``rows=(h0, h1)`` computes only output rows h0..h1-1 (one engine's share; it reads
+    input rows up to one past either end, so the caller fences after whoever wrote them).
+    ACC is addressed by output pixel, so a share uses ACC rows h0..h1-1 only.
 
     Replaces the block-diagonal matmul (which multiplied through 63/64 zero
     columns per row, wasting 64x the arithmetic) with the exact-compute form:
@@ -372,6 +390,7 @@ def conv2d_3x3_dw_tapwise_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_D
     SCAT_SRAM = 0x00000  # URAM_A — scratch for the final strided scatter
 
     W_chunk = min(W_chunk_max, W_out)
+    r0, r1 = (0, H_out) if rows is None else rows
 
     for blk in range(n_blocks):
         c_off = blk * BLK
@@ -381,7 +400,7 @@ def conv2d_3x3_dw_tapwise_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_D
 
         # (1) Tap-wise accumulate every output pixel of this 64-block into
         #     ACC_DRAM (contiguous (H_out*W_out, 64) layout — single block).
-        for h_out in range(H_out):
+        for h_out in range(r0, r1):
             h_in = h_out * stride
             for w_start in range(0, W_out, W_chunk):
                 w_end = min(w_start + W_chunk, W_out)
@@ -456,17 +475,17 @@ def conv2d_3x3_dw_tapwise_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_D
         #     ReLU6 with bounds (0, 6.0) via clamp_max=6.0.
         if relu6_enable:
             ue.matmat_mul_core(
-                M=H_out * W_out, K=BLK, N=BLK,
-                A_DRAM_ADDR=ACC_DRAM_ADDR,
+                M=(r1 - r0) * W_out, K=BLK, N=BLK,
+                A_DRAM_ADDR=ACC_DRAM_ADDR + r0 * W_out * BLK * _BPE,
                 B_DRAM_ADDR=IDENTITY_DRAM_ADDR,
-                OUTPUT_DRAM_ADDR=ACC_DRAM_ADDR,
+                OUTPUT_DRAM_ADDR=ACC_DRAM_ADDR + r0 * W_out * BLK * _BPE,
                 C_DRAM_ADDR=None, bias_mode="broadcast_N",
                 clamp_enable=True, clamp_max=6.0,
             )
 
         # (3) Strided scatter from contiguous scratch to OUTPUT_DRAM at the
         #     channel offset c_off (HWC interleaved layout, stride C bytes).
-        for h_out in range(H_out):
+        for h_out in range(r0, r1):
             for w_start in range(0, W_out, W_chunk):
                 w_end = min(w_start + W_chunk, W_out)
                 w_count = w_end - w_start
@@ -618,7 +637,7 @@ MBV2_TENSOR_BASE  = 0x40000000
 MBV2_PROGRAM_BASE = 0x80000000
 
 
-class MobileNetV2_UnifiedEngine(UnifiedEngine):
+class MobileNetV2_UnifiedEngine(RowShardMixin, UnifiedEngine):
     """MobileNetV2-1.0 (224x224, 1001-class) on Unified Engine FPGA accelerator."""
 
     # --- Architecture constants ---
@@ -652,10 +671,12 @@ class MobileNetV2_UnifiedEngine(UnifiedEngine):
     USE_BIN_CACHE = True
 
     def __init__(self, script_dir: str = SCRIPT_DIR, weights_bin: str | None = None,
-                 run_from_bin: bool = False):
-        super().__init__(params_dram_base=MBV2_PARAMS_BASE,
-                         tensor_dram_base=MBV2_TENSOR_BASE,
-                         program_dram_base=MBV2_PROGRAM_BASE)
+                 run_from_bin: bool = False, engines: int = 1):
+        assert engines == 1 or not run_from_bin, (
+            "--run-from-bin replays the single-engine image only (no worker programs in it)")
+        # --engines 1: exactly the old super().__init__; N > 1: shifted map + scheduler.
+        self._me_construct(engines, MBV2_PARAMS_BASE, MBV2_TENSOR_BASE, MBV2_PROGRAM_BASE,
+                           lambda **bases: UnifiedEngine.__init__(self, **bases))
 
         cfg = self.load_config(script_dir=script_dir)
         self.cfg = cfg
@@ -679,6 +700,12 @@ class MobileNetV2_UnifiedEngine(UnifiedEngine):
         if not self.params_from_bin:
             self.weight_init()
         self.tensor_init()
+        # Buffers written as scratch at fixed addresses: the stem's im2col staging and the
+        # depthwise accumulator. Every other written buffer is indexed by pixel row.
+        self._me_register([
+            ("im2col", self.IM2COL_DRAM, self.IM2COL_BYTES),
+            ("dw_acc", self.DW_ACC_DRAM, self.DW_ACC_BYTES),
+        ])
 
     @staticmethod
     def load_config(config_path: str | None = None, script_dir: str | None = None) -> dict:
@@ -932,6 +959,7 @@ class MobileNetV2_UnifiedEngine(UnifiedEngine):
             for _ in [0]  # constant across blocks (depthwise uses 64-channel slabs)
         )
         max_im2col_stem = max(1, URAM_NEAR_FULL_ELEMENTS // (9 * 64)) * 9 * 64
+        self.IM2COL_BYTES = max(max_im2col_dw, max_im2col_stem) * _BPE
         self.IM2COL_DRAM = self._alloc_tensor(max(max_im2col_dw, max_im2col_stem))
 
         # Stem output: 32-channel-padded-to-64, spatial IMAGE_SIZE/2
@@ -943,6 +971,7 @@ class MobileNetV2_UnifiedEngine(UnifiedEngine):
         # 64-channel block during the tap-wise accumulate pass, then again
         # in-place as the source/dest of the clamp matmul.
         max_dw_acc_elems = max(b["H_out"] * b["W_out"] * 64 for b in self.blocks)
+        self.DW_ACC_BYTES = max_dw_acc_elems * _BPE
         self.DW_ACC_DRAM = self._alloc_tensor(max_dw_acc_elems)
 
         for b in self.blocks:
@@ -1023,7 +1052,7 @@ class MobileNetV2_UnifiedEngine(UnifiedEngine):
             f.write(buf)
         with open(meta_path, "w") as f:
             # "flops": the program's counted theoretical FLOPs, so a run from bin can report them.
-            json.dump({"size": size, "flops": getattr(self, "program_flops", None)}, f)
+            json.dump({"size": size, "engines": int(self.NE), "flops": getattr(self, "program_flops", None)}, f)
         _original_print(f"  Program dumped: {size / 1024**2:.1f} MB → {bin_path}")
 
     def load_programs(self) -> int | None:
@@ -1032,6 +1061,16 @@ class MobileNetV2_UnifiedEngine(UnifiedEngine):
         meta_path = os.path.join(bin_dir, "programs.json")
         if not os.path.exists(bin_path) or not os.path.exists(meta_path):
             return None
+        try:
+            with open(meta_path) as f:
+                _img_engines = json.load(f).get("engines", 1)
+        except (OSError, ValueError):
+            _img_engines = 1
+        if _img_engines != 1 or self.NE != 1:
+            raise SystemExit(
+                f"{bin_path} is a {_img_engines}-engine image and this run uses {self.NE} "
+                f"engine(s): the image holds the single-engine program only (no worker "
+                f"programs). Rebuild it with --engines 1, or drop --run-from-bin.")
         with open(bin_path, "rb") as f:
             data = f.read()
         try:
@@ -1050,117 +1089,23 @@ class MobileNetV2_UnifiedEngine(UnifiedEngine):
     # ------------------------------------------------------------------
 
     def compile_full_fused(self) -> int:
-        """Compile the entire forward pass as a single instruction stream."""
+        """Compile the entire forward pass as a single instruction stream.
+
+        Under --engines N every engine takes a block of whole image rows (mbv2_multi_engine).
+        Rounds: the stem; then one per IR block = [depthwise (reads its input's halo rows,
+        so it opens the round), project, residual, the NEXT block's expand (or the head
+        1x1 after the last block)], all on that block's output rows; then pool +
+        classifier on engine 0. Rounds with fewer rows than engines (7x7 at 8 engines)
+        run on engine 0 and are merged into one.
+        """
         self.start_capture()
-
-        # ================================================================
-        # STEM: 3x3 stride-2 conv, in=3 (padded to 64) -> out=32 (padded to 64), ReLU6
-        # ================================================================
-        conv2d_3x3_stride2_dram(
-            self,
-            INPUT_DRAM_ADDR=self.IMAGE_DRAM,
-            OUTPUT_DRAM_ADDR=self.STEM_OUT_DRAM,
-            IM2COL_DRAM_ADDR=self.IM2COL_DRAM,
-            WEIGHT_DRAM_ADDR=self.STEM_W,
-            BIAS_DRAM_ADDR=self.STEM_B,
-            ZERO_PAD_DRAM_ADDR=self.ZERO_PAD,
-            H_in=self.IMAGE_SIZE, W_in=self.IMAGE_SIZE,
-            C_in=64, C_out=64,
-            relu6_enable=True,
-        )
-
-        # ================================================================
-        # 17 INVERTED RESIDUAL BLOCKS
-        # ================================================================
-        prev_out = self.STEM_OUT_DRAM
-        for i, b in enumerate(self.blocks):
-            bw = self.block_weights[i]
-            bt = self.block_tensors[i]
-
-            # -- (1) Expand 1x1 + ReLU6 (skipped when expand_ratio == 1) --
-            if b["expand_ratio"] != 1:
-                conv2d_1x1_dram(
-                    self,
-                    INPUT_DRAM_ADDR=prev_out, OUTPUT_DRAM_ADDR=bt["expanded"],
-                    WEIGHT_DRAM_ADDR=bw["expand_w"], BIAS_DRAM_ADDR=bw["expand_b"],
-                    H=b["H_in"], W=b["W_in"],
-                    C_in=b["in_ch_p"], C_out=b["mid_ch_p"],
-                    relu6_enable=True,
-                )
-                dw_input = bt["expanded"]
-            else:
-                dw_input = prev_out  # mid_ch == in_ch, no expand needed
-
-            # -- (2) Depthwise 3x3 + ReLU6 (tap-wise eltwise; clamp via
-            #         identity matmul because LALU CLAMP only fires on the
-            #         matmul path on this HW). --
-            conv2d_3x3_dw_tapwise_dram(
-                self,
-                INPUT_DRAM_ADDR=dw_input, OUTPUT_DRAM_ADDR=bt["dw_out"],
-                ACC_DRAM_ADDR=self.DW_ACC_DRAM,
-                IDENTITY_DRAM_ADDR=self.IDENTITY_64_DRAM,
-                ZERO_PAD_DRAM_ADDR=self.ZERO_PAD,
-                block_params=bw["dw_blocks"],
-                H_in=b["H_in"], W_in=b["W_in"], C=b["mid_ch_p"],
-                stride=b["stride"], W_chunk_max=self.DW_W_CHUNK_MAX,
-                relu6_enable=True,
-            )
-
-            # -- (3) Project 1x1 (LINEAR — no activation) --
-            conv2d_1x1_dram(
-                self,
-                INPUT_DRAM_ADDR=bt["dw_out"], OUTPUT_DRAM_ADDR=bt["block_out"],
-                WEIGHT_DRAM_ADDR=bw["project_w"], BIAS_DRAM_ADDR=bw["project_b"],
-                H=b["H_out"], W=b["W_out"],
-                C_in=b["mid_ch_p"], C_out=b["out_ch_p"],
-                relu6_enable=False,
-            )
-
-            # -- (4) Residual add (stride==1 and in_ch==out_ch) --
-            if b["has_residual"]:
-                eltwise_add_dram(
-                    self,
-                    A_ADDR=prev_out, B_ADDR=bt["block_out"],
-                    OUT_ADDR=bt["block_out"],
-                    num_elements=b["H_out"] * b["W_out"] * b["out_ch_p"],
-                )
-
-            prev_out = bt["block_out"]
-
-        # ================================================================
-        # HEAD: 1x1 conv 320 -> 1280 + ReLU6
-        # ================================================================
-        last_spatial = self.blocks[-1]["H_out"]
-        conv2d_1x1_dram(
-            self,
-            INPUT_DRAM_ADDR=prev_out, OUTPUT_DRAM_ADDR=self.HEAD_OUT_DRAM,
-            WEIGHT_DRAM_ADDR=self.HEAD_W, BIAS_DRAM_ADDR=self.HEAD_B,
-            H=last_spatial, W=last_spatial,
-            C_in=self.pad_dim(320), C_out=self.pad_dim(self.HEAD_OUT),
-            relu6_enable=True,
-        )
-
-        # ================================================================
-        # POOL: global avg over 7x7
-        # ================================================================
-        global_avgpool_dram(
-            self,
-            INPUT_DRAM_ADDR=self.HEAD_OUT_DRAM, OUTPUT_DRAM_ADDR=self.POOLED_DRAM,
-            H=last_spatial, W=last_spatial, C=self.pad_dim(self.HEAD_OUT),
-        )
-
-        # ================================================================
-        # CLASSIFIER: (1, 1280) @ (num_labels_pad, 1280)^T + bias
-        # HW argmax fires automatically for M=1 matmul.
-        # ================================================================
-        self.matmat_mul_core(
-            M=1, K=self.pad_dim(self.HEAD_OUT), N=self.NUM_LABELS_PAD,
-            A_DRAM_ADDR=self.POOLED_DRAM,
-            B_DRAM_ADDR=self.CLASSIFIER_W,
-            OUTPUT_DRAM_ADDR=self.CLASSIFIER_OUT_DRAM,
-            C_DRAM_ADDR=self.CLASSIFIER_B,
-            bias_mode="broadcast_N",
-        )
+        self._me_begin()
+        try:
+            self._emit_forward()
+            self._me_finish()     # last round closed, workers halted + flushed
+        except Exception:
+            self._me_abort()
+            raise
 
         self.stop_capture()
         self.generate_instruction_halt()
@@ -1169,7 +1114,142 @@ class MobileNetV2_UnifiedEngine(UnifiedEngine):
         self.write_captured_instructions_to_dram(prog_addr)
         self.allocate_program_dram(self.get_capture_instruction_size_bytes())
         self.clear_capture_buffer()
+        self._check_program_bounds()
         return prog_addr
+
+    def _emit_forward(self) -> None:
+        self._me_sync_workers()
+        last_spatial = self.blocks[-1]["H_out"]
+
+        def _expand(ue, i, rows):
+            """Block i's expand 1x1 + ReLU6 on input rows ``rows`` (skipped when
+            expand_ratio == 1)."""
+            b, bw, bt = self.blocks[i], self.block_weights[i], self.block_tensors[i]
+            if b["expand_ratio"] == 1:
+                return
+            prev = self.STEM_OUT_DRAM if i == 0 else self.block_tensors[i - 1]["block_out"]
+            conv2d_1x1_dram(
+                ue,
+                INPUT_DRAM_ADDR=prev, OUTPUT_DRAM_ADDR=bt["expanded"],
+                WEIGHT_DRAM_ADDR=bw["expand_w"], BIAS_DRAM_ADDR=bw["expand_b"],
+                H=b["H_in"], W=b["W_in"],
+                C_in=b["in_ch_p"], C_out=b["mid_ch_p"],
+                relu6_enable=True, rows=rows,
+            )
+
+        def _head(ue, rows):
+            # HEAD: 1x1 conv 320 -> 1280 + ReLU6
+            conv2d_1x1_dram(
+                ue,
+                INPUT_DRAM_ADDR=self.block_tensors[-1]["block_out"], OUTPUT_DRAM_ADDR=self.HEAD_OUT_DRAM,
+                WEIGHT_DRAM_ADDR=self.HEAD_W, BIAS_DRAM_ADDR=self.HEAD_B,
+                H=last_spatial, W=last_spatial,
+                C_in=self.pad_dim(320), C_out=self.pad_dim(self.HEAD_OUT),
+                relu6_enable=True, rows=rows,
+            )
+
+        # ================================================================
+        # STEM: 3x3 stride-2 conv, in=3 (padded to 64) -> out=32 (padded to 64), ReLU6
+        # ================================================================
+        stem_H = self.IMAGE_SIZE // 2
+
+        def _stem(ue, e):
+            rows = self._rows(stem_H, e)
+            if rows[1] == rows[0]:
+                return
+            conv2d_3x3_stride2_dram(
+                ue,
+                INPUT_DRAM_ADDR=self.IMAGE_DRAM,
+                OUTPUT_DRAM_ADDR=self.STEM_OUT_DRAM,
+                IM2COL_DRAM_ADDR=self._pe("im2col", self.IM2COL_DRAM, e),
+                WEIGHT_DRAM_ADDR=self.STEM_W,
+                BIAS_DRAM_ADDR=self.STEM_B,
+                ZERO_PAD_DRAM_ADDR=self.ZERO_PAD,
+                H_in=self.IMAGE_SIZE, W_in=self.IMAGE_SIZE,
+                C_in=64, C_out=64,
+                relu6_enable=True, rows=rows,
+            )
+            _expand(ue, 0, rows)     # block 0's input rows are the stem's output rows
+        self._region(_stem, stem_H)
+
+        # ================================================================
+        # 17 INVERTED RESIDUAL BLOCKS
+        # ================================================================
+        for i, b in enumerate(self.blocks):
+            bw = self.block_weights[i]
+            bt = self.block_tensors[i]
+            prev_out = self.STEM_OUT_DRAM if i == 0 else self.block_tensors[i - 1]["block_out"]
+            dw_input = bt["expanded"] if b["expand_ratio"] != 1 else prev_out
+
+            def _block(ue, e, i=i, b=b, bw=bw, bt=bt, prev_out=prev_out, dw_input=dw_input):
+                rows = self._rows(b["H_out"], e)
+                if rows[1] == rows[0]:
+                    return
+                h0, h1 = rows
+                # -- (2) Depthwise 3x3 + ReLU6 (tap-wise eltwise; clamp via
+                #         identity matmul because LALU CLAMP only fires on the
+                #         matmul path on this HW). --
+                conv2d_3x3_dw_tapwise_dram(
+                    ue,
+                    INPUT_DRAM_ADDR=dw_input, OUTPUT_DRAM_ADDR=bt["dw_out"],
+                    ACC_DRAM_ADDR=self._pe("dw_acc", self.DW_ACC_DRAM, e),
+                    IDENTITY_DRAM_ADDR=self.IDENTITY_64_DRAM,
+                    ZERO_PAD_DRAM_ADDR=self.ZERO_PAD,
+                    block_params=bw["dw_blocks"],
+                    H_in=b["H_in"], W_in=b["W_in"], C=b["mid_ch_p"],
+                    stride=b["stride"], W_chunk_max=self.DW_W_CHUNK_MAX,
+                    relu6_enable=True, rows=rows,
+                )
+
+                # -- (3) Project 1x1 (LINEAR — no activation) --
+                conv2d_1x1_dram(
+                    ue,
+                    INPUT_DRAM_ADDR=bt["dw_out"], OUTPUT_DRAM_ADDR=bt["block_out"],
+                    WEIGHT_DRAM_ADDR=bw["project_w"], BIAS_DRAM_ADDR=bw["project_b"],
+                    H=b["H_out"], W=b["W_out"],
+                    C_in=b["mid_ch_p"], C_out=b["out_ch_p"],
+                    relu6_enable=False, rows=rows,
+                )
+
+                # -- (4) Residual add (stride==1 and in_ch==out_ch) --
+                if b["has_residual"]:
+                    row_el = b["W_out"] * b["out_ch_p"]
+                    eltwise_add_dram(
+                        ue,
+                        A_ADDR=prev_out + h0 * row_el * _BPE,
+                        B_ADDR=bt["block_out"] + h0 * row_el * _BPE,
+                        OUT_ADDR=bt["block_out"] + h0 * row_el * _BPE,
+                        num_elements=(h1 - h0) * row_el,
+                    )
+
+                # -- the next block's expand (or the head), on the same rows --
+                if i + 1 < len(self.blocks):
+                    _expand(ue, i + 1, rows)
+                else:
+                    _head(ue, rows)
+            self._region(_block, b["H_out"])
+
+        # ================================================================
+        # POOL: global avg over 7x7, then CLASSIFIER: (1, 1280) @ (num_labels_pad, 1280)^T
+        # + bias. HW argmax fires automatically for M=1 matmul (read off engine 0).
+        # ================================================================
+        def _pool_classify(ue, e):
+            if e != 0:
+                return
+            global_avgpool_dram(
+                ue,
+                INPUT_DRAM_ADDR=self.HEAD_OUT_DRAM, OUTPUT_DRAM_ADDR=self.POOLED_DRAM,
+                H=last_spatial, W=last_spatial, C=self.pad_dim(self.HEAD_OUT),
+            )
+            ue.matmat_mul_core(
+                M=1, K=self.pad_dim(self.HEAD_OUT), N=self.NUM_LABELS_PAD,
+                A_DRAM_ADDR=self.POOLED_DRAM,
+                B_DRAM_ADDR=self.CLASSIFIER_W,
+                OUTPUT_DRAM_ADDR=self.CLASSIFIER_OUT_DRAM,
+                C_DRAM_ADDR=self.CLASSIFIER_B,
+                bias_mode="broadcast_N",
+            )
+        self._region(_pool_classify, 0)    # 0 rows to split: engine 0 only
 
     def run_full_fused(self, pixel_values: torch.Tensor, program_addr: int,
                        timeout: float = 120.0) -> int:
@@ -1186,9 +1266,11 @@ class MobileNetV2_UnifiedEngine(UnifiedEngine):
         image_hwc_p = torch.zeros(H, H, 64, dtype=torch.bfloat16)
         image_hwc_p[:, :, :3] = image_hwc
         self.dma_to_accelerator_memory(self.IMAGE_DRAM, image_hwc_p.contiguous().flatten())
+        self._me_start_workers()          # --engines N: workers first, every run
         t_inf_start = _t.perf_counter()
         self.start_execute_from_dram(program_addr)
         self.wait_queue(timeout)
+        self._me_wait_workers(timeout)   # every engine halted before any readback
         self.last_inference_seconds = _t.perf_counter() - t_inf_start
         self.last_inference_hw_us = self.report_latency_in_us()  # device latency counter of this program
         return self.get_arg_max_index()
@@ -1305,6 +1387,9 @@ def main():
     parser.add_argument("--run-from-bin", dest="run_from_bin", action="store_true",
                         help="Skip weight packing and compile; load params.bin + programs.bin from "
                              "mobilenetv2_bin/ (error if missing). Default: regenerate and recompile.")
+    parser.add_argument("--engines", default="1", metavar="N|max",
+                        help="engines the forward pass is sharded across by image rows (default 1 "
+                             "= the single-engine program; 'max' = every core HW_INFO reports)")
     args = parser.parse_args()
 
     if args.cleanup:
@@ -1328,6 +1413,14 @@ def main():
     _original_print(f"FPGA profile: device={args.device}")
     _original_print(user_dma_core.hardware_info_summary())
 
+    engines = resolve_engines(args.engines)
+    if engines > 1 and args.run_from_bin:
+        _original_print(f"ERROR: --run-from-bin supports --engines 1 only: mobilenetv2_bin/ holds the "
+                        f"single-engine program and no worker programs. Drop --run-from-bin to "
+                        f"compile for {engines} engines.")
+        sys.exit(1)
+    _original_print(f"  Engines: {engines}")
+
     image_path = args.image or os.path.join(SCRIPT_DIR, "../../test_samples/vette.jpg")
     pixel_values = preprocess_image(image_path, size=MobileNetV2_UnifiedEngine.IMAGE_SIZE)
 
@@ -1342,14 +1435,23 @@ def main():
             _original_print(f"\r  {label} ({elapsed:.0f}s)", end="", flush=True)
 
     t0 = _time.perf_counter()
-    ue = MobileNetV2_UnifiedEngine(script_dir=SCRIPT_DIR, run_from_bin=args.run_from_bin)
-    ue.software_reset()
+    ue = MobileNetV2_UnifiedEngine(script_dir=SCRIPT_DIR, run_from_bin=args.run_from_bin,
+                                   engines=engines)
+    if engines == 1:
+        ue.software_reset()
+    else:
+        # Its 16 KB DRAM self-test at DRAM_START_ADDR could land on the shifted weights.
+        ue.software_reset(run_dram_self_test=False)
     try:
         # Weights end: the compile allocates a small zero constant in the params region afterwards.
         _weight_regions = [(ue._params_dram_base, ue._next_params_dram_addr)]
     except Exception:
         _weight_regions = None
     flop_meter = _install_flop_meter(ue)
+    if ue.sched is not None:
+        # Workers emit their row shares: one shared count keeps the whole model's FLOPs.
+        for _wk in ue.sched.workers:
+            _install_flop_meter(_wk, flop_meter)
     t_weights = _time.perf_counter()
     _original_print(f"  Weights: {t_weights - t0:.3f}s")
 
@@ -1367,9 +1469,12 @@ def main():
         prog_addr = ue.compile_full_fused()
         ue.program_flops = int(flop_meter["flops"] - flops_before)
         stop_c.set(); timer_c.join()
-        if ue.USE_BIN_CACHE:
+        if ue.USE_BIN_CACHE and engines == 1:
             ue.dump_params()
             ue.dump_programs(prog_addr)
+        elif engines > 1:
+            _original_print(f"\n  Not saving mobilenetv2_bin/: --engines {engines} (the program "
+                            f"image is single-engine only)")
     t_compile = _time.perf_counter()
     _original_print(f"\r  Compile: {t_compile - t_weights:.3f}s")
 
@@ -1410,7 +1515,7 @@ def main():
     _flops = getattr(ue, "program_flops", None)
     result = {"decoded_text": label}
     result.update(_shared_report(
-        {"image": image_path, "size": f"{_orig}, resized to {_size}x{_size}"}, 1,
+        {"image": image_path, "size": f"{_orig}, resized to {_size}x{_size}"}, ue.NE,
         [("full_fused", ue.last_inference_hw_us / 1e6, _flops / 1e9 if _flops is not None else None)]))
     result["output"] = f"top-1: {label} (class {predicted_idx})"
     result["predicted_class"] = int(predicted_idx)

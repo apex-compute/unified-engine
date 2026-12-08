@@ -19,7 +19,9 @@ for path in (SCRIPT_DIR, REPO_ROOT):
         sys.path.insert(0, str(path))
 
 import user_dma_core
+from whole_graph_engines import engine_suffix, parse_engines, resolve_engines
 from yolov5_artifact import (
+    artifact_engine_count,
     available_input_resolutions,
     artifact_variant,
     artifact_model_view,
@@ -92,6 +94,10 @@ def main(argv=None, *, pinned_variant: str = "s",
     parser.add_argument(
         "--trace-tail", type=Path, default=None, metavar="DIR",
         help="Export the final 8192 hardware trace events as CSV and Perfetto")
+    parser.add_argument(
+        "--engines", type=parse_engines, default=1,
+        help="engines the bin was compiled for (N or 'max' = what the board reports); "
+             "a bin built for another count is refused")
     args = parser.parse_args(argv)
     if args.cpu:
         args.backend = "cpu-quantized"
@@ -104,12 +110,20 @@ def main(argv=None, *, pinned_variant: str = "s",
         clock, hw_info, detected_clock = configure_hardware_runtime(
             device=args.device, dev=args.dev,
             cycle_override_ns=args.cycle)
+        engines = resolve_engines(args.engines)
+    elif args.engines == "max":
+        if args.bin is None:
+            parser.error("--engines max without the board needs an explicit --bin")
+        engines = None          # take the bin's own count (CPU backend only)
+    else:
+        engines = args.engines
     profile, config, resource_dir = load_yolov5_config(
         args.variant, config_path)
     if args.bin is None:
         args.bin = resource_dir / config["paths"]["artifact"]
-        if args.winograd:
-            args.bin = args.bin.with_name(args.bin.stem + "_winograd" + args.bin.suffix)
+        args.bin = args.bin.with_name(
+            args.bin.stem + ("_winograd" if args.winograd else "")
+            + engine_suffix(engines) + args.bin.suffix)
     if args.image is None:
         args.image = (resource_dir / config["paths"]["default_image"]).resolve()
 
@@ -120,6 +134,14 @@ def main(argv=None, *, pinned_variant: str = "s",
         raise RuntimeError(
             f"--variant {profile.key} selected {profile.model_name}, but "
             f"{args.bin} contains YOLOv5{payload_variant}")
+    bin_engines = artifact_engine_count(payload)
+    if engines is None:
+        engines = bin_engines
+    if bin_engines != engines:
+        raise SystemExit(
+            f"{args.bin} was compiled for {bin_engines} engine(s) but --engines is "
+            f"{engines}; recompile with --engines {engines} (or run it at --engines "
+            f"{bin_engines})")
     resolutions = available_input_resolutions(payload)
     if args.list_resolutions:
         print("\n".join(resolutions))
@@ -140,6 +162,10 @@ def main(argv=None, *, pinned_variant: str = "s",
           f"resolution={resolution} image={args.image}")
     print(f"Single bin: {args.bin.resolve()}")
     print(f"  sha256={sha256_file(args.bin.resolve())} load={load_elapsed:.3f}s")
+    multi = selected_payload["hardware"].get("multi_engine")
+    if multi is not None:
+        print(f"  Engines: {engines} ({multi['regions']} sharded rounds, "
+              f"{multi['primary_only_ops']} primary-only ops)")
     if "winograd_layers" in selected_payload["hardware"]:
         print(f"  Winograd: {len(selected_payload['hardware']['winograd_layers'])} layers "
               "(remaining convolutions use native IF4/IF8)")
@@ -239,6 +265,10 @@ def main(argv=None, *, pinned_variant: str = "s",
             "intermediate_upload_writes": 0,
             "intermediate_output_reads": 0,
         }
+        if engines > 1:
+            # One primary kick plus one start per worker engine.
+            hardware_accounting["worker_starts"] = int(getattr(backend, "worker_starts", 0))
+            expected_accounting["worker_starts"] = engines - 1
         if hardware_accounting != expected_accounting:
             raise RuntimeError(
                 "whole-graph hardware transaction contract was violated: "
@@ -299,6 +329,7 @@ def main(argv=None, *, pinned_variant: str = "s",
         "elapsed_s": round(execution_elapsed, 6),
         "execution_elapsed_s": round(execution_elapsed, 6),
         "full_graph": args.backend == "hardware",
+        "engines": engines,
     }
     if args.backend == "hardware":
         result["hardware_version"] = f"0x{backend.hw_version:08x}"
@@ -312,6 +343,9 @@ def main(argv=None, *, pinned_variant: str = "s",
             "model_upload_writes"]
         result["fpga_cycles"] = total_cycles
         result["fpga_execution_s"] = round(fpga_execution_s, 6)
+        if engines > 1:
+            result["worker_upload_writes"] = int(backend.worker_upload_writes)
+            result["worker_upload_bytes"] = int(backend.worker_upload_bytes)
         if args.trace_tail is not None:
             result["trace_tail"] = backend.trace_tail_result
             result["trace_export_s"] = round(
