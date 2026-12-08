@@ -1,7 +1,7 @@
 # Written by andromeda pcie_utils/sync_unified_engine.sh --push. Do not edit.
 # The files below are owned by andromeda; edits made here are carried back
 # by --backsync, using the commit that last changed this file as the base.
-andromeda_commit=54ece81fb448d701142e45f92368a5e5516c5966
+andromeda_commit=24e390f4d3b611c2af20bfe0516c85aa5379fc65
 hw_hash=54ece81f
 files:
   andromeda_hw_info.py
@@ -187,6 +187,7 @@ files:
   models/yolov5s/yolov5_common.py
   models/yolov5s/yolov5_precompiled.py
   models/yolov5s/yolov5_winograd.py
+  models/yolov5s/whole_graph_engines.py
   models/yolov5s/yolov5_winograd_artifacts.py
   models/yolov5s/yolov5s_compile.py
   models/yolov5s/yolov5s_config.json
