@@ -307,6 +307,8 @@ The hardware library (`user_dma_core.py`, `user_hw_test.py`, `andromeda_hw_info.
 
 You can still fix a synced file here. The overnight andromeda CI back-syncs such edits: it three-way merges them onto andromeda, validates them on hardware, and opens a `pcie_utils: back-sync unified-engine <sha>` PR in andromeda, so the next sync keeps them instead of overwriting them. If the merge conflicts or the hardware test fails, the sync PR here is left as a draft (do not merge it) and an andromeda issue `back-sync blocked: unified-engine <sha>` explains what to resolve. Deleting a synced file here is not carried back — remove it from the list in andromeda instead.
 
+**Adding a file that a synced file needs:** the back-sync only carries files andromeda already syncs. If your change makes a synced file import or read a new file (a new module, config or data file) that is not in `.synced-from`, add that file's path to [`.backsync-add`](.backsync-add) (one path per line, relative to this repo) in the same PR. The next back-sync adds it to andromeda's sync list first and then carries your edits back with it; the following sync PR clears the entry. Without it, andromeda gets the importer but not the file: the back-synced hardware test fails (e.g. `ModuleNotFoundError`), the back-sync is blocked and the sync PR stays a draft (see apex-compute/andromeda#1561). New files that no synced file uses stay unified-engine-only and need no entry.
+
 ### Kintex-7 encrypted BIN + eFUSE provisioning over JTAG
 
 [`fpga/provision_kintex7.py`](fpga/provision_kintex7.py) handles the unified-engine

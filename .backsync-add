@@ -1,0 +1,8 @@
+# New files for andromeda's back-sync (pcie_utils/sync_unified_engine.sh).
+#
+# Edits to synced files (listed in .synced-from) are carried back to
+# andromeda by the nightly back-sync. A NEW file is not: if a synced file
+# here starts to import or read a file that is not in .synced-from, list
+# that file below (path relative to this repo, one per line) in the same PR.
+# The back-sync then adds it to andromeda's sync list before carrying the
+# edits back. Entries are removed by the next sync once andromeda owns them.
