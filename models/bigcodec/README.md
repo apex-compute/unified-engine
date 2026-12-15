@@ -14,6 +14,8 @@ background noise; use [DPDFNet](../dpdfnet/README.md) for speech enhancement.
 
 ## Compile and run
 
+BigCodec compiles for 4,096, 2,048, or 1,024 activation SRAM rows per bank. Set `ANDROMEDA_SRAM_SIZE` to `full`, `half`, or `quarter` when compiling offline. Load the resulting program on hardware with the matching geometry.
+
 The IF8 compiler stores one weight pattern per output-channel chunk and enables
 the hardware's bank-Z replay for normal and transposed convolutions. Recompile
 IF8 images for firmware supporting `UE_CONV_CTRL[30]`; spatial weight replication

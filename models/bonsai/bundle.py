@@ -301,6 +301,9 @@ class Bundle:
         """Capability/profile checks use MMIO reads only, before any DMA write."""
         required = self.manifest['hardware']
         info = core.decode_hardware_info(engine.read_reg32(core.UE_HW_INFO_ADDR))
+        size_code = max(info.sram_size_code, core.engine_config.requested_sram_size_code())
+        if required.get('sram_size_code', 0) != size_code:
+            raise RuntimeError('FPGA activation SRAM size disagrees with compiled bundle; recompile for this device')
         if info.vector_size != 128:
             raise RuntimeError('FPGA HW_INFO lane count disagrees with the 128-lane bundle; '
                                'load an updated 128-lane INT2 image with HW_INFO[20]=1')
@@ -637,6 +640,7 @@ def load_bundle(directory):
     hardware, memory = manifest['hardware'], manifest['memory']
     if (hardware.get('axi_width') not in (256, 512)
             or hardware.get('vector_size', 128) != 128
+            or hardware.get('sram_size_code', 0) not in (0, 1, 2)
             or 'generation_caps' in hardware):
         raise ValueError('unsupported bundle hardware/ISA requirements')
     base = _integer(memory['dram_base'], 'DRAM base')

@@ -111,20 +111,22 @@ class WholeGraphTests(unittest.TestCase):
             count=dst.size_bytes//2,offset=dst.address).reshape(4,6,128)
         torch.testing.assert_close(output,expected)
 
-    def test_phase_oc32_uses_safe_contiguous_pixel_writes(self):
-        engine = MemoryEngine()
-        dst = up.shared._layout_for_conv((128,2,4))
-        dst.address = 0x80000
-        values = torch.arange(2*32,dtype=torch.int16)
-        raw = values.numpy().tobytes()
-        start = up.shared._WB_SRAM_ADDRESS
-        engine.sram[start:start+len(raw)] = raw
-        up._scatter_phase_tile(engine,dst,(0,0,1,2),32,32,1,128,0x60000)
-        output = torch.frombuffer(engine.dram,dtype=torch.int16,
-            count=dst.size_bytes//2,offset=dst.address).reshape(2,4,128)
-        expected = torch.zeros_like(output)
-        expected[0,1::2,96:128] = values.reshape(1,2,32)
-        torch.testing.assert_close(output,expected)
+    def test_phase_partial_vector_uses_safe_contiguous_pixel_writes(self):
+        for channels in (8, 16, 32):
+            with self.subTest(channels=channels):
+                engine = MemoryEngine()
+                dst = up.shared._layout_for_conv((128,2,4))
+                dst.address = 0x80000
+                values = torch.arange(2*channels,dtype=torch.int16)
+                raw = values.numpy().tobytes()
+                start = up.shared._WB_SRAM_ADDRESS
+                engine.sram[start:start+len(raw)] = raw
+                up._scatter_phase_tile(engine,dst,(0,0,1,2),32,channels,1,128,0x60000)
+                output = torch.frombuffer(engine.dram,dtype=torch.int16,
+                    count=dst.size_bytes//2,offset=dst.address).reshape(2,4,128)
+                expected = torch.zeros_like(output)
+                expected[0,1::2,96:96+channels] = values.reshape(1,2,channels)
+                torch.testing.assert_close(output,expected)
 
     def test_memory_reuse_does_not_overwrite_live_skips(self):
         shapes = {name:(64,4,4) for name in ('input','a','b','c','d')}

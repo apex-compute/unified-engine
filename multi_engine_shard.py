@@ -696,7 +696,7 @@ def model_multicore_layout(num_engines: int, model_bytes: int = 2 << 30,
     gib = user_dma_core.AVAILABLE_DRAM_SIZE_GB
     dram_base = 0
     window_bytes = MULTICORE_WINDOW_BYTES
-    if user_dma_core.HW_INFO_RAW in KU5P_TWO_ENGINE_HW_INFO:
+    if user_dma_core.hardware_profile_word(user_dma_core.HW_INFO_RAW) in KU5P_TWO_ENGINE_HW_INFO:
         dram_base = user_dma_core.DRAM_START_ADDR
         window_bytes = KU5P_MODEL_WINDOW_BYTES
     elif (cores, gib) not in {(KINTEX7_BOARD_CORES, 4), (ALVEO_BOARD_CORES, 8),

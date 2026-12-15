@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 import torch
 
+from bigcodec_device import bf16_output_strip
 from bigcodec_conv import (
     ZERO_BYTES, _address, _disjoint, _pads, _positive, _shape, _stage_window,
     conv1d_output_shape, conv_transpose1d_output_shape, packed_bytes,
@@ -283,11 +284,8 @@ def sram_phase_tiles(plan, phase, row_bytes):
 
 def _sram_phase_geometry(phase, row_bytes):
     K, outputs = phase["K"], phase["N"]
-    strip = min(outputs, (udc.URAM_NEAR_FULL_ELEMENTS // K) // 64 * 64,
-                (4095 // (K // 64)) // 64 * 64)
-    if strip < 64:
-        strip = min(32, 4095 // (K // 64)) // 16 * 16
-    if strip < 16:
+    strip = bf16_output_strip(K, outputs)
+    if not strip:
         raise ValueError("BF16 convolution weight strip exceeds SRAM")
     divisor = math.gcd(phase["stride"], phase["dilation"])
     period = phase["dilation"] // divisor

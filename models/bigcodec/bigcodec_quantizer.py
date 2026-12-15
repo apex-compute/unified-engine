@@ -258,31 +258,37 @@ def emit_positive_mask(engine, *, source: int, destination: int, elements: int,
     # Keep every rounding boundary, but load/store each tile only once. The
     # native wide MAXPOOL comparator replaces the three identity-matrix dots.
     # identity_address remains part of the public interface for existing plans.
-    for offset in range(0, elements, 32768):
-        take = min(32768, elements - offset)
+    from bigcodec_device import vector_slot_bytes
+    tile = vector_slot_bytes(3, 32768) // 2
+    for offset in range(0, elements, tile):
+        take = min(tile, elements - offset)
         engine.accelerator_memory_to_sram(source + offset * 2, 0, take)
-        _sram_positive_mask(engine, 0, take, scratch_address=0x20000)
+        _sram_positive_mask(engine, 0, take, scratch_address=tile * 2)
         engine.sram_to_accelerator_memory(0, destination + offset * 2, take)
 
 
-def _emit_sram_tournament(engine, plan, scratch=None):
-    """Reduce 8192 candidates to 64 entirely in SRAM, preserving BF16 choices.
+def _tournament_bytes(count):
+    # One packed payload plus a comparison mask and two clamp temporaries.
+    return count * (2 * PAYLOAD_ROWS + 3)
 
-    The last six rounds retain the existing gather-matrix implementation for
-    sub-vector candidate counts. A/B banks and all temporary ranges are fixed
-    and disjoint; each multiply and addition still writes BF16 independently.
-    """
+
+def _emit_sram_tournament(engine, plan, scratch=None, *, count=CODEBOOK_SIZE, source=None):
+    """Compact winners in place. Each destination precedes the next unread row."""
     from bigcodec_device import sram_copy, sram_scale, sram_shift
     scratch = plan.scratch if scratch is None else scratch
-    current, following = 0, 0x30000
-    mask, clamp_work, inverse, work = 0x60000, 0x62000, 0x66000, 0x68000
-    mask_b, inverse_b, product_b = 0x80000, 0x82000, 0x84000
-    engine.accelerator_memory_to_sram(plan.constants['payload'], current,
-                                      (PAYLOAD_ROWS - 1) * CODEBOOK_SIZE)
-    engine.accelerator_memory_to_sram(
-        scratch['ping'] + SCORE_ROW * CODEBOOK_SIZE * 2,
-        current + SCORE_ROW * CODEBOOK_SIZE * 2, CODEBOOK_SIZE)
-    count = CODEBOOK_SIZE
+    source = scratch['ping'] if source is None else source
+    current = 0
+    mask = PAYLOAD_ROWS * count * 2
+    clamp_work = mask + count
+    inverse = work = clamp_work
+    mask_b, inverse_b, product_b = (udc.URAM_B_BASE + i * count for i in range(3))
+    if count == CODEBOOK_SIZE:
+        engine.accelerator_memory_to_sram(plan.constants['payload'], current,
+                                          SCORE_ROW * count)
+        engine.accelerator_memory_to_sram(source + SCORE_ROW * count * 2,
+                                          SCORE_ROW * count * 2, count)
+    else:
+        engine.accelerator_memory_to_sram(source, current, PAYLOAD_ROWS * count)
     while count > WIDTH:
         half = count // 2
         left_score = current + SCORE_ROW * count * 2
@@ -300,10 +306,9 @@ def _emit_sram_tournament(engine, plan, scratch=None):
             right = left + half * 2
             engine.eltwise_mul_core(left, inverse_b, product_b, half)
             engine.eltwise_mul_core(right, mask_b, work, half)
-            engine.eltwise_add_core(work, product_b, following + row * half * 2, half)
-        current, following = following, current
+            engine.eltwise_add_core(work, product_b, current + row * half * 2, half)
         count = half
-    engine.sram_to_accelerator_memory(current, scratch['ping'], PAYLOAD_ROWS * WIDTH)
+    engine.sram_to_accelerator_memory(current, source, PAYLOAD_ROWS * WIDTH)
 
 
 def _emit_rsqrt(engine, source: int, destination: int, rows: int, identity: int):
@@ -361,7 +366,7 @@ def emit_quantizer(engine, plan: QuantizerPlan, *, frame_range=None, scratch=Non
 
     for frame in range(first, stop):
         current, following = s["ping"], s["pong"]
-        if not plan.use_sram_tournament:
+        if not plan.use_sram_tournament or _tournament_bytes(CODEBOOK_SIZE) > udc.URAM_NEAR_FULL_SIZE:
             engine.accelerator_memcpy(c["payload"], current,
                                       (PAYLOAD_ROWS - 1) * CODEBOOK_SIZE * 2)
         score_bias = {"C_DRAM_ADDR": c["score_bias"]} if plan.center_scores else {}
@@ -372,10 +377,11 @@ def emit_quantizer(engine, plan: QuantizerPlan, *, frame_range=None, scratch=Non
             OUTPUT_DRAM_ADDR=current + SCORE_ROW * CODEBOOK_SIZE * 2,
             **score_bias)
         count = CODEBOOK_SIZE
-        if plan.use_sram_tournament:
-            _emit_sram_tournament(engine, plan, s)
-            count = WIDTH
         while count > 1:
+            if (plan.use_sram_tournament and count > WIDTH
+                    and _tournament_bytes(count) <= udc.URAM_NEAR_FULL_SIZE):
+                _emit_sram_tournament(engine, plan, s, count=count, source=current)
+                count = WIDTH
             half = count // 2
             next_stride = max(WIDTH, half)
             if count <= WIDTH:

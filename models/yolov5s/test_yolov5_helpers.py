@@ -165,6 +165,7 @@ class DirectBinRunnerTests(unittest.TestCase):
         ]
         payload = {
             "artifact_version": ARTIFACT_VERSION,
+            "hardware": {"abi": "andromeda-yolov5-whole-graph-v1"},
             "runtime": {
                 "postprocessing": {
                     "confidence_threshold": 0.25,
@@ -409,7 +410,7 @@ class QuantizationTests(unittest.TestCase):
                 c_in=64, oc_count=255, in_h=10, in_w=10,
                 kernel_h=1, kernel_w=1, stride_s=1, pad=0)
         self.assertEqual(oc_chunk, 255)
-        self.assertEqual(len(tiles), 1)
+        self.assertEqual(sum(t[2] * t[3] for t in tiles), out_h * out_w)
         self.assertTrue(any(
             tile[2] * tile[3] * oc_chunk % 64 for tile in tiles))
         canonical = torch.arange(
@@ -466,7 +467,7 @@ class QuantizationTests(unittest.TestCase):
                 scales, 1.0, oc0=oc0, n_oc=chunk)
             for oc0 in range(0, 512, chunk)
         ]
-        self.assertEqual(chunk, 64)
+        self.assertEqual(chunk, user_dma_core.URAM_ROWS // 64)
         self.assertTrue(torch.equal(torch.cat(selected), scales))
         self.assertEqual(
             user_dma_core._conv2d_chunk_scale(
@@ -580,13 +581,13 @@ class PlannerTests(unittest.TestCase):
         _, _, chunk, _ = user_dma_core.plan_conv2d_layer_tiles(
             c_in=512, oc_count=512, in_h=20, in_w=20,
             kernel_h=3, kernel_w=3, stride_s=1, pad=1)
-        self.assertEqual(chunk, 64)
+        self.assertEqual(chunk, user_dma_core.URAM_ROWS // 64)
         self.assertEqual(512 % chunk, 0)
 
         _, _, chunk, _ = user_dma_core.plan_conv2d_layer_tiles(
             c_in=256, oc_count=512, in_h=40, in_w=40,
             kernel_h=3, kernel_w=3, stride_s=1, pad=1)
-        self.assertEqual(chunk, 128)
+        self.assertEqual(chunk, user_dma_core.URAM_ROWS // 32)
         self.assertEqual(512 % chunk, 0)
 
     def test_exact_tiles_form_ordered_four_group_partition(self):
@@ -657,7 +658,7 @@ class PlannerTests(unittest.TestCase):
         kwargs = dict(
             c_in=3, oc_count=64, in_h=256, in_w=256,
             kernel_h=6, kernel_w=6, stride_s=2, pad=2,
-            gather=True, wb_uram_addr=2032)
+            gather=True, wb_uram_addr=3 * user_dma_core.URAM_ROWS // 4)
         no_bias = user_dma_core.plan_conv2d_layer_tiles(
             **kwargs, bias_enabled=False)
         with_bias = user_dma_core.plan_conv2d_layer_tiles(
@@ -986,6 +987,19 @@ class PrecompiledBinTests(unittest.TestCase):
             "stride_bytes_per_chunk": limit,
             "stride_jump_bytes": limit * 2,
         })
+
+    def test_precompiled_image_matches_activation_bank_depth(self):
+        payload = self._one_conv_payload()
+        with mock.patch.object(user_dma_core, "URAM_ROWS", 4096):
+            full = compile_precompiled_hardware(payload)
+        with mock.patch.object(user_dma_core, "URAM_ROWS", 2048):
+            with self.assertRaisesRegex(RuntimeError, "2048 activation SRAM rows"):
+                validate_precompiled_hardware(payload, full)
+            half = compile_precompiled_hardware(payload)
+            self.assertEqual(half["activation_bank_rows"], 2048)
+        with mock.patch.object(user_dma_core, "URAM_ROWS", 4096):
+            with self.assertRaisesRegex(RuntimeError, "matching activation SRAM geometry"):
+                validate_precompiled_hardware(payload, half)
 
     def test_offline_compiler_emits_one_whole_graph_program(self):
         payload = self._multi_op_payload()

@@ -20,7 +20,7 @@ path = ROOT / 'models/dpdfnet8khz'
 if str(path) not in sys.path:
     sys.path.insert(0, str(path))
 from dpdfnet8khz_engine import StreamingEngine
-from models.engine_geometry import validate_64_lane_artifact
+from models.engine_geometry import validate_64_lane_artifact, validate_activation_bank_rows
 
 FORMAT = 'andromeda.bigcodec.whole-utterance-v1'
 DEFAULT_BIN = Path(__file__).resolve().parent / 'bigcodec_bin/bigcodec-andromeda.bin'
@@ -253,6 +253,7 @@ def load_artifact(path=DEFAULT_BIN):
 class WholeGraphBackend:
     def __init__(self, engine, payload, *, axi_data_width_bits, timeout_s=300.0):
         self.h = dict(validate_artifact(payload))
+        validate_activation_bank_rows(self.h, udc.URAM_ROWS, model="BigCodec")
         if axi_data_width_bits != 256 or engine.conv_geometry_mode != udc.CONV_GEOMETRY_QUEUE_CONFIG:
             raise ValueError('BigCodec requires the AXI256 queue-CONFIG FPGA')
         if not math.isfinite(timeout_s) or timeout_s <= 0:

@@ -827,11 +827,9 @@ def validate_single_bin(payload: dict) -> None:
     if ("winograd_layers" in hardware) != winograd:
         raise RuntimeError("YOLO convolution strategy differs from artifact version")
     engines = engine_count(hardware)
-    if engines != 1:
-        # A multi-engine image carries its own primary program (it has the
-        # rendezvous flags), so the pinned single-engine image/program/manifest
-        # digests cannot apply. The weights digest above still pins the model;
-        # every worker image is digest-checked by validate_precompiled_hardware.
+    if engines != 1 or "activation_bank_rows" in hardware:
+        # Reduced tiles and multi-engine rendezvous generate different programs.
+        # The weights and every executable image have already been digest-checked.
         artifact_spec = dataclasses.replace(
             artifact_spec, model_sha256="", program_sha256="", manifest_sha256="",
             bundle_sha256="", model_bytes=0, program_bytes=0)

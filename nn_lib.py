@@ -58,6 +58,11 @@ except ImportError:
     # A pre-#1527 user_dma_core.py (64 lanes only) has neither name. Its values,
     # until every user_dma_core.py this file runs next to exports them.
     UE_ROW_BYTES, URAM_B_BASE = 128, 0x80000
+try:
+    # Rows in use per bank: 2048 under half_uram_size, else 4096.
+    from user_dma_core import URAM_ROWS
+except ImportError:
+    URAM_ROWS = 4096
 
 # Standard URAM section bases used across all _core_dram helpers.
 URAM_A_BASE = 0x00000
@@ -1884,7 +1889,9 @@ def _strassen_activate(ue, addr: int, elements: int, activation: dict, identity_
         activation.get("clamp_enable", False), activation.get("log_enable", False),
         activation.get("clamp_min", 0.0), activation.get("clamp_max", float("inf")), formats=fm)
     P, V, U = STRASSEN_PIECE_ELEMENTS, UE_VECTOR_SIZE, STRASSEN_ACTIVATE_UNROLL
-    out_sram = URAM_A_BASE + 0x40000                            # the results, clear of the 1024 rows loaded below
+    # The results, clear of the 1024 rows loaded below: row 2048 of a full bank,
+    # row 1024 (right after them) of a half_uram_size bank. 128-byte rows, as out_row.
+    out_sram = URAM_A_BASE + (URAM_ROWS // 2) * 128
     assert elements % V == 0 and (P // V) % U == 0
     out_row = out_sram >> 7
     dot = ue.alloc_inst_ptr()

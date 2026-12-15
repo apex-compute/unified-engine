@@ -1,8 +1,8 @@
 # Written by andromeda pcie_utils/sync_unified_engine.sh --push. Do not edit.
 # The files below are owned by andromeda; edits made here are carried back
 # by --backsync, using the commit that last changed this file as the base.
-andromeda_commit=813ffdb580a7273d849b7cbee5baeb90a0379b3d
-hw_hash=813ffdb5
+andromeda_commit=53e544df0f885b3fdde46ecd2a1a986adce11b2f
+hw_hash=53e544df
 files:
   andromeda_hw_info.py
   engine_config.py
