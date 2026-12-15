@@ -15,10 +15,14 @@ import torch
 from bigcodec_device import (channels, channel_mul, clamp, copy, elementwise,
                              gather_rows, gather_rows_to_sram, scale, scatter_rows,
                              shift, sram_copy, sram_maximum, sram_scale, sram_shift,
-                             shared, udc)
+                             shared, udc, vector_slot_bytes)
 
 SNAKE_ARGUMENT_LIMIT = 32 * math.pi
 ACTIVATION_TILE_ELEMENTS = 32768
+
+
+def _activation_slot():
+    return vector_slot_bytes(5, ACTIVATION_TILE_ELEMENTS)
 
 
 def _snake_coefficients(polynomial):
@@ -116,7 +120,7 @@ def _activation_geometry(input_shape):
         raise ValueError('Activation shape must contain positive integer dimensions')
     rows, logical_channels = int(rows), int(logical_channels)
     width = channels(logical_channels)
-    if width > ACTIVATION_TILE_ELEMENTS:
+    if width > _activation_slot() // 2:
         raise ValueError('Activation channel width exceeds the SRAM tile budget')
     return rows, logical_channels, width
 
@@ -197,7 +201,7 @@ def prepare_activation(module, image, *, input_shape, input_address,
         raise ValueError('Only official factor-two alias-free activation is supported')
     if not module.act.alpha_logscale or module.act.alpha.numel() != logical_channels:
         raise ValueError('Expected the official log-scale SnakeBeta activation')
-    count = max(1, min(2 * rows, ACTIVATION_TILE_ELEMENTS // width))
+    count = max(1, min(2 * rows, _activation_slot() // (2 * width)))
     alpha = torch.zeros(count, width, dtype=torch.bfloat16)
     beta = torch.zeros_like(alpha)
     alpha[:, :logical_channels] = module.act.alpha.detach().exp()
@@ -282,16 +286,16 @@ def emit_activation_dram(engine, plan):
 
 
 def _sine_polynomial_sram(engine, elements, snake_polynomial='legacy'):
-    """Reduce folded A0 values to sine-squared in A10000, before clamping.
+    """Evaluate sine-squared from A slot zero into slot one before clamping.
 
-    At most 32768 elements occupy each 64 KiB slot. Preserve the original
-    signal in B80000 and zeros in A30000.
+    The original signal in B slot zero and zeros in A slot three stay live.
     """
     coefficients = _snake_coefficients(snake_polynomial)
     if (not isinstance(elements, int) or isinstance(elements, bool)
-            or elements < 64 or elements > ACTIVATION_TILE_ELEMENTS or elements % 64):
+            or elements < 64 or elements > _activation_slot() // 2 or elements % 64):
         raise ValueError('Snake polynomial needs 64-aligned elements within one SRAM tile')
-    a, p, square = 0, 0x10000, 0x90000
+    slot = _activation_slot()
+    a, p, square = 0, slot, udc.URAM_B_BASE + slot
     sram_copy(engine, a, square, elements)
     engine.eltwise_mul_core(a, square, a, elements)
     sram_copy(engine, a, square, elements)
@@ -312,7 +316,7 @@ def activation_tiles(plan):
     not tiled here (they stay whole, see :func:`emit_activation`).
     """
     t, c = plan.rows, plan.width
-    tile_rows = min(plan.constant_rows, ACTIVATION_TILE_ELEMENTS // c)
+    tile_rows = min(plan.constant_rows, _activation_slot() // (2 * c))
     if tile_rows <= 0:
         raise ValueError('Activation channel width exceeds the SRAM tile budget')
     base = [min(tile_rows, t - first) for first in range(0, t, tile_rows)]
@@ -346,12 +350,12 @@ def emit_activation(engine, plan, *, stage=None, select=None):
     elif plan.up_fir is not None or plan.down_fir is not None:
         raise ValueError('Legacy activation cannot contain matrix FIR plans')
     legacy_order = 'serial' if plan.filter_accumulation == 'matrix' else plan.filter_accumulation
-    tile_rows = min(plan.constant_rows, ACTIVATION_TILE_ELEMENTS // c)
+    tile_rows = min(plan.constant_rows, _activation_slot() // (2 * c))
     if tile_rows <= 0:
         raise ValueError('Activation channel width exceeds the SRAM tile budget')
-    # Fixed disjoint vector slots permit up to32768 BF16 elements each.
-    a, p, temporary, zeros, limit = 0, 0x10000, 0x20000, 0x30000, 0x40000
-    original, square, constant = 0x80000, 0x90000, 0xA0000
+    slot = _activation_slot()
+    a, p, temporary, zeros, limit = (i * slot for i in range(5))
+    original, square, constant = (udc.URAM_B_BASE + i * slot for i in range(3))
 
     if stage is not None and stage not in ACTIVATION_STAGES:
         raise ValueError('Unknown activation stage')

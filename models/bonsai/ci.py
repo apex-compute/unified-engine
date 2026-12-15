@@ -73,7 +73,10 @@ def validate_model(directory, model, label, identity):
     require(output_mode in ('argmax', 'logits') and (version != 3 or output_mode == 'logits'),
             'unsupported decoder output mode')
     require(report.get('output_mode', output_mode) == output_mode, 'report output mode mismatch')
-    require(bundle['hardware'] == {'axi_width': identity['hardware']['axi_data_width_bits'], 'vector_size': 128}, 'unexpected bundle geometry')
+    expected = {'axi_width': identity['hardware']['axi_data_width_bits'], 'vector_size': 128}
+    if identity['hardware'].get('sram_size_code', 0):
+        expected['sram_size_code'] = identity['hardware']['sram_size_code']
+    require(bundle['hardware'] == expected, 'unexpected bundle geometry')
     memory = bundle['memory']
     expected_window = (0, 4 * 1024**3) if model == 'bonsai8b' else (0x80000000, 2 * 1024**3)
     require(memory['context_length'] == 4096 and (memory['dram_base'], memory['dram_bytes']) == expected_window,

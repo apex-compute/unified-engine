@@ -2274,9 +2274,11 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
         print(f"Decode kernel: {'matmat_mul_core (two-pass)' if self.matmatmul else 'quantized_matmat_core (streaming)'}")
         print(f"Prefill kernel: {'two-pass (matmat_mul_core)' if self.two_pass_prefill else 'streaming (quantized_matmat_core)'}")
         if bin_reuse and os.path.exists(instruction_bin_path) and os.path.exists(instruction_meta_path):
-            print(f"--bin-reuse: reusing existing instruction image at {instruction_bin_path}")
-            print(f"  delete {instruction_bin_path} (or drop --bin-reuse) to force recompile.")
-            return
+            with open(instruction_meta_path) as stream:
+                cached = json.load(stream)
+            if cached.get("activation_bank_rows", 4096) == user_dma_core.URAM_ROWS:
+                print(f"--bin-reuse: reusing existing instruction image at {instruction_bin_path}")
+                return
         print("Compiling instruction image from scratch"
               f"{' (--bin-reuse set but no cached bin found)' if bin_reuse else ''}.")
 
@@ -2330,6 +2332,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
             "instruction_bin": os.path.relpath(instruction_bin_path, self.script_dir),
             "instruction_base_addr": f"0x{instruction_base_addr:X}",
             "instruction_total_size": len(instruction_bytes),
+            "activation_bank_rows": user_dma_core.URAM_ROWS,
             "two_pass_prefill": self.two_pass_prefill,
             "matmatmul": self.matmatmul,
             "legacy": self.legacy,

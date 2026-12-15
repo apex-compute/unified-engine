@@ -19,6 +19,20 @@ def channels(value):
     return aligned(value, 64)
 
 
+def bf16_output_strip(width, outputs):
+    """Columns of a row-major BF16 weight matrix resident in bank B."""
+    capacity = min(outputs, udc.ue_dot_z_rows() // (width // udc.UE_VECTOR_SIZE))
+    if capacity >= udc.UE_VECTOR_SIZE:
+        return capacity // udc.UE_VECTOR_SIZE * udc.UE_VECTOR_SIZE
+    return next((n for n in (32, 16, 8, 4) if n <= capacity), 0)
+
+
+def vector_slot_bytes(slots, max_elements):
+    """Largest row-aligned BF16 vector that fits in each equal bank-A slot."""
+    row = udc.UE_ROW_BYTES
+    return min(max_elements * 2, udc.URAM_NEAR_FULL_SIZE // (slots * row) * row)
+
+
 def copy(engine, source, destination, size):
     if source == destination:
         return
@@ -182,10 +196,11 @@ def clamp_wide(engine, source, destination, elements, lo=0.0, hi=float('inf')):
     """DRAM wrapper for the finite-input, native wide SRAM clamp."""
     if elements <= 0 or elements % 64:
         raise ValueError('Wide clamp requires a positive multiple of 64 elements')
-    for first in range(0, elements, 32768):
-        count = min(32768, elements - first)
+    tile = vector_slot_bytes(3, 32768) // 2
+    for first in range(0, elements, tile):
+        count = min(tile, elements - first)
         engine.accelerator_memory_to_sram(source + first * 2, 0, count)
-        sram_clamp(engine, 0, 0, count, scratch_address=0x20000, lo=lo, hi=hi)
+        sram_clamp(engine, 0, 0, count, scratch_address=tile * 2, lo=lo, hi=hi)
         engine.sram_to_accelerator_memory(0, destination + first * 2, count)
 
 

@@ -79,7 +79,7 @@ def _board_multicore_map(num_engines: int):
     profile = (user_dma_core.ANDROMEDA_CORE_COUNT,
                user_dma_core.AVAILABLE_DRAM_SIZE_GB)
     span = MULTI_CORE_MODEL_SPAN
-    if user_dma_core.HW_INFO_RAW in KU5P_TWO_ENGINE_HW_INFO:
+    if user_dma_core.hardware_profile_word(user_dma_core.HW_INFO_RAW) in KU5P_TWO_ENGINE_HW_INFO:
         # Keep the normal weights, tensors and ISA offsets. The remaining
         # 1408 MiB includes 128 MiB above the primary program base.
         span = (user_dma_core.AVAILABLE_DRAM_SIZE_GB << 30) - num_engines * KU5P_MODEL_WINDOW_BYTES
@@ -3048,14 +3048,15 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
             with open(instruction_meta_path) as stream:
                 cached_geometry = json.load(stream)
             if (cached_geometry.get("vector_size") == UE_VECTOR_SIZE
+                    and cached_geometry.get("activation_bank_rows", 4096) == user_dma_core.URAM_ROWS
                     and cached_geometry.get("axi_width") == user_dma_core.UE_AXI_DATA_WIDTH_BITS):
                 print(f"--bin-reuse: reusing existing instruction image at {instruction_bin_path}")
                 print(f"  delete {instruction_bin_path} (or drop --bin-reuse) to force recompile.")
                 return
-            print("Recompiling instruction image for the current lane/AXI geometry.")
+            print("Recompiling instruction image for the current lane, AXI, and SRAM geometry.")
         if run_from_bin:
             sys.exit(f"ERROR: --run-from-bin: no usable cached image at {instruction_bin_path} (+ .json; "
-                     "missing or built for another lane/AXI geometry); run without it to compile.")
+                     "missing or built for another lane, AXI, and SRAM geometry); run without it to compile.")
         print("Compiling instruction image from scratch"
               f"{' (--bin-reuse set but no cached bin found)' if bin_reuse else ''}.")
 
@@ -3137,7 +3138,8 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
             "decoder_attn_flops": decoder_program["attn_flops"],
             "decoder_attn_aligned_seq_len": decoder_program["attn_aligned_seq_len"],
         }
-        metadata.update(vector_size=UE_VECTOR_SIZE, axi_width=user_dma_core.UE_AXI_DATA_WIDTH_BITS)
+        metadata.update(vector_size=UE_VECTOR_SIZE, axi_width=user_dma_core.UE_AXI_DATA_WIDTH_BITS,
+                        activation_bank_rows=user_dma_core.URAM_ROWS)
         if profile:
             # Both prefill and decoder are FOLDED (one body hardware-looped `layer_size`×), so each
             # checkpoint fires once per layer at runtime. run_gemma3_profile walks all iterations and

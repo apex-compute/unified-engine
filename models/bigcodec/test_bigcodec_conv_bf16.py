@@ -227,11 +227,12 @@ class Bf16ConvTests(unittest.TestCase):
                                + np.arange(kernel)[None, :] * dilation)
                     expected = source[indices].reshape(-1)
                     np.testing.assert_array_equal(engine.view(plan["patch_address"], expected.size), expected)
-                    self.assertEqual(len(engine.transfers), 2 * min(take, kernel))
+                    traversals = min(take, kernel) if take * width * 2 <= conv.udc.URAM_NEAR_FULL_SIZE else take
+                    self.assertEqual(len(engine.transfers), 2 * traversals)
                     captured = conv.shared._WholeGraphEngine(0xA0000000)
                     captured.start_capture()
                     conv._stage_patches(captured, plan, phase, first=first, take=take, row_bytes=row_bytes)
-                    self.assertEqual(captured.capture_count, 2 * min(take, kernel))
+                    self.assertEqual(captured.capture_count, 2 * traversals)
         finally:
             conv.udc.UE_AXI_DATA_WIDTH_BITS = old
 
@@ -292,7 +293,10 @@ class Bf16ConvTests(unittest.TestCase):
                         self.assertEqual(conv.udc.check_isa_jumps(engine.capture_buffer, engine._program_dram_base), [])
                         self.assertEqual(engine._isa_reg_counter, 1)
                         self.assertEqual(engine._inst_ptr_counter, 1)
-                    if options.get("dilation", 1) == 1:
+                    if conv.udc.URAM_ROWS < 4096:
+                        # Subrow result strips use a DMA loop for each output group.
+                        self.assertLess(counts[True], 4096 * (4096 // conv.udc.URAM_ROWS))
+                    elif options.get("dilation", 1) == 1:
                         self.assertLess(counts[True], counts[False])
                     else:
                         # Dilation residues trade a few more static loop
@@ -390,7 +394,10 @@ class Bf16ConvTests(unittest.TestCase):
                     with contextlib.redirect_stdout(io.StringIO()):
                         baseline.matmat_mul_core(M=rows, K=kernel, N=outputs, **addresses)
                         conv._matmul(captured, M=rows, K=kernel, N=outputs, **addresses)
-                    if expect_dynamic:
+                    if conv.udc.URAM_ROWS < 4096:
+                        self.assertLessEqual(captured.capture_count, baseline.capture_count)
+                        self.assertLessEqual(captured.capture_count, 144)
+                    elif expect_dynamic:
                         self.assertLess(captured.capture_count, baseline.capture_count)
                         self.assertLessEqual(captured.capture_count, 120)
                     else:

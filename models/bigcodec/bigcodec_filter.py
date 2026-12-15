@@ -12,7 +12,7 @@ import operator
 
 import torch
 
-from bigcodec_device import channels, gather_rows, shared, udc
+from bigcodec_device import channels, copy, gather_rows, shared, udc
 
 
 @dataclass
@@ -49,8 +49,8 @@ def _geometry(input_shape, kind, coefficient_precision):
     if rows < 1 or logical < 1:
         raise ValueError('FIR input shape must contain two positive integers')
     width = channels(logical)
-    if 64 * width * 2 > udc.URAM_NEAR_FULL_SIZE:
-        raise ValueError('A 64-row FIR output tile exceeds SRAM capacity')
+    if width * 2 > udc.URAM_NEAR_FULL_SIZE:
+        raise ValueError('One FIR channel row exceeds SRAM capacity')
     base_k = 64 if kind == 'up' else 192
     dot_k = base_k * (2 if coefficient_precision == 'split' else 1)
     output_rows = 2 * rows if kind == 'up' else (rows + 1) // 2
@@ -160,9 +160,7 @@ def _emit_tile(engine, plan, first):
     engine.matmat_mul_core(M=64, K=plan.dot_k, N=c,
         A_DRAM_ADDR=plan.weight, B_DRAM_ADDR=dot_input, OUTPUT_DRAM_ADDR=output)
     if take != 64:
-        shared._copy_contiguous_or_strided_read(engine, source=output, sram=0,
-            total=take * c * 2, chunk=c * 2, jump=c * 2)
-        engine.sram_to_accelerator_memory(0, plan.destination + first * c * 2, take * c)
+        copy(engine, output, plan.destination + first * c * 2, take * c * 2)
 
 
 def _interior_tiles(plan):

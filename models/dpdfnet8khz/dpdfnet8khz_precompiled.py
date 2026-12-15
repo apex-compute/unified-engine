@@ -28,7 +28,7 @@ from dpdfnet_precompiled import (
     WholeGraphBackend as _FrameBackend, shared, udc,
 )
 from dpdfnet8khz_common import load_config
-from models.engine_geometry import validate_64_lane_artifact
+from models.engine_geometry import validate_64_lane_artifact, validate_activation_bank_rows
 
 # v1 included the inherited IF4 policy and an unvalidated N=1 transpose.
 # Require a rebuild so older bins cannot silently bypass the native fixes.
@@ -151,6 +151,7 @@ class WholeGraphBackend(_FrameBackend):
                  axi_data_width_bits: int, timeout_s: float = 300.0,
                  trace_tail_path: str | Path | None = None):
         validate_hardware(payload)
+        validate_activation_bank_rows(payload["hardware"], udc.URAM_ROWS, model="DPDFNet8K")
         validate_runtime_hardware(payload, axi_data_width_bits)
         if getattr(engine, "conv_geometry_mode", None) != \
                 udc.CONV_GEOMETRY_QUEUE_CONFIG:

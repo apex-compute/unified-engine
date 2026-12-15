@@ -218,7 +218,7 @@ class GraphCompiler(SharedGraphCompiler):
             original = resource["plan"]
             resource["plan"] = shared._prepare_conv_plan(
                 original["operation"], encoded, original["source"], original["destination"],
-                self.emitter.image, allow_half_vector_output=True)
+                self.emitter.image, min_oc_chunk=32)
         return resources
 
     def _plan_auxiliary_layouts(self):

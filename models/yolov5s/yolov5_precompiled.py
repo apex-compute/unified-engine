@@ -435,7 +435,7 @@ def _expanded_channel_weights(
 
 def _prepare_conv_plan(operation: dict, weight: dict, source: _PackedMap,
                        destination: _PackedMap, image: _ImageBuilder, *,
-                       allow_half_vector_output: bool = False) -> dict:
+                       min_oc_chunk: int = 64) -> dict:
     precision = weight["precision"]
     data_type = user_dma_core.TYPE[precision.upper()]
     codes = _unpack_codes(
@@ -487,11 +487,13 @@ def _prepare_conv_plan(operation: dict, weight: dict, source: _PackedMap,
         stride_s=int(operation["stride"]), pad=int(operation["pad"]),
         dilation=int(operation["dilation"]), gather=use_gather,
         bias_enabled=padded_bias is not None,
-        wb_uram_addr=_ACT_URAM_LINES)
+        wb_uram_addr=_ACT_URAM_LINES,
+        weight_block_limit=min(user_dma_core.SCALE_BRAM_ELEMENTS, user_dma_core.URAM_BANK_BYTES
+                               // user_dma_core.ue_weight_bytes(user_dma_core.UE_VECTOR_SIZE, data_type)))
     if (out_h, out_w) != destination.logical_shape[1:]:
         raise RuntimeError(f"{operation['name']}: convolution planner shape differs")
     if oc_chunk % user_dma_core.UE_VECTOR_SIZE and not (
-            allow_half_vector_output and oc_chunk == 32):
+            oc_chunk >= min_oc_chunk and oc_chunk in (8, 16, 32)):
         raise RuntimeError(
             f"{operation['name']}: OC chunk {oc_chunk} cannot be scattered "
             "into the persistent packed map without host repacking")
@@ -745,7 +747,7 @@ def _maxpool_rows(operation: dict, source: _PackedMap):
         window_h = (rows - 1) * stride + kernel
         return (kernel * kernel * rows * out_w <= 0xFFF
                 and window_h * w_pad <= _ACT_URAM_LINES
-                and _ACT_URAM_LINES + rows * out_w <= 4096
+                and _ACT_URAM_LINES + rows * out_w <= user_dma_core.URAM_ROWS
                 and rows * out_w <= 0xFFFF)
 
     rows = 1
@@ -1148,6 +1150,8 @@ def _compile_precompiled_hardware(payload: dict, *, winograd: bool = False,
         "scratch_bytes": scratch_bytes,
         "operations": entries,
     }
+    if user_dma_core.URAM_ROWS < user_dma_core.engine_config.URAM_HW_ROWS:
+        hardware["activation_bank_rows"] = user_dma_core.URAM_ROWS
     if winograd:
         hardware["winograd_layers"] = winograd_layers
     multi = group.manifest(program_address, len(program))
@@ -1376,6 +1380,14 @@ def validate_precompiled_hardware(payload: dict,
         expected_keys.add("winograd_layers")
     if "multi_engine" in hardware:
         expected_keys.add("multi_engine")
+    # Full-size artifacts predate this field and keep their canonical manifest.
+    bank_rows = user_dma_core.URAM_ROWS
+    if bank_rows < user_dma_core.engine_config.URAM_HW_ROWS:
+        if hardware.get("activation_bank_rows") != bank_rows:
+            raise RuntimeError(f"YOLO image must be compiled for {bank_rows} activation SRAM rows")
+        expected_keys.add("activation_bank_rows")
+    elif "activation_bank_rows" in hardware:
+        raise RuntimeError("YOLO reduced-depth image requires matching activation SRAM geometry")
     if set(hardware) != expected_keys:
         raise RuntimeError("YOLO whole-graph hardware schema has unknown/missing fields")
     expected_scalars = {

@@ -54,7 +54,7 @@ def _dependencies():
 
 
 def compiler_signature(manifest, axi_width, context_length, *,
-                       dram_base=DRAM_BASE, dram_bytes=DRAM_BYTES, output_mode='argmax', engines=1):
+                       dram_base=DRAM_BASE, dram_bytes=DRAM_BYTES, output_mode='argmax', engines=1, sram_size_code=0):
     """Invalidate generated instructions on compiler, model, or profile changes.
 
     Hash source bytes rather than the Git commit so a rebase or squash does not
@@ -75,7 +75,7 @@ def compiler_signature(manifest, axi_width, context_length, *,
                              allow_nan=False).encode()
     return dict(version=1, compiler_sha256=digest.hexdigest(),
                 model_manifest_sha256=hashlib.sha256(model_bytes).hexdigest(),
-                axi_width=axi_width, context_length=context_length,
+                axi_width=axi_width, context_length=context_length, sram_size_code=sram_size_code,
                 dram_base=dram_base, dram_bytes=dram_bytes, vector_size=128, output_mode=output_mode,
                 # A bundle is never replayed at another engine count: the
                 # primary of an N-engine image waits on N-1 worker programs.
@@ -97,6 +97,7 @@ def reusable_bundle(directory, signature, load_bundle):
                 or not isinstance(manifest.get('hardware'), dict)
                 or not isinstance(manifest.get('memory'), dict)
                 or manifest.get('hardware', {}).get('axi_width') != signature['axi_width']
+                or manifest['hardware'].get('sram_size_code', 0) != signature['sram_size_code']
                 or manifest.get('memory', {}).get('context_length') != signature['context_length']):
             return False
         files = manifest['files']
@@ -147,7 +148,7 @@ def prepare_bundle(args, session, weights):
     engines = getattr(args, 'engines', 1)
     signature = compiler_signature(manifest, args.axi_width, args.context_length,
                                    dram_base=dram_base, dram_bytes=dram_bytes, output_mode=args.output_mode,
-                                   engines=engines)
+                                   engines=engines, sram_size_code=session.core.engine_config.active_sram_size_code())
     label = f'AXI {args.axi_width}, context {args.context_length}, {engines} engine(s)'
     if args.recompile or not reusable_bundle(bundle, signature, session.load_bundle):
         print(f'Compiling bundle/ for {label} ...', file=sys.stderr, flush=True)

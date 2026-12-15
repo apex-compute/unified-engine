@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from bigcodec_activation import (SNAKE_ARGUMENT_LIMIT, activation_scratch_bytes,
-                                _ordered_filter_taps, _sine_polynomial_sram,
+                                _activation_slot, _ordered_filter_taps, _sine_polynomial_sram,
                                 emit_activation, emit_activation_dram, prepare_activation,
                                 quantize_filter_dc, sine_squared)
 from bigcodec_device import (channels, clamp, clamp_wide, gather_rows, scale,
@@ -405,20 +405,26 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual(source.numel(), 32660)  # Both signs, including signed zero.
         count = (source.numel() + 63) // 64 * 64
         reference = source.double().sin().square()
-        engine = NativeArithmeticMemoryEngine()
-        engine.sram.fill_(-13.)
-        engine.sram_view(0, count).zero_()
-        engine.sram_view(0, count)[:source.numel()].copy_(source)
-        before = engine.sram.clone()
-        _sine_polynomial_sram(engine, count, 'legacy')
-        output = engine.sram_view(0x10000, count)[:source.numel()].double().clamp(0, 1)
+        slot = _activation_slot()
+        outputs = []
+        for first in range(0, count, slot // 2):
+            take = min(count - first, slot // 2)
+            values = source[first:first + take]
+            engine = NativeArithmeticMemoryEngine()
+            engine.sram.fill_(-13.)
+            engine.sram_view(0, take).zero_()
+            engine.sram_view(0, take)[:values.numel()].copy_(values)
+            before = engine.sram.clone()
+            _sine_polynomial_sram(engine, take, 'legacy')
+            outputs.append(engine.sram_view(slot, take)[:values.numel()].double().clamp(0, 1))
+            writable = torch.zeros(engine.sram.numel(), dtype=torch.bool)
+            for address in (0, slot, udc.URAM_B_BASE + slot):
+                writable[address // 2:address // 2 + take] = True
+            torch.testing.assert_close(engine.sram[~writable], before[~writable], rtol=0, atol=0)
+        output = torch.cat(outputs)
         self.assertTrue(torch.isfinite(output).all())
         torch.testing.assert_close(output[:len(source) // 2], output[len(source) // 2:], rtol=0, atol=0)
         self.assertLess(float((output - reference).abs().max()), .0081)
-        writable = torch.zeros(engine.sram.numel(), dtype=torch.bool)
-        for address in (0, 0x10000, 0x90000):
-            writable[address // 2:address // 2 + count] = True
-        torch.testing.assert_close(engine.sram[~writable], before[~writable], rtol=0, atol=0)
         for invalid_count in (0, 63, 32769, True):
             with self.assertRaisesRegex(ValueError, 'SRAM tile'):
                 _sine_polynomial_sram(NativeArithmeticMemoryEngine(), invalid_count, 'legacy')
@@ -465,7 +471,7 @@ class ActivationTests(unittest.TestCase):
                     engine.generate_instruction_halt(); engine.stop_capture()
                 raw = b''.join(inst.get_bytes() for inst in engine.capture_buffer)
                 self.assertEqual(udc.check_isa_jumps(engine.capture_buffer, 0x98000000, name='Snake polynomial'), [])
-                if mode in (None, 'legacy'):
+                if udc.URAM_ROWS == 4096:
                     self.assertEqual(hashlib.sha256(raw).hexdigest(), legacy_sha256)
                 instructions[mode] = _instruction_types(raw).count(udc.INSTRUCTION_UE_OP)
         before = original.cursor
@@ -496,11 +502,11 @@ class ActivationTests(unittest.TestCase):
         engine.sram.fill_(3.5)
         engine.sram[:4096].copy_(torch.linspace(-4, 4, 4096).bfloat16())
         before = engine.sram.clone()
-        sram_clamp(engine, 0, 0, 4096, scratch_address=0x20000, lo=-1, hi=1)
+        sram_clamp(engine, 0, 0, 4096, scratch_address=0x4000, lo=-1, hi=1)
         torch.testing.assert_close(engine.sram[:4096], before[:4096].clamp(-1, 1), rtol=0, atol=0)
         untouched = torch.ones_like(before, dtype=torch.bool)
         untouched[:4096] = False
-        untouched[0x20000 // 2:0x20000 // 2 + 8192] = False
+        untouched[0x4000 // 2:0x4000 // 2 + 8192] = False
         torch.testing.assert_close(engine.sram[untouched], before[untouched], rtol=0, atol=0)
 
     def test_sram_maximum_and_copy_validate_geometry_and_preserve_finite_bits(self):
@@ -508,10 +514,11 @@ class ActivationTests(unittest.TestCase):
         bits = torch.arange(65536).to(torch.uint16)
         values = bits.view(torch.bfloat16)
         values[~torch.isfinite(values)] = 0
-        engine.sram[:values.numel()].copy_(values)
-        sram_copy(engine, 0, 0x80000, values.numel())
-        torch.testing.assert_close(engine.sram[0x80000 // 2:][:values.numel()].view(torch.uint16),
-                                   values.view(torch.uint16), rtol=0, atol=0)
+        for part in values.split(udc.URAM_NEAR_FULL_ELEMENTS):
+            engine.sram[:part.numel()].copy_(part)
+            sram_copy(engine, 0, udc.URAM_B_BASE, part.numel())
+            torch.testing.assert_close(engine.sram[udc.URAM_B_BASE // 2:][:part.numel()].view(torch.uint16),
+                                       part.view(torch.uint16), rtol=0, atol=0)
         for left, right, destination, count in ((0, 128, 0, 128),
                 (0, 0x80000, 0, 64), (0, 0x10000, 128, 128),
                 (0, 0x10000, 0, 131072), (0, 0x7FF80, 0, 128)):
@@ -535,7 +542,7 @@ class ActivationTests(unittest.TestCase):
                          if (inst.words[0] >> 8) & 15 == udc.INSTRUCTION_UE_OP]
                 self.assertNotIn(udc.UE_MODE.BF16_DOT_PRODUCT, modes)
                 self.assertIn(udc.UE_MODE.MAXPOOL, modes)
-        self.assertLess(counts[1], counts[0] // 2)
+        self.assertLess(counts[1], counts[0] // (2 if udc.URAM_ROWS == 4096 else 1))
 
     def test_clamp_dynamic_rows_keep_values_inplace_and_release_register(self):
         for rows in (1, 127, 128, 800, 4097):
@@ -558,7 +565,7 @@ class ActivationTests(unittest.TestCase):
             with patch.object(udc, "UE_AXI_DATA_WIDTH_BITS", 256), contextlib.redirect_stdout(io.StringIO()):
                 engine.start_capture()
                 clamp(engine, 0xB0000000, 0xB1000000, rows * 64, 0x90000000, 0, 1)
-            self.assertLess(engine.capture_count, 120)
+            self.assertLess(engine.capture_count, 120 if udc.URAM_ROWS == 4096 else 144)
             self.assertEqual(engine._isa_reg_counter, 1)
             self.assertEqual(engine._inst_ptr_counter, 1)
             self.assertEqual(udc.check_isa_jumps(engine.capture_buffer, 0x98000000, name="dynamic clamp"), [])
@@ -707,8 +714,9 @@ class ActivationTests(unittest.TestCase):
         for shape in ((0, 1), (-1, 1), (1, 0), (True, 1), (1., 1), (1,), None):
             with self.assertRaisesRegex(ValueError, 'shape'):
                 activation_scratch_bytes(shape)
-        with self.assertRaisesRegex(ValueError, 'SRAM capacity'):
-            activation_scratch_bytes((1, 4096), filter_accumulation='matrix')
+        self.assertGreater(activation_scratch_bytes((1, 4096), filter_accumulation='matrix'), 0)
+        with self.assertRaisesRegex(ValueError, 'SRAM tile'):
+            activation_scratch_bytes((1, 32769), filter_accumulation='matrix')
 
     def test_matrix_activation_capture_is_one_closed_program_for_each_stage(self):
         for stage in ('up', 'down', 'both'):

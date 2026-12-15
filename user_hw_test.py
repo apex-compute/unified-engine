@@ -170,9 +170,10 @@ from user_dma_core import (
     UE_INT_REG,
     UE_MODE,
     URAM_FULL_ELEMENTS,
+    ue_dot_z_rows,
     URAM_NEAR_FULL_ELEMENTS,
+    URAM_HW_NEAR_FULL_ELEMENTS,
     URAM_HALF_ELEMENTS,
-    URAM_NEAR_FULL_ELEMENTS,
     URAM_SECTION,
     URAM_WRITE_SRC,
     WB_PADDING_ZERO,
@@ -200,6 +201,7 @@ from user_dma_core import (
     UE_STRIDE_CHUNK_MAX_BYTES,
     UE_STRIDE_JUMP_MAX_BYTES,
     URAM_NEAR_FULL_SIZE,
+    URAM_ROWS,
     set_dma_device,
     UnifiedEngine,
     UE_FMAX_CONTEXT_SIZE,
@@ -5427,7 +5429,7 @@ def stride_field_width_test(name: str = "stride_field_widths") -> None:
                 n_unrolled += 1
                 # The unrolled path issues contiguous writes, which have no
                 # field limit — but the chunk must still fit the staging bank.
-                assert p['chunk_bytes'] <= URAM_NEAR_FULL_SIZE, (
+                assert p['chunk_bytes'] <= ue_dot_z_rows() * UE_ROW_BYTES, (
                     f"{name}: C={c} {in_h}x{in_w} {p['kind']}-pass chunk "
                     f"{p['chunk_bytes']} B exceeds the URAM staging budget")
     dims = (f"{len(shapes)} shapes, {n_unrolled} passes need the unrolled path, "
@@ -6329,7 +6331,7 @@ def queued_conv_config_contract_test(name: str = "queued_conv_config_contract") 
     _, _, oc_chunk, tiles = udc.plan_conv2d_layer_tiles(
         c_in=64, oc_count=64, in_h=80, in_w=80,
         kernel_h=3, kernel_w=3, stride_s=1, pad=1,
-        gather=False, wb_uram_addr=2032)
+        gather=False, wb_uram_addr=min(2032, udc.URAM_ROWS // 2))
     tile_h, tile_w = tiles[0][2:4]
     assert oc_chunk * 9 <= udc.SCALE_BRAM_ELEMENTS, (
         f"{name}: channel scale pattern exceeds BRAM capacity")
@@ -6482,11 +6484,13 @@ def conv_maxpool_pytorch_tests() -> None:
     conv2d_pytorch_test("yolo_ct2_1x1", c_in=128, oc_count=16, kernel=1,
                         stride=1, pad=0, in_hw=8, act_max=3, w_max=5)
     # Swin/SwinV2 patch embed: Conv2d(3, 96/128, 4, stride=4) (oc tile of 8).
-    # 32x32 input tile = 1024 map lines (writeback moved to 0x400) and the
-    # launch sits exactly at the 8192-block scale-BRAM cap.
-    conv2d_pytorch_test("swin_patch_4x4s4", c_in=3, oc_count=8, kernel=4,
-                        stride=4, pad=0, in_hw=32, act_max=3, w_max=7,
-                        wb_uram_addr=0x400)
+    # The input map alone fills a quarter bank. Use spatial tiling there.
+    swin = dict(c_in=3, oc_count=8, kernel=4, stride=4, pad=0,
+                in_h=32, in_w=32, act_max=3, w_max=7)
+    if URAM_ROWS <= 32 * 32:
+        conv2d_layer_pytorch_test("swin_patch_4x4s4", **swin)
+    else:
+        conv2d_pytorch_test("swin_patch_4x4s4", **swin, wb_uram_addr=0x400)
     # ViT-H/14 & SmolVLM/SmolVLM2 (SigLIP-style, patch_size=14) patch embed:
     # Conv2d(3, hidden, 14, stride=14) tile; taps = 196 per window.
     conv2d_pytorch_test("vit_patch_14x14s14", c_in=3, oc_count=8, kernel=14,
@@ -6638,7 +6642,7 @@ def matmat_wide_k_test() -> None:
     """
     import user_dma_core
     lanes = user_dma_core.UE_VECTOR_SIZE
-    rows = min(4095, user_dma_core.URAM_NEAR_FULL_ELEMENTS // lanes)
+    rows = user_dma_core.ue_dot_z_rows()
     first_16_column_k = (rows // 32 + 1) * lanes
     last_16_column_k = (rows // 16) * lanes
     rng_state = _capture_rng_state()
@@ -6687,7 +6691,10 @@ def _conv_model_run(args: list, label: str) -> dict:
     cmd = [sys.executable, *[str(a) for a in args]]
     print(f"[{label}] {' '.join(cmd)}", flush=True)
     try:
-        proc = subprocess.run(cmd, cwd=os.path.dirname(_CONV_MODEL_DIR),
+        import engine_config
+        size_code = engine_config.active_sram_size_code()
+        env = dict(os.environ, ANDROMEDA_SRAM_SIZE=engine_config.SRAM_SIZES[size_code])
+        proc = subprocess.run(cmd, cwd=os.path.dirname(_CONV_MODEL_DIR), env=env,
                               capture_output=True, text=True,
                               timeout=_CONV_MODEL_TIMEOUT_S)
     except subprocess.TimeoutExpired as exc:
@@ -6767,6 +6774,8 @@ def conv_model_tests() -> None:
     # Absolute: the model scripts run with cwd=pcie_utils (_conv_model_run), but
     # _conv_model_bin checks the bin from this process, whose cwd is the caller's.
     md = _CONV_MODEL_DIR
+    size_suffix = (f"-sram{user_dma_core.URAM_ROWS}"
+                   if user_dma_core.URAM_ROWS < user_dma_core.engine_config.URAM_HW_ROWS else "")
     failures = []
     rng_state = _capture_rng_state()
     try:
@@ -6789,7 +6798,7 @@ def conv_model_tests() -> None:
                                             ("yolov5n", "people.jpg", "256x256")):
                 # Check the same optimized artifact that both runners consume.
                 # A cached native bin must not suppress its initial compilation.
-                bin_path = f"{md}/{name}/{name}_bin/{name}-andromeda_winograd.bin"
+                bin_path = f"{md}/{name}/{name}_bin/{name}-andromeda_winograd{size_suffix}.bin"
                 _conv_model_bin(bin_path,
                                 [[f"{md}/{name}/{name}_compile.py", "--optimize",
                                   "--output", bin_path]], name)
@@ -6803,10 +6812,11 @@ def conv_model_tests() -> None:
                 check(name, f"{image} {resolution}", ok, detail, cycles=fpga.get("fpga_cycles"))
 
             # U-Net: --compare runs the quantized CPU reference in the same process.
-            _conv_model_bin(f"{md}/unet/unet_bin/unet-andromeda.bin",
-                            [[f"{md}/unet/unet_compile.py", "--download", "--resolution", "256x256"]],
+            unet_bin = f"{md}/unet/unet_bin/unet-andromeda{size_suffix}.bin"
+            _conv_model_bin(unet_bin,
+                            [[f"{md}/unet/unet_compile.py", "--download", "--resolution", "256x256", "--output", unet_bin]],
                             "unet")
-            unet = _conv_model_run([f"{md}/unet/unet_run_from_bin.py", "--image",
+            unet = _conv_model_run([f"{md}/unet/unet_run_from_bin.py", "--bin", unet_bin, "--image",
                                     f"{md}/test_samples/vette.jpg", "--backend", "hardware", *hw,
                                     "--resolution", "256x256", "--compare",
                                     "--output", out("unet_mask.png")], "unet")
@@ -6830,8 +6840,8 @@ def conv_model_tests() -> None:
                                            _CONV_DPDFNET8K_MIN_SNR_DB)):
                 if name not in audio:
                     continue
-                bin_path = f"{md}/{name}/{name}_bin/{bin_name}"
-                _conv_model_bin(bin_path, [[f"{md}/{name}/{name}_compile.py", "--download"]], name)
+                bin_path = f"{md}/{name}/{name}_bin/{bin_name[:-4]}{size_suffix}.bin"
+                _conv_model_bin(bin_path, [[f"{md}/{name}/{name}_compile.py", "--download", "--output", bin_path]], name)
                 fpga = _conv_model_run([f"{md}/{name}/{name}_run_from_bin.py", "--bin", bin_path, *hw,
                                         "--output", out(f"{name}.wav")], name)
                 _conv_model_run([f"{md}/{name}/{name}_run_cpu.py", "--download",
@@ -6841,17 +6851,18 @@ def conv_model_tests() -> None:
                       snr_db=snr, cycles=fpga.get("fpga_cycles_sum"))
 
             if "bigcodec" in audio:
+                bin_path = f"{md}/bigcodec/bigcodec_bin/bigcodec-andromeda{size_suffix}.bin"
                 # BigCodec: tokens vs CPU, and the decoder alone (CPU decode of the FPGA tokens).
                 _conv_model_bin(
-                    f"{md}/bigcodec/bigcodec_bin/bigcodec-andromeda.bin",
+                    bin_path,
                     [[f"{md}/bigcodec/bigcodec_fetch.py"],
                      [f"{md}/bigcodec/bigcodec_compile.py", "--input", _CONV_MODEL_SAMPLE_WAV,
                       "--conv-precision", "bf16", "--lstm-cell-precision", "compensated",
                       "--lstm-tanh-precision", "compensated", "--lstm-fused-gates",
                       "--lstm-math-scope", "decoder", "--center-quantizer-scores",
                       "--compensated-codebook",
-                      "--output", f"{md}/bigcodec/bigcodec_bin/bigcodec-andromeda.bin"]], "bigcodec")
-                fpga = _conv_model_run([f"{md}/bigcodec/bigcodec_run_from_bin.py", *hw,
+                      "--output", bin_path]], "bigcodec")
+                fpga = _conv_model_run([f"{md}/bigcodec/bigcodec_run_from_bin.py", "--bin", bin_path, *hw,
                                         "--output", out("bigcodec.wav")], "bigcodec")
                 _conv_model_run([f"{md}/bigcodec/bigcodec_run_cpu.py", "--input", _CONV_MODEL_SAMPLE_WAV,
                                  "--output", out("bigcodec_cpu.wav"),
@@ -7248,6 +7259,7 @@ def matmat_mul_non_aligned_writeback_test():
     """
     Tests matmat mul non aligned writeback core.
     """
+    import user_dma_core
     ue = UnifiedEngine()
 
     M = 2
@@ -7277,11 +7289,11 @@ def matmat_mul_non_aligned_writeback_test():
                                             fmax_context_addr=0,
                                             vector_sram_start_addr=0x00000 + i * K * 2,
                                             matrix_sram_start_addr=URAM_B_BASE,
-                                            output_sram_wb_addr=(URAM_B_BASE + URAM_B_BASE // 2) + i * N_aligned * 2,
+                                            output_sram_wb_addr=(URAM_B_BASE + user_dma_core.URAM_BANK_BYTES // 2) + i * N_aligned * 2,
                                             K=K,
                                             N=N)
 
-        ue.sram_to_accelerator_memory(sram_address=(URAM_B_BASE + URAM_B_BASE // 2) + i * N_aligned * 2,
+        ue.sram_to_accelerator_memory(sram_address=(URAM_B_BASE + user_dma_core.URAM_BANK_BYTES // 2) + i * N_aligned * 2,
                                     accelerator_dram_address=OUTPUT_DRAM_ADDR + i * N * 2,
                                     element_size=N)
 
@@ -7320,6 +7332,7 @@ def mix_of_broadcast_eltwise_add_eltwise_mul_core_test():
     ue = UnifiedEngine()
 
     dim = 8192
+    input_sram, sum_sram, output_sram = 0, dim * 2, dim * 4
     A_DRAM_ADDR = ue.allocate_tensor_dram(dim * 2)
     OUTPUT_DRAM_ADDR = ue.allocate_tensor_dram(dim * 2)
 
@@ -7329,41 +7342,41 @@ def mix_of_broadcast_eltwise_add_eltwise_mul_core_test():
     ue.start_capture()
 
     ue.accelerator_memory_to_sram(accelerator_dram_address=A_DRAM_ADDR,
-                                  sram_address=0x10000,
+                                  sram_address=input_sram,
                                   element_size=dim)
     # x + a
     ue.broadcast_add(
         scalar=scalar_a,
-        sram_start_addr=0x10000,
-        sram_wb_addr=0x20000,
+        sram_start_addr=input_sram,
+        sram_wb_addr=sum_sram,
         element_size=dim
     )
 
     # x * b
     ue.broadcast_mul(
         scalar=scalar_b,
-        sram_start_addr=0x10000,
+        sram_start_addr=input_sram,
         sram_wb_addr=URAM_B_BASE,
         element_size=dim
     )
 
     # (x + a) + (x * b)
     ue.eltwise_add_core(
-        vector_A_sram_start_addr=0x20000,
+        vector_A_sram_start_addr=sum_sram,
         vector_B_sram_start_addr=URAM_B_BASE,
-        vector_C_sram_wb_addr=0x30000,
+        vector_C_sram_wb_addr=output_sram,
         element_size=dim
     )
 
     # ((x + a) + (x * b)) * (x * b)
     ue.eltwise_mul_core(
-        vector_A_sram_start_addr=0x30000,
+        vector_A_sram_start_addr=output_sram,
         vector_B_sram_start_addr=URAM_B_BASE,
-        vector_C_sram_wb_addr=0x10000,
+        vector_C_sram_wb_addr=input_sram,
         element_size=dim
     )
 
-    ue.sram_to_accelerator_memory(sram_address=0x10000,
+    ue.sram_to_accelerator_memory(sram_address=input_sram,
                                 accelerator_dram_address=OUTPUT_DRAM_ADDR,
                                 element_size=dim)
 
@@ -7576,7 +7589,9 @@ def dram_read_write_speed_test():
     ue.write_captured_instructions_to_dram(program_dram_addr)
     ue.allocate_program_dram(ue.get_capture_instruction_size_bytes())
 
-    x = torch.randn(URAM_NEAR_FULL_ELEMENTS, dtype=torch.bfloat16)
+    # Draw at the physical size and slice, so half_uram_size consumes the same
+    # RNG stream as a full run (see URAM_HW_NEAR_FULL_ELEMENTS).
+    x = torch.randn(URAM_HW_NEAR_FULL_ELEMENTS, dtype=torch.bfloat16)[:URAM_NEAR_FULL_ELEMENTS].contiguous()
     ue.dma_to_accelerator_memory(A_DRAM_ADDR, x)
 
     ue.start_execute_from_dram(program_dram_addr)
@@ -7674,7 +7689,7 @@ def dram_read_write_speed_test_8GB():
     def _speed_once(base_addr, label):
         a_addr = base_addr
         out_addr = base_addr + URAM_NEAR_FULL_ELEMENTS * 2
-        x = torch.randn(URAM_NEAR_FULL_ELEMENTS, dtype=torch.bfloat16)
+        x = torch.randn(URAM_HW_NEAR_FULL_ELEMENTS, dtype=torch.bfloat16)[:URAM_NEAR_FULL_ELEMENTS].contiguous()
 
         # Read: DRAM -> URAM
         ue.start_capture()
@@ -10388,15 +10403,12 @@ def quantized_fp4_test():
 
     ue.start_capture()
 
-    ue.accelerator_memory_to_sram(accelerator_dram_address=A_DRAM_ADDR,
-                                  sram_address=0x00000,
-                                  element_size=N * K)
-
-    ue.start_queue_for_quantize_operation(input_sram_addr=0x00000, output_sram_addr=URAM_B_BASE, data_type=TYPE.IF4, element_size=N * K)
-
-    ue.sram_to_accelerator_memory(sram_address=URAM_B_BASE,
-                                accelerator_dram_address=OUTPUT_DRAM_ADDR,
-                                element_size=N * K // 4)
+    for start in range(0, N * K, URAM_FULL_ELEMENTS):
+        count = min(N * K - start, URAM_FULL_ELEMENTS)
+        ue.accelerator_memory_to_sram(A_DRAM_ADDR + start * 2, 0, count)
+        ue.start_queue_for_quantize_operation(input_sram_addr=0, output_sram_addr=URAM_B_BASE,
+                                              data_type=TYPE.IF4, element_size=count)
+        ue.sram_to_accelerator_memory(URAM_B_BASE, OUTPUT_DRAM_ADDR + start // 2, count // 4)
 
     ue.stop_capture()
     ue.generate_instruction_halt()
@@ -12230,7 +12242,7 @@ def gemma3_multi_core_inference_test(num_engines: int) -> None:
     )
     # HW_INFO identifies the five on-demand DDR4 images. A two-engine run
     # on a larger board retains its existing performance check.
-    shared_ddr4_pair = num_engines == 2 and user_dma_core.HW_INFO_RAW in (
+    shared_ddr4_pair = num_engines == 2 and user_dma_core.hardware_profile_word(user_dma_core.HW_INFO_RAW) in (
         *KU5P_TWO_ENGINE_HW_INFO, 0x84412C00, 0xA4412C00,  # BittWare 256/512
     )
     if not shared_ddr4_pair:
@@ -12924,8 +12936,10 @@ if __name__ == "__main__":
             )
     if not args.single_core_only and engine_count >= 2:
         from tests.multi_engine_memory_test import run_memory_comparison
+        # Each transfer must fit one engine's URAM A (half_uram_size drops 512).
+        mem_sizes_kib = tuple(s for s in (64, 256, 512) if s * 1024 <= URAM_FULL_ELEMENTS * 2)
         for result in run_memory_comparison(
-                num_engines=engine_count, sizes_kib=(64, 256, 512), iterations=32, samples=3):
+                num_engines=engine_count, sizes_kib=mem_sizes_kib, iterations=32, samples=3):
             record_test(
                 f"multi_core_dram_{result['direction']}+{result['layout']}",
                 f"engines={result['engines']}, data_size_kB={result['size_kib']}, "

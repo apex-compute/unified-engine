@@ -30,7 +30,7 @@ class _TimeAddresses:
 
     def _projection_register(self, address):
         offset = address - self.projection
-        if not 0 <= offset < 4 * self.width * 2 or offset % 128:
+        if not 0 <= offset < 4 * self.width * 2 or offset % 8:
             raise ValueError('Invalid LSTM gate projection offset')
         if offset == 0:
             return self.projection_reg
@@ -84,7 +84,7 @@ def emit_lstm(engine, plan, *, projection_fn=None, step_fn=None):
     width = plan.padded_width
     sram_fusion = (width <= lstm.TANH_CHUNK_ELEMENTS
                    and (plan.recurrent_precision == 'if8'
-                        or width * 64 <= udc.URAM_NEAR_FULL_ELEMENTS))
+                        or lstm._recurrent_tile(width) > 0))
     if not sram_fusion:
         raise ValueError('Counted LSTM requires the SRAM recurrent path')
     if plan.sequence < 1:

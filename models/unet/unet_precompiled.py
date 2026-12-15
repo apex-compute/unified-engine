@@ -12,7 +12,7 @@ from pathlib import Path
 
 import torch
 from unet_common import ROOT, udc
-from models.engine_geometry import validate_64_lane_artifact
+from models.engine_geometry import validate_64_lane_artifact, validate_activation_bank_rows
 
 sys.path.insert(0, str(ROOT/'models/yolov5s'))
 import yolov5_precompiled as shared
@@ -150,23 +150,24 @@ def memory_plan(shapes, ops):
     return layouts, scratch
 
 
-def _write_oc32_pixels(engine, *, scratch, source_sram, th, tw,
+def _write_subvector_pixels(engine, *, channels, scratch, source_sram, th, tw,
                        destination, destination_pixel_bytes,
                        destination_row_pixels, row_step=1, col_step=1,
                        channel_offset=0):
-    """AXI512-safe dense OC32 scatter using only contiguous 64-byte writes."""
-    row_bytes = tw * 64
+    """Stage each partial-vector pixel at an aligned SRAM address for writeback."""
+    pixel_bytes = channels * 2
+    row_bytes = tw * pixel_bytes
     engine.sram_to_accelerator_memory(source_sram,scratch,0,
                                       memcpy_length_bytes=th*row_bytes)
     for row in range(th):
         for col in range(tw):
             engine.accelerator_memory_to_sram(
-                scratch+row*row_bytes+col*64,0,0,memcpy_length_bytes=64)
+                scratch+row*row_bytes+col*pixel_bytes,0,0,memcpy_length_bytes=pixel_bytes)
             address = destination + (
                 row*row_step*destination_row_pixels
                 + col*col_step) * destination_pixel_bytes + channel_offset
             engine.sram_to_accelerator_memory(
-                0,address,0,memcpy_length_bytes=64)
+                0,address,0,memcpy_length_bytes=pixel_bytes)
 
 
 def _scatter_phase_tile(engine, destination, tile, oc0, oc_chunk,
@@ -176,8 +177,8 @@ def _scatter_phase_tile(engine, destination, tile, oc0, oc_chunk,
     source_row_bytes = tw*oc_chunk*2
     base = destination.address + (
         ((2*oy+phase//2)*destination.width+2*ox+phase%2)*pixel_bytes)
-    if oc_chunk == 32:
-        _write_oc32_pixels(engine,scratch=scratch,
+    if oc_chunk < udc.UE_VECTOR_SIZE:
+        _write_subvector_pixels(engine,channels=oc_chunk,scratch=scratch,
             source_sram=shared._WB_SRAM_ADDRESS,th=th,tw=tw,
             destination=base,destination_pixel_bytes=pixel_bytes,
             destination_row_pixels=destination.width,row_step=2,col_step=2,
@@ -192,7 +193,7 @@ def _scatter_phase_tile(engine, destination, tile, oc0, oc_chunk,
 
 
 def emit_conv(engine, plan, zero, scratch, relu, phase_target=None, select=None):
-    """``scratch`` is the OC32 spill buffer of the emitting engine (per engine);
+    """``scratch`` is the partial-vector spill buffer of the emitting engine (per engine);
     ``select(chunk_index, tile_index)`` keeps one engine's share (None = all)."""
     mode,a,b = udc._conv_fused_lalu(relu,False,False)
     src,dst = plan['source'],plan['destination']
@@ -220,15 +221,13 @@ def emit_conv(engine, plan, zero, scratch, relu, phase_target=None, select=None)
                     destination,phase,channel_offset = phase_target
                     _scatter_phase_tile(engine,destination,tile,chunk['oc0'],
                                         plan['oc_chunk'],phase,channel_offset,scratch)
-                elif plan['oc_chunk'] != 32:
+                elif plan['oc_chunk'] >= udc.UE_VECTOR_SIZE:
                     shared._scatter_conv_tile(engine,dst,tile,chunk['oc0'],plan['oc_chunk'])
                 else:
-                    # Dense OC32 pixels occupy half a 128-byte SRAM line.
-                    # A multi-chunk 64-byte strided write was incorrect on
-                    # AXI512 hardware. Spill once, then stage each 64-byte
-                    # pixel at SRAM line 0 and use a contiguous write instead.
+                    # Strided output cannot start on an interior SRAM lane.
+                    # Stage each packed pixel at row zero before writing it.
                     oy,ox = tile[:2]
-                    _write_oc32_pixels(engine,scratch=scratch,
+                    _write_subvector_pixels(engine,channels=plan['oc_chunk'],scratch=scratch,
                         source_sram=shared._WB_SRAM_ADDRESS,th=th,tw=tw,
                         destination=dst.address+(oy*dst.width+ox)*dst.physical_channels*2,
                         destination_pixel_bytes=dst.physical_channels*2,
@@ -355,7 +354,7 @@ def compile_hardware(layers, height, width, router=False, engines=1):
         udc.UE_AXI_DATA_WIDTH_BITS = previous
 
 
-# Per-worker OC32 spill buffer (the primary keeps the plan's own scratch).
+# Per-worker partial-vector spill buffer (the primary keeps the plan's own scratch).
 WORKER_SPILL = 1 << 20
 
 
@@ -364,9 +363,9 @@ def _shard_conv(group, plan, zero, scratch, relu, phase_target):
         emit_conv(group.primary,plan,zero,scratch,relu,phase_target)
         return
     if plan['oc_chunk'] % 64:
-        spill = max(int(t[2])*int(t[3]) for t in plan['tiles'])*64
+        spill = max(int(t[2])*int(t[3]) for t in plan['tiles'])*plan['oc_chunk']*2
         if spill > WORKER_SPILL:
-            raise RuntimeError('U-Net OC32 tile spill exceeds the worker spill buffer')
+            raise RuntimeError('U-Net partial-vector tile spill exceeds the worker spill buffer')
     shared.shard_conv(group,plan,lambda engine,index,select: emit_conv(
         engine,plan,zero,group.scratch(index,scratch),relu,phase_target,select))
 
@@ -428,7 +427,7 @@ def _compile(layers,height,width,engines=1):
         # IF8 stores one [oc][tap] pattern; hardware replays it from bank Z.
         plans[op['name']] = shared._prepare_conv_plan(op,weight,layouts[op['inputs'][0]],
             shared._layout_for_conv(shapes[op['output']]) if op['output'] in padded else layouts[op['output']],
-            image,allow_half_vector_output=True)
+            image,min_oc_chunk=8)
         if op['output'] in padded:
             plans[op['name']]['destination'] = view(op['output'])
     base = image.align(64)
@@ -468,7 +467,7 @@ def _compile(layers,height,width,engines=1):
     engine.stop_capture()
     program = b''.join(inst.get_bytes() for inst in engine.capture_buffer)
     image.write(base,program)
-    hardware = dict(resolution=[width,height],model_base=shared.MODEL_BASE,
+    hardware = dict(activation_bank_rows=udc.URAM_ROWS, resolution=[width,height],model_base=shared.MODEL_BASE,
         model_image=shared._bytes_tensor(image.data),program_address=base,
         program_offset=base-shared.MODEL_BASE,program_size=len(program),
         model_sha256=hashlib.sha256(image.data).hexdigest(),
@@ -528,6 +527,7 @@ def validate(layers, hardware):
 class WholeGraphBackend:
     def __init__(self,engine,hardware,timeout=300,trace_directory=None):
         validate_64_lane_artifact(hardware, model='U-Net')
+        validate_activation_bank_rows(hardware, udc.URAM_ROWS, model="U-Net")
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError('timeout must be finite and positive')
         self.ue,self.hw,self.timeout = engine,hardware,timeout
