@@ -1355,7 +1355,8 @@ def main():
 
     t0 = time.perf_counter()
     ue = ACT_UnifiedEngine(num_engines=args.engines, conv_router=args.conv_router)
-    ue.software_reset()
+    # weights are already in DRAM: the reset's DRAM self-test would overwrite the first 16 KB of them
+    ue.software_reset(run_dram_self_test=False)
     if ue.sched is not None:
         ue.sched.preclear_flags()
     t1 = time.perf_counter()
