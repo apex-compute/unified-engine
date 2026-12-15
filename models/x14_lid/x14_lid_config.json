@@ -1,0 +1,30 @@
+{
+  "model": {
+    "name": "x14 lid policy (compressed SmolVLA: 8-layer vision, 10-layer LM, 10-layer action expert)",
+    "note": "Architecture numbers are read from the package's own config.json; nothing here repeats them."
+  },
+  "paths": {
+    "package_dir": "~/x14_lid",
+    "weights": "model.safetensors",
+    "golden": "golden.safetensors",
+    "stats": "normalization_stats.json",
+    "package_config": "config.json"
+  },
+  "dram_layout": {
+    "params_dram_base": "0x00000000",
+    "tensor_dram_base": "0x40000000",
+    "program_dram_base": "0x80000000",
+    "worker_arena_base": "0x90000000",
+    "worker_arena_stride": "0x08000000",
+    "worker_tensor_offset": "0x01000000",
+    "worker_program_offset": "0x04000000"
+  },
+  "hw_notes": {
+    "weights": "bf16 everywhere (16-bit bring-up); the 49280-row token table stays on the host, only the 5 prompt rows are used",
+    "expert_hidden": "720 is not a 64-multiple: every expert tensor is zero-padded to 768 lanes; RMSNorm weights carry sqrt(720/768)",
+    "state_action": "32 -> 64 lanes (zero columns)",
+    "time_embedding": "constant per flow step: its half of action_time_mlp_in is folded into a per-step bias on the host",
+    "attention_pad": "key rows are padded to 64 / 128 with zero rows and -inf bias columns; query rows are never padded",
+    "gelu": "the vision MLP uses the device's x*sigmoid(1.702x); compare against the reference with hw_gelu=True"
+  }
+}
