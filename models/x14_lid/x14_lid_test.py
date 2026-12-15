@@ -57,7 +57,9 @@ _SILENT_MODE = False
 
 
 def quiet_print(*args, **kwargs):
-    if _SILENT_MODE:
+    """Drop the kernels' per-op chatter while compiling. Only stdout: Python 3.13 prints uncaught
+    tracebacks through print(file=sys.stderr), and silencing those hides every error."""
+    if _SILENT_MODE and kwargs.get("file") in (None, sys.stdout):
         return
     _original_print(*args, **kwargs)
 
