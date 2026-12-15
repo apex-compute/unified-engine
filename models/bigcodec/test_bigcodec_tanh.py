@@ -6,6 +6,8 @@ import unittest
 
 import torch
 
+from bigcodec_lstm import _arithmetic_slot, _arithmetic_slot_bytes, _operand_mirror
+
 from bigcodec_tanh import compensated_tanh_sram
 from bigcodec_lstm import _tanh_sram, udc
 from bigcodec_device import shared
@@ -65,7 +67,7 @@ class CompensatedTanhTest(unittest.TestCase):
                 self.assertTrue(torch.equal(actual, -actual.flip(0)))
                 preserved = torch.ones_like(engine.sram, dtype=torch.bool)
                 for start, end in ((output, output + count * 2),
-                                   (0x10000, 0x66000), (0xF0000, 0xF2000)):
+                                   (0x10000, _arithmetic_slot(43)), (_operand_mirror(), _operand_mirror() + _arithmetic_slot_bytes())):
                     preserved[start // 2:end // 2] = False
                 self.assertTrue(torch.equal(engine.sram[preserved], before[preserved]))
                 self.assertEqual(engine.dma_calls, [])

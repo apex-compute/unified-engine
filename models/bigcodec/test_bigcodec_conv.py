@@ -47,7 +47,7 @@ class MemoryEngine:
         sr = destination if read else source
         if sr % 128:
             raise AssertionError(f"unaligned SRAM {sr:#x}")
-        assert sr % 0x80000 + size <= conv.udc.URAM_NEAR_FULL_SIZE
+        assert sr % conv.udc.URAM_B_BASE + size <= conv.udc.URAM_BANK_BYTES
         if not chunk:
             chunk = size
             jump = size
@@ -210,7 +210,7 @@ class ConvTests(unittest.TestCase):
         plan = conv.prepare_conv1d("deep", weight, **self.args((3, 768)), padding=3)
         self.assertEqual(len(plan["subplans"]), 12)
         for subplan in plan["subplans"]:
-            self.assertEqual(subplan["oc_chunk"], 64)
+            self.assertEqual(subplan["oc_chunk"], min(64, conv.udc.URAM_ROWS // 64))
             self.assertEqual(sum(tile[2] * tile[3] for tile in subplan['tiles']), 3)
             self.assertGreater(subplan['tiles'][0][3], 1)
         # One int8 copy of each weight plus scale bytes/alignment, never the

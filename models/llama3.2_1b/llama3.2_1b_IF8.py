@@ -57,6 +57,7 @@ from models.engine_geometry import fixed_64_lane_driver
 user_dma_core = fixed_64_lane_driver(model='Llama3.2')
 from user_dma_core import DMA_DEVICE_H2C, TYPE, UE_MODE, UE_FMAX_CONTEXT_SIZE, UE_VECTOR_SIZE, URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS, set_dma_device, ue_35bit_addr_shifter, INSTRUCTION_SIZE_BYTES
 from user_dma_core import UnifiedEngine
+import user_dma_core as _udc  # Read the active bank size at compile time.
 # Canonical HW-aligned codec shared across all model templates. IF8 performs
 # per-block MixMSE selection between INT8 and FP8 E4M3; the bf16 scale sign
 # selects the matching hardware codebook.
@@ -856,7 +857,7 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
                     read_base=self.LAYER0_K_DRAM + kv_h * half_ahd * bpe,
                     read_stride_bytes=hd * bpe,
                     write_specs=[(k_cache_base, ahd * bpe)],
-                    sram_byte_addr=0x10000,
+                    sram_byte_addr=0,
                     element_count=half_ahd,
                     gpr_seq_len=self.gpr_seq_len,
                     template_seq_len=seq_len,
@@ -865,7 +866,7 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
                     read_base=self.LAYER0_K_DRAM + (hd // 2 + kv_h * half_ahd) * bpe,
                     read_stride_bytes=hd * bpe,
                     write_specs=[(k_cache_base + half_ahd * bpe, ahd * bpe)],
-                    sram_byte_addr=0x10080,
+                    sram_byte_addr=UE_VECTOR_SIZE * 2,
                     element_count=half_ahd,
                     gpr_seq_len=self.gpr_seq_len,
                     template_seq_len=seq_len,
@@ -876,7 +877,7 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
                     read_base=self.LAYER0_V_PROJ_TEMP + kv_h * ahd * bpe,
                     read_stride_bytes=nkvh * ahd * bpe,
                     write_specs=[(v_cache_base, ahd * bpe)],
-                    sram_byte_addr=0x20000,
+                    sram_byte_addr=0,
                     element_count=ahd,
                     gpr_seq_len=self.gpr_seq_len,
                     template_seq_len=seq_len,
@@ -899,7 +900,7 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
                         read_base=q_lo_base,
                         read_stride_bytes=total_q_dim * bpe,
                         write_specs=[(self.LAYER0_FLASH_Q_DRAM, ahd * bpe)],
-                        sram_byte_addr=0x30000,
+                        sram_byte_addr=0,
                         element_count=half_ahd,
                         gpr_seq_len=self.gpr_seq_len,
                         template_seq_len=seq_len,
@@ -908,7 +909,7 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
                         read_base=q_hi_base,
                         read_stride_bytes=total_q_dim * bpe,
                         write_specs=[(self.LAYER0_FLASH_Q_DRAM + half_ahd * bpe, ahd * bpe)],
-                        sram_byte_addr=0x30080,
+                        sram_byte_addr=UE_VECTOR_SIZE * 2,
                         element_count=half_ahd,
                         gpr_seq_len=self.gpr_seq_len,
                         template_seq_len=seq_len,
@@ -943,7 +944,7 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
                         read_base=self.LAYER0_FLASH_OUT_HEAD_DRAM,
                         read_stride_bytes=ahd * bpe,
                         write_specs=[(self.LAYER0_FLASH_OUTPUT_DRAM + head_pos, total_q_dim * bpe)],
-                        sram_byte_addr=0x40000,
+                        sram_byte_addr=_udc.URAM_BANK_BYTES // 2,  # 0x40000 on a full bank
                         element_count=ahd,
                         gpr_seq_len=self.gpr_seq_len,
                         template_seq_len=seq_len,
@@ -1134,26 +1135,26 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
                                     + kv_h * self.MAX_CONTEXT_SIZE * ahd * bpe)
 
                     # Scatter K_h_roped (64-dim) → KV cache at decode position
-                    # lo→SRAM 0x10000, hi→SRAM 0x10080 (128-byte aligned slots)
+                    # Use the first two SRAM rows for the low and high halves.
                     self.accelerator_memory_to_sram(
-                        self.LAYER0_K_DRAM + kv_h * half_ahd * bpe, 0x10000, half_ahd)
+                        self.LAYER0_K_DRAM + kv_h * half_ahd * bpe, 0, half_ahd)
                     self.accelerator_memory_to_sram(
                         self.LAYER0_K_DRAM + (hd // 2 + kv_h * half_ahd) * bpe,
-                        0x10080, half_ahd)
+                        UE_VECTOR_SIZE * 2, half_ahd)
                     self.generate_instruction_add_imm(
                         self.V_CACHE_SIZE_REG, ue_35bit_addr_shifter(k_cache_base), self.TMP_REG)
-                    self.sram_to_accelerator_memory(0x10000, 0, half_ahd, general_reg_src=self.TMP_REG)
+                    self.sram_to_accelerator_memory(0, 0, half_ahd, general_reg_src=self.TMP_REG)
                     self.generate_instruction_add_imm(
                         self.V_CACHE_SIZE_REG, ue_35bit_addr_shifter(k_cache_base + half_ahd * bpe), self.TMP_REG)
-                    self.sram_to_accelerator_memory(0x10080, 0, half_ahd, general_reg_src=self.TMP_REG)
+                    self.sram_to_accelerator_memory(UE_VECTOR_SIZE * 2, 0, half_ahd, general_reg_src=self.TMP_REG)
 
                     # Scatter V_h (64-dim, standard layout) → V cache at decode position
                     # v_proj output at LAYER0_FLASH_V_DRAM: [V_KV0(64)..V_KV7(64)] = 512-dim
                     self.accelerator_memory_to_sram(
-                        self.LAYER0_FLASH_V_DRAM + kv_h * ahd * bpe, 0x20000, ahd)
+                        self.LAYER0_FLASH_V_DRAM + kv_h * ahd * bpe, 0, ahd)
                     self.generate_instruction_add_imm(
                         self.V_CACHE_SIZE_REG, ue_35bit_addr_shifter(v_cache_base), self.TMP_REG)
-                    self.sram_to_accelerator_memory(0x20000, 0, ahd, general_reg_src=self.TMP_REG)
+                    self.sram_to_accelerator_memory(0, 0, ahd, general_reg_src=self.TMP_REG)
 
                     # Scatter Q_h_q (64-dim) from [lo|hi] Q_DRAM → FLASH_Q base (no kv_h offset)
                     # KV head kv_h → Q group g = kv_h//2; sub_idx = (kv_h%2)*qpkv + q
@@ -1164,12 +1165,12 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
                         sub_idx = local_kv * qpkv + q
                         flash_q_addr = self.LAYER0_FLASH_Q_DRAM + q * ahd * bpe
                         self.accelerator_memory_to_sram(
-                            q_g_addr + sub_idx * half_ahd * bpe, 0x30000, half_ahd)
+                            q_g_addr + sub_idx * half_ahd * bpe, 0, half_ahd)
                         self.accelerator_memory_to_sram(
                             q_g_addr + (hd // 2 + sub_idx * half_ahd) * bpe,
-                            0x30080, half_ahd)
-                        self.sram_to_accelerator_memory(0x30000, flash_q_addr, half_ahd)
-                        self.sram_to_accelerator_memory(0x30080, flash_q_addr + half_ahd * bpe, half_ahd)
+                            UE_VECTOR_SIZE * 2, half_ahd)
+                        self.sram_to_accelerator_memory(0, flash_q_addr, half_ahd)
+                        self.sram_to_accelerator_memory(UE_VECTOR_SIZE * 2, flash_q_addr + half_ahd * bpe, half_ahd)
                     # Each head's K/V cache is already laid out as
                     # [MAX_CONTEXT_SIZE, actual_head_dim]. Pass its base straight
                     # to the read-only attention core; staging the aligned prefix
@@ -1198,10 +1199,10 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
                     SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_ATTN_PROJ_SCALE + layer_off, data_type=TYPE.IF8, is_B_quantized=True)
 
                 # LLaMA: no post-attention norm; residual directly on o_proj output
-                self.accelerator_memory_to_sram(accelerator_dram_address=layer_input_addr, sram_address=0x10000, element_size=self.vector_length)
+                self.accelerator_memory_to_sram(accelerator_dram_address=layer_input_addr, sram_address=0, element_size=self.vector_length)
                 self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, sram_address=0x90000, element_size=self.vector_length)
-                self.eltwise_add_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.vector_length)
-                self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, element_size=self.vector_length)
+                self.eltwise_add_core(vector_A_sram_start_addr=0, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0, element_size=self.vector_length)
+                self.sram_to_accelerator_memory(sram_address=0, accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, element_size=self.vector_length)
                 if profile:
                     _checkpoint(f"L{layer_idx}_o_proj_residual")
 
@@ -1218,10 +1219,10 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
                     A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_UP_DRAM,
                     SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_SCALE + layer_off, data_type=TYPE.IF8, is_B_quantized=True)
 
-                self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_GATE_DRAM, sram_address=0x10000, element_size=self.mlp_elements)
+                self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_GATE_DRAM, sram_address=0, element_size=self.mlp_elements)
                 self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_UP_DRAM, sram_address=0x90000, element_size=self.mlp_elements)
-                self.eltwise_mul_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.mlp_elements)
-                self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_MLP_MULT_DRAM, element_size=self.mlp_elements)
+                self.eltwise_mul_core(vector_A_sram_start_addr=0, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0, element_size=self.mlp_elements)
+                self.sram_to_accelerator_memory(sram_address=0, accelerator_dram_address=self.LAYER0_MLP_MULT_DRAM, element_size=self.mlp_elements)
                 if profile:
                     _checkpoint(f"L{layer_idx}_mlp_gateup_mul")
 
@@ -1230,10 +1231,10 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
                     SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_SCALE + layer_off, data_type=TYPE.IF8, is_B_quantized=True)
 
                 # LLaMA: no post-FFN norm; residual directly on down_proj output
-                self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, sram_address=0x10000, element_size=self.vector_length)
+                self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, sram_address=0, element_size=self.vector_length)
                 self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_DOWN_DRAM, sram_address=0x90000, element_size=self.vector_length)
-                self.eltwise_add_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.vector_length)
-                self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, element_size=self.vector_length)
+                self.eltwise_add_core(vector_A_sram_start_addr=0, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0, element_size=self.vector_length)
+                self.sram_to_accelerator_memory(sram_address=0, accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, element_size=self.vector_length)
                 if profile:
                     _checkpoint(f"L{layer_idx}_mlp_down_residual")
 
@@ -1293,6 +1294,7 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
         _pf = self.prefill_seq or tuple(self._cfg["default_prefill_tokens"])
         digest.update(
             f"layers={layer_size};decode_kernel={self.decode_kernel};"
+            f"activation_bank_rows={user_dma_core.URAM_ROWS};"
             f"prefill_kernel={self.prefill_kernel};"
             f"penalty={getattr(self, 'fpga_penalty', False)};"
             f"prefill_len={len(_pf) - 1}".encode())

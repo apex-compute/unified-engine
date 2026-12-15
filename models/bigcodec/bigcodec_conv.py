@@ -221,7 +221,7 @@ def _prepare_subplans(name, weight, bias, *, source, output_length,
                      "pad": 0, "dilation": dilation, "activate": False}
         plan = shared._prepare_conv_plan(
             operation, encoded, source, target, image,
-            allow_half_vector_output=True)
+            min_oc_chunk=8)
         plan["channel_offset"] = start
         plans.append(plan)
     return plans
@@ -349,8 +349,8 @@ def prepare_conv_transpose1d(name, weight, bias=None, *, input_shape,
 
 
 def scatter_scratch_bytes(subplans):
-    return max((max(t[2] * t[3] for t in p["tiles"]) * 64
-                for p in subplans if p["oc_chunk"] == 32), default=0)
+    return max((max(t[2] * t[3] for t in p["tiles"]) * p["oc_chunk"] * 2
+                for p in subplans if p["oc_chunk"] < 64), default=0)
 
 
 def _copy(engine, source, destination, size):
@@ -423,7 +423,7 @@ def _emit_subplans(engine, plans, *, output_shape, output_address, phase,
     """``select(plan_index, tile_index)`` keeps a subset of tiles (multi-engine).
 
     ``None`` emits every tile, exactly as before. A selection must keep or drop
-    a tile for every chunk of its plan, so both OC32 halves of an output line
+    a tile for every chunk of its plan, so all channel groups of an output line
     come from the same engine.
     """
     pixel_bytes = packed_bytes((1, output_shape[1]))
@@ -454,16 +454,17 @@ def _emit_subplans(engine, plans, *, output_shape, output_address, phase,
                         gather=plan["use_gather"], c_in=plan["convolution_c"],
                         weight_reuse=True)
                     destination = output_address + (output_step * tile[1] + phase) * pixel_bytes + oc * 2
-                    if plan["oc_chunk"] == 32:
-                        # SRAM addresses are128-byte aligned. Spill a packed
-                        # OC32 tile, then reload each64-byte pixel at line0.
+                    if plan["oc_chunk"] < 64:
+                        # Sub-row outputs share SRAM lines. Reload one pixel at
+                        # lane zero before placing it in the packed DRAM map.
+                        chunk_bytes = plan["oc_chunk"] * 2
                         engine.sram_to_accelerator_memory(shared._WB_SRAM_ADDRESS, scratch_address, 0,
-                                                          memcpy_length_bytes=tw * 64)
+                                                          memcpy_length_bytes=tw * chunk_bytes)
                         for column in range(tw):
-                            engine.accelerator_memory_to_sram(scratch_address + column * 64, 0, 0,
-                                                              memcpy_length_bytes=64)
+                            engine.accelerator_memory_to_sram(scratch_address + column * chunk_bytes, 0, 0,
+                                                              memcpy_length_bytes=chunk_bytes)
                             engine.sram_to_accelerator_memory(0, destination + column * output_step * pixel_bytes,
-                                                              0, memcpy_length_bytes=64)
+                                                              0, memcpy_length_bytes=chunk_bytes)
                     else:
                         shared._copy_contiguous_or_strided_write(
                             engine, sram=shared._WB_SRAM_ADDRESS, destination=destination,

@@ -235,7 +235,7 @@ def run_memory_comparison(num_engines=None, sizes_kib=(64, 256, 512), iterations
     """Single-engine baselines followed by equal-work private/split comparisons."""
     if core.HW_INFO_RAW is None:
         core.configure_clock_from_hardware()
-    if not core.QUEUE_MODE_ENABLED:
+    if not decode_hardware_info(core.HW_INFO_RAW).queue_mode:
         raise RuntimeError("memory comparison requires the queued instruction engine")
     count = core.ANDROMEDA_CORE_COUNT if num_engines is None else num_engines
     # Keep this a bounded microbenchmark, well below the HALT deadline and

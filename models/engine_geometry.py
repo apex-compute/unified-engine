@@ -45,3 +45,11 @@ def validate_64_lane_artifact(hardware: dict, *, model: str,
     lanes = hardware.get("vector_size", LEGACY_VECTOR_SIZE)
     if type(lanes) is not int or lanes != LEGACY_VECTOR_SIZE:
         raise error_type(f"{model} bin must target 64 lanes, got {lanes!r}")
+
+
+def validate_activation_bank_rows(hardware: dict, live_rows: int, *, model: str) -> None:
+    """Programs predating the depth field used the full 4096-row address space."""
+    compiled_rows = hardware.get("activation_bank_rows", 4096)
+    if type(compiled_rows) is not int or compiled_rows != live_rows:
+        raise RuntimeError(f"{model} program targets {compiled_rows} activation SRAM rows per bank. "
+                           f"Recompile for the device's {live_rows} rows.")

@@ -535,6 +535,9 @@ class BonsaiModel:
             raise MemoryError('decoder kernel constants exceed reserved memory')
         compiled = {'program': raw, 'program_address': base, 'patches': patches, 'output_mode': output_mode,
                     'memory': self.plan, 'hardware': {'axi_width': self.axi_width, 'vector_size': LANES}}
+        size_code = core.engine_config.active_sram_size_code()
+        if size_code:
+            compiled['hardware']['sram_size_code'] = size_code
         if self.workers:
             compiled['engines'] = self._worker_manifest(worker_addresses, worker_patches, output_mode)
         return compiled

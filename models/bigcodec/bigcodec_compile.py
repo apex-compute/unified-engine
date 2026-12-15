@@ -250,7 +250,7 @@ def emit_waveform_tanh(engine, source, destination, rows, identity_address,
         zero(engine, destination + low * 128, (high - low) * 128, zero_address)
     engine.accelerator_memory_to_sram(identity_address, 0x80000, 64 * 64)
     # _tanh_sram uses B[0x80000:0x82000] and B[0x90000:0x96000].
-    mask_sram = 0xB0000
+    mask_sram = udc.URAM_B_BASE + 0x18000
     engine.accelerator_memory_to_sram(mask_address, mask_sram, TANH_CHUNK_ELEMENTS)
     for first in tiles:
         take = min(WAVEFORM_TILE_ROWS, rows - first)
@@ -882,6 +882,7 @@ def _compile_models(encoder, decoder, *, samples: int, conv_precision="if8",
     paired_operations = [op.name for op in graph.operations
                          if op.op == "lstm" and op.plan.paired_sigmoid]
     hardware = {
+        "activation_bank_rows": udc.URAM_ROWS,
         "memory_layout": layout.name,
         "model_base": layout.model_base, "model_limit": layout.model_limit,
         "model_image": model_image,
@@ -920,9 +921,8 @@ def _compile_models(encoder, decoder, *, samples: int, conv_precision="if8",
             "lstm_recurrent_weights": {
                 "encoder": "BF16" if lstm_precision == "bf16" else "IF8-INT",
                 "decoder": "IF8-INT" if lstm_precision == "if8" else "BF16"}},
-        "convolution_tiling": ({"target_weight_stream_bytes_per_64_outputs": CONV_STREAM_BUDGET_PER_64_OUTPUTS,
-            "maximum_reuse_pixels": CONV_MAX_REUSE_PIXELS,
-            "minimum_one_pixel_even_when_weights_exceed_target": True} if conv_precision == "if8"
+        "convolution_tiling": ({"method": "IF8 convolution with SRAM-bounded channel and spatial tiles",
+            "maximum_channels_per_subplan": 64, "activation_bank_bytes": udc.URAM_BANK_BYTES} if conv_precision == "if8"
             else {"method": "SRAM overlapping windows with dilation residue tiling and BF16 matrix multiplication",
                   "maximum_output_rows_per_tile": 1024}),
         "execution_optimizations": {
@@ -935,7 +935,7 @@ def _compile_models(encoder, decoder, *, samples: int, conv_precision="if8",
                 "timestep_program": "Counted device loop for SRAM recurrence; unrolled DRAM fallback",
                 "paired_sigmoid_operations": paired_operations,
             },
-            "quantizer": "SRAM comparison masks and first seven tournament rounds",
+            "quantizer": "SRAM comparison masks and resident tournament rounds when they fit",
             "waveform_tanh": "SRAM Pade evaluation with full 128-byte sample rows and explicit zero padding",
         },
         "approximation": {"snake_argument_clamp": SNAKE_ARGUMENT_LIMIT,

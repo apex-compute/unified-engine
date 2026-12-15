@@ -12,7 +12,6 @@ import struct
 import torch
 
 
-UE_TENSOR_FORMATS_ADDR = 0xB4
 
 
 class StorageFormat(IntEnum):
