@@ -16,9 +16,7 @@ import os
 import sys
 import random
 from typing import Optional
-from re import S
 import time
-import threading
 
 
 from andromeda_hw_info import INT2_VECTOR_SIZE, LEGACY_VECTOR_SIZE
@@ -147,7 +145,6 @@ from user_dma_core import (
     ALU_MODE_SET,
     DMA_DEVICE_C2H,
     DMA_DEVICE_H2C,
-    DMA_DEVICE_USER,
     CONV_GEOMETRY_LIVE_CSR,
     CONV_GEOMETRY_QUEUE_CONFIG,
     INSTRUCTION_CONFIG,
@@ -166,7 +163,6 @@ from user_dma_core import (
     PBI_MODE_REG,
     REGFILE_R1_LOOP,
     TYPE,
-    UE_MODE,
     UE_INT_REG,
     UE_MODE,
     URAM_FULL_ELEMENTS,
@@ -175,8 +171,6 @@ from user_dma_core import (
     URAM_HW_NEAR_FULL_ELEMENTS,
     URAM_HALF_ELEMENTS,
     URAM_SECTION,
-    URAM_WRITE_SRC,
-    WB_PADDING_ZERO,
     calculate_snr,
     conv2d_pack_activation_map,
     conv2d_pack_weight_stream,
@@ -575,7 +569,6 @@ def matmat_mul_two_engine_flag_check_test(
     Shard A along the M dimension and run the two halves on engine0/engine1
     in parallel, both multiplied by the same B.
     """
-    import user_dma_core
 
     assert M % 2 == 0, f"M must be even for two-engine sharding, got {M}"
     M_three_fourth = M * 3 // 4
@@ -677,12 +670,11 @@ def matmat_mul_multi_engine_flag_check_test(M: int, K: int, N: int, num_engines:
     shared_read=True: every engine DMA-reads the SAME DRAM buffer (engine 0's),
     stressing concurrent reads to a single memory location.
     """
-    import user_dma_core
 
     ues, _dram_bases = _make_multi_engine_ues(num_engines)
 
     a_addrs = []
-    for i, ue in enumerate(ues):
+    for _i, ue in enumerate(ues):
         # ue.software_reset()
         a_addrs.append(ue.allocate_tensor_dram(1 * 1024 * 1024))
     if shared_read:
@@ -1158,16 +1150,6 @@ def matmat_mul_multi_cores_unified_test(
             f"silu_enable={silu_enable}, sigmoid_enable={sigmoid_enable}, dynamic={dynamic}"
         )
 
-        trace_suffix = (
-            f"{K}_{N}_{'softmax_enabled' if softmax_enable else 'softmax_disabled'}_"
-            f"{'gelu_enabled' if gelu_enable else 'gelu_disabled'}_"
-            f"{'silu_enabled' if silu_enable else 'silu_disabled'}_"
-            f"{'sigmoid_enabled' if sigmoid_enable else 'sigmoid_disabled'}"
-        )
-        # for i, ue in enumerate(ues):
-        #     generate_trace(
-        #         ue, f"matmat_mul_multi_cores_trace_engine{i}_{m_shards[i]}_{trace_suffix}.csv")
-
         output = torch.cat([
             ue.dma_from_accelerator_memory(out_addr, (m_engine, N))
             for ue, out_addr, m_engine in zip(ues, out_addrs, m_shards)
@@ -1261,7 +1243,7 @@ def matmat_mul_multi_cores_unified_test(
         return latency_us, flop_rate_gflops, snr_combined
 
     for M, K, N in runtime_list:
-        assert M >= num_engines, \
+        assert num_engines <= M, \
             f"M must be at least num_engines for multi-core execution, got M={M}, num_engines={num_engines}"
         assert K % UE_VECTOR_SIZE == 0 and N % UE_VECTOR_SIZE == 0, \
             "runtime K and N must be multiples of 64"
@@ -1527,9 +1509,9 @@ def quantized_matmat_mul_multi_cores_test(runtime_list=None, num_engines: int = 
                         gflops=gflops)
             _CURRENT_PAIR_ID = None
 
-    print(f"\n=== quantized_matmat_mul_multi_cores_test summary "
-          f"(private per-core weights, N-sharded; speedup vs 1-core FPGA time; "
-          f"%peak vs each leg's own engine-count peak) ===")
+    print("\n=== quantized_matmat_mul_multi_cores_test summary "
+          "(private per-core weights, N-sharded; speedup vs 1-core FPGA time; "
+          "%peak vs each leg's own engine-count peak) ===")
     header = (f"{'shape (MxKxN)':<20}{'leg':<24}{'eng':>5}"
               f"{'latency(us)':>14}{'GFLOPS':>12}{'%peak':>9}"
               f"{'SNR(dB)':>10}{'speedup':>10}")
@@ -1786,7 +1768,7 @@ def matmat_mul_unified_test(
         if log_enable:                 flops += m * n * 2
         return flops
 
-    for (mm, kk, nn) in runtime_list:
+    for (_mm, kk, nn) in runtime_list:
         assert kk % UE_VECTOR_SIZE == 0 and nn % UE_VECTOR_SIZE == 0, "runtime K and N must be multiples of 64"
 
     M_template = UE_VECTOR_SIZE
@@ -1798,7 +1780,7 @@ def matmat_mul_unified_test(
     # =========================================================================
     print(f"\n{'#'*64}")
     print(f"# Dynamic [{tag}] template M={M_template}, K={K_template}, N={N_template}")
-    print(f"# (interleaved with legacy runs)")
+    print("# (interleaved with legacy runs)")
     print(f"{'#'*64}")
 
     def _run_dynamic(m, k, n):
@@ -2796,7 +2778,6 @@ def patching_test():
     C, H, W = 3, 384, 384
     patch_h, patch_w = 4, 4
     K, N = C * patch_h * UE_VECTOR_SIZE, UE_VECTOR_SIZE
-    block_size = UE_VECTOR_SIZE
     data_type = TYPE.IF4
     int_variant = True  # legacy patching test used INT4 codes
     patches_per_group = UE_VECTOR_SIZE // patch_w
@@ -3744,7 +3725,7 @@ def tq4_dot_product_onehot_oracle_tests():
 
     # Per-block scales: distinct per-block magnitudes to validate block-id mapping.
     scales = []
-    for n in range(N):
+    for _n in range(N):
         for b in range(blocks_per_row):
             scales.append(0.5 if b == 0 else 2.0)
     scales_bf16 = torch.tensor(scales, dtype=torch.bfloat16)
@@ -4223,17 +4204,9 @@ def if4_if8_dot_product_test(K: int = 64, N: int = 64):
 
         output = ue.dma_from_accelerator_memory(OUTPUT_DRAM_ADDR, (N,))
 
-        # Reference: dequantize each row via lookup-table[code] * |scale|,
-        # then dot product against A in bf16 to mirror HW arithmetic.
-        abs_scale = abs(scale_value)
-        codes_2d = flat_codes.view(N, K).to(torch.long)
-        B_dequant = (value_table[codes_2d].to(torch.float32) * abs_scale).to(torch.bfloat16)
-        ref = A @ B_dequant.T
-
-        # Value-by-value check: A is all-ones and B is identity-shaped, so
-        # output[i] must equal the dequantized diagonal code
-        # value_table[diag_codes[i]] * |scale|. Compare each element against
-        # the expected codebook value directly.
+        # A is all-ones and B is identity-shaped, so output[i] must equal the
+        # dequantized diagonal code value_table[diag_codes[i]]. Every config uses
+        # |scale| = 1, so the codebook value is the direct expectation.
         expected = value_table[diag_codes.to(torch.long)]
         mismatches = 0
         snr_db = float('inf')
@@ -4688,7 +4661,7 @@ def conv2d_pytorch_test(name: str, *, c_in: int, oc_count: int,
     OUTPUT_DRAM_ADDR = ue.allocate_tensor_dram(result_lines * UE_VECTOR_SIZE * 2)
 
     ue.start_capture()
-    total_flops = ue.conv2d_core(
+    ue.conv2d_core(
         ACT_DRAM_ADDR, WEIGHTS_DRAM_ADDR, SCALE_DRAM_ADDR, OUTPUT_DRAM_ADDR,
         c_in=c_in, in_h=in_h, in_w=in_w,
         kernel_h=kh, kernel_w=kw, stride_s=stride, pad=pad, pad_h=pad_h,
@@ -4764,7 +4737,7 @@ def maxpool2d_pytorch_test(name: str, *, in_hw: int, kernel: int, stride: int,
     hw = x
     total_cycles = 0
     inst_bytes = 0
-    for stage in range(chain):
+    for _stage in range(chain):
         in_h = hw.shape[1]
         h_pad = in_h + 2 * pad
         out_h = (h_pad - kernel) // stride + 1
@@ -6927,7 +6900,7 @@ def matmat_mul_quantized_weights_unified_test(
                 bias = torch.randn(M, N, dtype=torch.bfloat16)
                 ue.dma_to_accelerator_memory(BIAS_DRAM_ADDR, bias)
             else:
-                assert False, f"bias_mode={bias_mode} is not supported"
+                raise AssertionError(f"bias_mode={bias_mode} is not supported")
 
         # Dynamic path primes three GPRs with M, K, N; allocate them before capture starts.
         dynamic = dynamic or dynamic_addr
@@ -9313,7 +9286,7 @@ def _single_shot_case(ue, case):
     print(f"[dua]   per-strip: {n_strips - n_bad}/{n_strips} strips >= 40 dB"
           + ("" if not n_bad else "; failing strips: "
              + ", ".join(f"#{r[0]}({r[4]:.1f} dB)" for r in slice_rows if not r[6])))
-    snr = _assert_snr(label, torch.cat(ref_real, dim=1).to(torch.bfloat16),
+    _assert_snr(label, torch.cat(ref_real, dim=1).to(torch.bfloat16),
                          torch.cat(got_real, dim=1))
     assert n_bad == 0, f"{label}: {n_bad}/{n_strips} strips below 40 dB"
     assert bool((raw.reshape(m, out_cols * 2)[:, (~written).repeat_interleave(2)] == _CANARY).all()), (
@@ -9374,7 +9347,7 @@ def _fused_n_case(ue, case):
     ref = x.float() @ w_eff.float().T + c.float()
     if gelu:
         ref = ref * torch.sigmoid(1.702 * ref)
-    snr = _assert_snr(label, ref.to(torch.bfloat16), got)
+    _assert_snr(label, ref.to(torch.bfloat16), got)
     ue.reset_tensor_dram_addr()
 
 
@@ -9568,7 +9541,7 @@ def _unaligned_operands_case(ue, case):
     _flops, inst_bytes = _run(ue, build)
     got = out_reg.payload_after_run(label).view(torch.bfloat16).reshape(m, n)
     ref = (x.float() @ w_eff.float().T + c.float()).to(torch.bfloat16)
-    snr = _assert_snr(label, ref, got)
+    _assert_snr(label, ref, got)
     ue.reset_tensor_dram_addr()
 
 
@@ -10218,7 +10191,7 @@ def bf16_transpose_core_unified_test(shapes=None, snr_threshold_db: float = 40.0
         # =========================================================================
         print(f"\n{'#'*64}")
         print(f"# Dynamic transpose [{tag}] template M={M_template}, N={N_template}")
-        print(f"# (interleaved with legacy runs)")
+        print("# (interleaved with legacy runs)")
         print(f"{'#'*64}")
 
         def _run_dynamic(m):
@@ -10461,7 +10434,7 @@ def quantized_fp4_test():
     elif mismatch_count <= 16:
         for m in first_mismatches:
             print(m)
-        print(f"FP4 quantization PASS mostly match")
+        print("FP4 quantization PASS mostly match")
     else:
         print(f"FP4 quantization FAIL: {mismatch_count}/{num_elements} nibbles differ")
 
@@ -10539,7 +10512,6 @@ def fmax_test(length: int = 256):
     ue.wait_queue(10.0) # 10 seconds timeout
     ue.report_timing_and_instruction_count()
 
-    output = ue.dma_from_accelerator_memory(OUTPUT_DRAM_ADDR, (length,))
     fmax_ref = torch.max(x).item()
     fmax = -1.0 * ue.dma_from_accelerator_memory(FMAX_DRAM_ADDR, (UE_VECTOR_SIZE,))[0].item()
     print("fmax_ref:", fmax_ref)

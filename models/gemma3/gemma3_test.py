@@ -30,7 +30,6 @@ Fixed layout: gemma3_test.py, gemma3_numeric.py, *.json, and gemma3_bin/ live in
 import gc
 import hashlib
 import json
-import math
 import os
 import re
 import sys
@@ -39,13 +38,12 @@ import sys
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))
 
-import numpy as np
 import torch
 import time
 # pcie_utils imports (run from andromeda/pcie_utils or with PYTHONPATH)
 from models.engine_geometry import fixed_64_lane_driver
 user_dma_core = fixed_64_lane_driver(model='Gemma3')
-from user_dma_core import DMA_DEVICE_H2C, DRAM_INSTRUCTION_ADDR, INSTRUCTION_SIZE_BYTES, TYPE, UE_FMAX_CONTEXT_SIZE, UE_MODE, UE_VECTOR_SIZE, UE_ARGMAX_INDEX, URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS, set_dma_device, ue_35bit_addr_shifter, calculate_snr
+from user_dma_core import DMA_DEVICE_H2C, DRAM_INSTRUCTION_ADDR, INSTRUCTION_SIZE_BYTES, TYPE, UE_MODE, UE_VECTOR_SIZE, set_dma_device, ue_35bit_addr_shifter, calculate_snr
 from user_dma_core import UnifiedEngine
 from models.profile_report import (aggregate_checkpoints, annotate_execution,
                                    measurement, write_profile_markdown)
@@ -208,7 +206,6 @@ def weight_bin_generate(output_path: str | None = None, config_path: str | None 
     token_embd_offset = _parse_offset(emb_cfg["token_embd_offset"])
     token_embd_size = _parse_offset(emb_cfg["token_embd_size"])
     LAYER_WEIGHT_SIZE = weight_defs["LAYER_WEIGHT_SIZE"]
-    base_layer0 = weight_defs["BLK0_ATTN_NORM_WEIGHT"]
     num_layers = cfg["file_info"]["num_layers"]
     head_dim = cfg["file_info"]["head_dim"]
     blk0_structure = cfg["layers"]["structure"]
@@ -299,7 +296,7 @@ def weight_bin_generate(output_path: str | None = None, config_path: str | None 
     local_base = rope_cfg["local_base"]
     num_positions = rope_cfg["num_positions"]
     D = head_dim // 2
-    for name, theta_val, off_key, sz_key in [
+    for _name, theta_val, off_key, sz_key in [
         ("ROPE_LOCAL", local_base, "ROPE_LOCAL", "ROPE_LOCAL_SIZE"),
         ("ROPE_GLOBAL", theta, "ROPE_GLOBAL", "ROPE_GLOBAL_SIZE"),
     ]:
@@ -512,7 +509,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
         if config_path is None:
             script_dir = script_dir or SCRIPT_DIR
             config_path = os.path.join(script_dir, "gemma3_config.json")
-        with open(config_path, "r") as f:
+        with open(config_path) as f:
             cfg = json.load(f)
         weight_defs = {"LAYER_WEIGHT_SIZE": cfg["file_info"]["layer_size"]}
         for key, r in cfg.get("regions", {}).items():
@@ -568,7 +565,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
         local_base = rope_local_base if rope_local_base is not None else rope_cfg["local_base"]
         num_rope_positions = rope_cfg["num_positions"]
         D = self.head_dim // 2
-        for name, theta_val, sz_key, attr in [
+        for _name, theta_val, sz_key, attr in [
             ("ROPE_LOCAL", local_base, "ROPE_LOCAL_SIZE", "DRAM_ADDR_ROPE_LOCAL"),
             ("ROPE_GLOBAL", theta, "ROPE_GLOBAL_SIZE", "DRAM_ADDR_ROPE_GLOBAL"),
         ]:
@@ -630,7 +627,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
         layers_total = self.LAYER_SIZE * LAYER_WEIGHT_SIZE
         layers_base_dram = self.allocate_params_dram(layers_total)
         for layer_idx in range(self.LAYER_SIZE):
-            for off_key, sz_key, attr in blk0_regions:
+            for off_key, sz_key, _attr in blk0_regions:
                 off = self.weight_defs[off_key]
                 sz = self.weight_defs[sz_key]
                 bin_off = off + layer_idx * LAYER_WEIGHT_SIZE
@@ -639,7 +636,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
                 dram_addr = layers_base_dram + layer_idx * LAYER_WEIGHT_SIZE + offset_in_layer
                 self.dma_write(DMA_DEVICE_H2C, dram_addr, raw, sz)
             if layer_idx == 0:
-                for off_key, sz_key, attr in blk0_regions:
+                for off_key, _sz_key, attr in blk0_regions:
                     off = self.weight_defs[off_key]
                     offset_in_layer = off - base_layer0
                     setattr(self, attr, layers_base_dram + offset_in_layer)
@@ -844,8 +841,6 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
             raise RuntimeError("_compile_prefill_program() requires an active capture session")
         count_at_start = self.capture_count
         seq_len = prefill_seq_len
-        q_seq_len = seq_len * self.group_size
-        aligned_seq_len_q = ((q_seq_len + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE) * UE_VECTOR_SIZE
         # Proper-GQA per-head attention runs over the compact (seq_len-long) KV, so
         # its static batch/aligned are seq_len / align_lanes(seq_len), not the q_seq_len
         # values (which only size the token-major Q/OUTPUT scratch buffers).
@@ -3246,7 +3241,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
         matmatmul_tag += "_prefill_twopass" if self.two_pass_prefill else ""
         matmatmul_tag += self._mc_tag()   # must match what compile_gemma3(profile=True) wrote
         profile_meta_path = os.path.join(self.script_dir, f"gemma3_bin/gemma3{matmatmul_tag}_profile_program.json")
-        with open(profile_meta_path, "r") as f:
+        with open(profile_meta_path) as f:
             meta = json.load(f)
 
         self.load_program_instructions_from_file(os.path.join(self.script_dir, meta["instruction_bin"]))
@@ -3263,7 +3258,6 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
         # engines at once. Scoring an unsharded step against the aggregate would understate it
         # by exactly 1/cores, so each step is measured against the peak it could actually hit.
         peak_gflops = hw_info.frequency_mhz * 0.128            # one engine
-        peak_all = peak_gflops * self.multi_core               # all engines, sharded step only
         # Which profile steps contain a SHARDED matmul, derived from what setup_multi_core
         # actually sharded rather than hardcoded -- each op is behind its own flag, and K/V
         # silently drop out above 4 engines. A step is listed if ANY matmul inside it is
@@ -3324,7 +3318,6 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
         self.seq_len = prefill_seq_len
 
         q_seq_len = prefill_seq_len * self.group_size
-        aligned_seq_len_q = ((q_seq_len + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE) * UE_VECTOR_SIZE
         self._zero_kv_cache()
         self._zero_flash_attention_inputs()
 
@@ -3515,7 +3508,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
         """{step: engines} for the prefill profile; empty when prefill is single-engine."""
         if not self._prefill_sharded():
             return {}
-        return {name: self.multi_core for name in self.PREFILL_SHARDED_STEPS}
+        return dict.fromkeys(self.PREFILL_SHARDED_STEPS, self.multi_core)
 
     def _emit_prefill_pos(self, meta: dict, pos: int) -> None:
         """Preamble: prime the folded prefill's position register with the first row's position."""
@@ -3575,7 +3568,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
             meta_path = os.path.join(self.script_dir, f"gemma3_bin/gemma3{mode_tag}_program.json")
         else:
             meta_path = os.path.join(self.script_dir, f"gemma3_bin/gemma3{self._mc_tag()}_program.json")
-        with open(meta_path, "r") as f:
+        with open(meta_path) as f:
             meta = json.load(f)
         self.load_program_instructions_from_file(os.path.join(self.script_dir, meta["instruction_bin"]))
         preamble_addr = self.get_program_dram_addr()
@@ -3772,7 +3765,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
             snr_v_pre = calculate_snr(ref_v_pre, hw_v_valid)
             _original_print(f"[Numeric/Prefill KV]  K SNR={snr_k_pre:.2f} dB  V SNR={snr_v_pre:.2f} dB")
 
-        print(f"\n--- Starting decoder ---")
+        print("\n--- Starting decoder ---")
         timer = time.perf_counter()
         token_id = self.prefill_seq[-1]
         global _SILENT_MODE
@@ -4046,12 +4039,12 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
             L.append(f"- **Peak throughput ({cores} cores):** {peak_gflops:.2f} GFLOPS "
                      f"({freq_mhz:.1f} MHz × 128 × {cores})")
         L.append("")
-        L.append(f"## Weights")
+        L.append("## Weights")
         L.append("")
         L.append(f"- **Weight bin:** `{os.path.basename(weight_bin_path)}` — {_mb(weight_bin_size)}")
         L.append(f"- **Total weight DRAM (quantized, on FPGA):** {total_weight_dram_mb:.1f} MB")
         L.append("")
-        L.append(f"## Program image")
+        L.append("## Program image")
         L.append("")
         L.append(f"- **Prefill program:** {_kb(prefill_kb)}")
         L.append(f"- **Decoder program:** {_kb(decoder_kb)}")
@@ -4076,7 +4069,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
         _ds = profile_result.get("sharded_steps") or {}
         # {step: engines}. Older metadata stored a plain list of names; fall back to
         # "all cores" for those so an old profile still renders.
-        decode_sharded = _ds if isinstance(_ds, dict) else {n: cores for n in _ds}
+        decode_sharded = _ds if isinstance(_ds, dict) else dict.fromkeys(_ds, cores)
 
         def _table(heading: str, steps, total_ms: float, sharded=frozenset()) -> None:
             L.append(f"## {heading}")
@@ -4152,7 +4145,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
                    + ", HW latency summed over all layers)",
                    profile_result.get("decoder_long_steps", []), long_ms, sharded=decode_sharded)
 
-        L.append(f"## Totals")
+        L.append("## Totals")
         L.append("")
         if pf_ms > 0:
             L.append(f"- **Prefill (HW):** {pf_ms:.2f} ms "
@@ -4199,7 +4192,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
             prompt_text = "(decode failed)"
         decoded_text = run_result.get("decoded_text") or "(none)"
 
-        L.append(f"## Prefill")
+        L.append("## Prefill")
         L.append("")
         L.append(f"- **Prefill tokens (seq_len):** {pf_tokens if pf_tokens is not None else 'n/a'}")
         if pf_hw_ms is not None:
@@ -4213,7 +4206,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
         if pf_hw_ms is not None:
             L.append(f"- **Time to first token (TTFT, HW counter):** {pf_hw_ms:.2f} ms")
         L.append("")
-        L.append(f"## Decode")
+        L.append("## Decode")
         L.append("")
         L.append(f"- **Decoded tokens:** {dec_n if dec_n is not None else 'n/a'} generated "
                  f"(sequence total {total_tok if total_tok is not None else 'n/a'})")
@@ -4225,15 +4218,15 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
             L.append(f"- **Average FLOPS:** {dec_gflops:.2f} GFLOPS")
             L.append(f"- **Decode utilization (% peak):** {_util(dec_gflops)}")
         L.append("")
-        L.append(f"## Prompt & output")
+        L.append("## Prompt & output")
         L.append("")
-        L.append(f"### Full prefill prompt")
+        L.append("### Full prefill prompt")
         L.append("")
         L.append("```")
         L.append(prompt_text)
         L.append("```")
         L.append("")
-        L.append(f"### Decoded text")
+        L.append("### Decoded text")
         L.append("")
         L.append("```")
         L.append(decoded_text)
@@ -4387,7 +4380,7 @@ def main():
     ue.set_prefill_seq(args.prompt)
     ue.setup_multi_core()
 
-    print(f"\n--- Compiling ---")
+    print("\n--- Compiling ---")
     timer = time.perf_counter()
     ue.compile_gemma3(bin_reuse=args.bin_reuse, run_from_bin=args.bin_reuse)
     print(f"Compile done in {time.perf_counter() - timer:.2f} seconds")

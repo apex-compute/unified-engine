@@ -12,10 +12,9 @@ from dataclasses import dataclass
 import hashlib
 import math
 from pathlib import Path
-import struct
 import sys
 import time
-from typing import Iterable, Sequence
+from typing import Sequence
 
 import numpy as np
 import torch

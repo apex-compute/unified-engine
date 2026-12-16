@@ -46,6 +46,7 @@ can use it without the model environment.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import getpass
 import glob
@@ -197,14 +198,10 @@ def acquire(board: str, wait_seconds: Optional[float] = None,
 
 def release(board: str, fd: Optional[int]) -> None:
     if fd is not None:
-        try:
+        with contextlib.suppress(OSError):
             fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        try:
+        with contextlib.suppress(OSError):
             os.close(fd)
-        except OSError:
-            pass
     # Only clear the marker we set ourselves: a descendant that releases must
     # not convince its siblings the board is free while the ancestor holds it.
     if os.environ.get(inherit_env(board)) == str(os.getpid()):
@@ -322,10 +319,8 @@ def release_holders(pidfiles: list[str]) -> int:
                 print(f"[device-lock] released the board held by pid {pid}", flush=True)
             except OSError:
                 pass
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(pidfile)
-        except OSError:
-            pass
     return 0
 
 

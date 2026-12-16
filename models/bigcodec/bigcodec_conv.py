@@ -432,7 +432,7 @@ def _emit_subplans(engine, plans, *, output_shape, output_address, phase,
         ct = math.ceil(plan["convolution_c"] / 64)
         for chunk in plan["chunks"]:
             oc = plan["channel_offset"] + chunk["oc0"]
-            for start, stop, th, tw, _, win_w in plan["groups"]:
+            for start, stop, _th, tw, _, win_w in plan["groups"]:
                 tiles = range(start, stop)
                 if select is not None:
                     tiles = [index for index in tiles if select(plan_index, index)]

@@ -12,7 +12,7 @@ import torch
 # public dispatch are independently checked in test_bigcodec_lstm_loop.py.
 from bigcodec_lstm import _emit_lstm_unrolled as emit_lstm, prepare_lstm, scratch_bytes, tanh_identity, tanh_scratch_bytes, pade_tanh, quantize_recurrent_if8, udc
 from bigcodec_lstm import _two_product_sram, _two_sum_sram, _compensated_cell_sram
-from bigcodec_lstm import _arithmetic_slot, _arithmetic_slot_bytes, _operand_mirror, _recurrent_tile, _tanh_sram
+from bigcodec_lstm import _arithmetic_slot, _operand_mirror, _recurrent_tile, _tanh_sram
 
 
 class MemoryImage:

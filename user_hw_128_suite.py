@@ -77,7 +77,7 @@ def run_int2_tests(tests):
     import user_dma_core as core
     if core._current_device_name() in ("efinix", "efinix_m2"):
         expected_bank_bytes = 512 * 1024
-        if core.URAM_ROWS != 2048 or core.URAM_BANK_BYTES != expected_bank_bytes:
+        if core.URAM_ROWS != 2048 or expected_bank_bytes != core.URAM_BANK_BYTES:
             raise RuntimeError(
                 "Efinix INT2 requires 2048 activation rows per bank "
                 f"(got rows={core.URAM_ROWS}, bank_bytes={core.URAM_BANK_BYTES})"

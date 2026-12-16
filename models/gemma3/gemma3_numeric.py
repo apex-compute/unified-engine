@@ -14,7 +14,6 @@ Usage:
 Same layout as gemma3_test: this file lives next to gemma3_bin/, *.json; user_dma_core one level up.
 """
 
-import json
 import math
 import os
 import sys
@@ -26,19 +25,15 @@ _parent = os.path.dirname(os.path.dirname(_THIS_DIR))
 if _parent not in sys.path:
     sys.path.insert(0, _parent)
 
-import numpy as np
 import torch
 
 import user_dma_core
-from user_dma_core import DMA_DEVICE_C2H, TYPE, UE_VECTOR_SIZE, set_dma_device, calculate_snr
-from read_trace import generate_trace
+from user_dma_core import UE_VECTOR_SIZE, set_dma_device, calculate_snr
 
 import gemma3_test
 from quant_lib import dequant
 from gemma3_test import (
     Gemma3_UnifiedEngine,
-    _parse_offset,
-    SCRIPT_DIR,
 )
 
 def _dequantize_int4_from_bin(
@@ -219,8 +214,6 @@ class Gemma3_NumericEngine(Gemma3_UnifiedEngine):
         kv_cache[layer_idx] = {"k_rope": (seq_len, head_dim), "v": (seq_len, head_dim)} for flash attention.
         """
         seq_len = len(prefill_seq)
-        q_seq_len = seq_len * self.group_size
-        aligned_seq_len = ((q_seq_len + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE) * UE_VECTOR_SIZE
         scale_attn = 1.0 / math.sqrt(self.head_dim)
 
         # Embedding input
@@ -693,30 +686,30 @@ def main():
     print(f"\n--- Compiling prefill (layer_size={args.layer_size}) ---")
     prefill_program_addr, flops_prefill = ue.compile_prefill(seq_len=len(ue.prefill_seq), layer_size=args.layer_size)
 
-    print(f"\n--- Running prefill ---")
+    print("\n--- Running prefill ---")
     timer=time.perf_counter()
     latency_prefill, _ = ue.run_prefill(prefill_program_addr, flops=flops_prefill)
     print(f"Prefill done in {(time.perf_counter() - timer):.2f} seconds.")
 
-    print(f"\n--- Torch ref check ---")
+    print("\n--- Torch ref check ---")
     kv_cache = ue.torch_ref_check_prefill(layer_size=args.layer_size)
 
     # generate_trace(ue, f"gemma3_prefill_trace.csv", clock_period_ns=args.cycle)
 
-    print(f"\n--- Compiling decoder (.bin file)---")
+    print("\n--- Compiling decoder (.bin file)---")
     timer_dec = time.perf_counter()
     decoder_bin_path, decoder_program_sizes, flops_per_token = ue.compile_decoder(layer_size=args.layer_size)
     print(f"Decoder compile done in {time.perf_counter() - timer_dec:.2f} seconds.")
     decoder_base_addr, _ = ue.load_program_instructions_from_file(decoder_bin_path)
 
-    print(f"\n--- Running decoder ---")
+    print("\n--- Running decoder ---")
     ue.MAX_CONTEXT_SIZE = len(ue.prefill_seq)
     timer=time.perf_counter()
     token_cnt_decoded, latency_hw_decoder, flop_rate_hw_decoder = ue.run_decoder(decoder_program_sizes, decoder_base_addr, token_id=ue.prefill_seq[-1], flops_per_token=flops_per_token)
     print(f"\nDecoder done in {(time.perf_counter() - timer):.2f} seconds.")
     print(f"hw decoder latency: {latency_hw_decoder / 1e6:.2f} seconds, gflops: {flop_rate_hw_decoder / (token_cnt_decoded - len(ue.prefill_seq) + 1):.2f} GFLOPS, token/s: {(token_cnt_decoded - len(ue.prefill_seq) + 1) / (time.perf_counter() - timer):.2f}, total {token_cnt_decoded} tokens")
 
-    print(f"\n--- Torch ref check decoder ---")
+    print("\n--- Torch ref check decoder ---")
     ue.torch_ref_check_decoder(layer_size=args.layer_size, kv_cache=kv_cache)
 
     print("Gemma3 numeric verification done.")

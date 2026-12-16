@@ -19,7 +19,7 @@ from bigcodec_quantizer import decode_split_tokens
 path = ROOT / 'models/dpdfnet8khz'
 if str(path) not in sys.path:
     sys.path.insert(0, str(path))
-from dpdfnet8khz_engine import StreamingEngine
+from dpdfnet8khz_engine import StreamingEngine as StreamingEngine
 from models.engine_geometry import validate_64_lane_artifact, validate_activation_bank_rows
 
 FORMAT = 'andromeda.bigcodec.whole-utterance-v1'

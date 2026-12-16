@@ -40,7 +40,6 @@ import math
 import os
 import sys
 
-import numpy as np
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from huggingface_hub import snapshot_download
@@ -52,7 +51,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))
 
 from models.engine_geometry import fixed_64_lane_driver
 user_dma_core = fixed_64_lane_driver(model='Llama3.2')
-from user_dma_core import DMA_DEVICE_H2C, TYPE, UE_MODE, UE_FMAX_CONTEXT_SIZE, UE_VECTOR_SIZE, URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS, set_dma_device, ue_35bit_addr_shifter, INSTRUCTION_SIZE_BYTES
+from user_dma_core import DMA_DEVICE_H2C, TYPE, UE_MODE, UE_FMAX_CONTEXT_SIZE, UE_VECTOR_SIZE, set_dma_device, ue_35bit_addr_shifter, INSTRUCTION_SIZE_BYTES
 from user_dma_core import UnifiedEngine
 import user_dma_core as _udc  # Read the active bank size at compile time.
 
@@ -188,7 +187,6 @@ def weight_bin_generate(script_dir: str | None = None, output_path: str | None =
     token_embd_offset = _parse_offset(emb_cfg["token_embd_offset"])
     token_embd_size = _parse_offset(emb_cfg["token_embd_size"])
     LAYER_WEIGHT_SIZE = weight_defs["LAYER_WEIGHT_SIZE"]
-    base_layer0 = weight_defs["BLK0_ATTN_NORM_WEIGHT"]
     num_layers = cfg["file_info"]["num_layers"]
     head_dim = cfg["file_info"]["head_dim"]
     vector_length = cfg["file_info"]["hidden_size"]
@@ -303,7 +301,7 @@ def weight_bin_generate(script_dir: str | None = None, output_path: str | None =
     head_dim_actual = 64
     num_kv_heads = head_dim // head_dim_actual  # = 8
     D_per_head = head_dim_actual // 2           # = 32
-    for name, theta_val, off_key, sz_key in [
+    for _name, theta_val, off_key, sz_key in [
         ("ROPE_LOCAL", local_base, "ROPE_LOCAL", "ROPE_LOCAL_SIZE"),
         ("ROPE_GLOBAL", theta, "ROPE_GLOBAL", "ROPE_GLOBAL_SIZE"),
     ]:
@@ -376,7 +374,7 @@ def _ensure_hf_model(script_dir: str, cfg: dict):
 def _load_config(script_dir: str) -> dict:
     """Load llama3.2_1b_config.json and build weight_defs (offset/size dict) from regions."""
     config_path = os.path.join(script_dir, "llama3.2_1b_config.json")
-    with open(config_path, "r") as f:
+    with open(config_path) as f:
         cfg = json.load(f)
     weight_defs = {"LAYER_WEIGHT_SIZE": cfg["file_info"]["layer_size"]}
     for key, r in cfg.get("regions", {}).items():
@@ -645,7 +643,7 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
         local_base = rope_local_base if rope_local_base is not None else rope_cfg["local_base"]
         num_rope_positions = rope_cfg["num_positions"]
         D_per_head = self.actual_head_dim // 2  # = 32 frequencies per KV head
-        for name, theta_val, sz_key, attr in [
+        for _name, theta_val, sz_key, attr in [
             ("ROPE_LOCAL", local_base, "ROPE_LOCAL_SIZE", "DRAM_ADDR_ROPE_LOCAL"),
             ("ROPE_GLOBAL", theta, "ROPE_GLOBAL_SIZE", "DRAM_ADDR_ROPE_GLOBAL"),
         ]:
@@ -696,7 +694,7 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
         layers_total = self.LAYER_SIZE * LAYER_WEIGHT_SIZE
         layers_base_dram = self.allocate_params_dram(layers_total)
         for layer_idx in range(self.LAYER_SIZE):
-            for off_key, sz_key, attr in blk0_regions:
+            for off_key, sz_key, _attr in blk0_regions:
                 off = self.weight_defs[off_key]
                 sz = self.weight_defs[sz_key]
                 bin_off = off + layer_idx * LAYER_WEIGHT_SIZE
@@ -705,7 +703,7 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
                 dram_addr = layers_base_dram + layer_idx * LAYER_WEIGHT_SIZE + offset_in_layer
                 self.dma_write(DMA_DEVICE_H2C, dram_addr, raw, sz)
             if layer_idx == 0:
-                for off_key, sz_key, attr in blk0_regions:
+                for off_key, _sz_key, attr in blk0_regions:
                     off = self.weight_defs[off_key]
                     offset_in_layer = off - base_layer0
                     setattr(self, attr, layers_base_dram + offset_in_layer)
@@ -847,8 +845,6 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
             raise RuntimeError("_compile_prefill_program() requires an active capture session")
         count_at_start = self.capture_count
         seq_len = template_seq_len
-        q_seq_len = seq_len * self.group_size
-        aligned_seq_len = ((q_seq_len + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE) * UE_VECTOR_SIZE
         checkpoints: list[list] = []
         _checkpoint_flops = 0
 
@@ -874,7 +870,6 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
         hd          = self.head_dim          # 512
         total_q_dim = hd * qpkv             # 2048
         half_ahd    = ahd // 2              # 32
-        rope_row    = hd * 2 * bpe          # bytes per rope table row
 
         # ---- Proper-GQA prefill attention: seq_len-agnostic static dims ----
         # `seq_len` here is the REAL prompt length, used ONLY for FLOP accounting
@@ -1588,7 +1583,7 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
             sys.exit("ERROR: --run-from-bin is not supported with --multi-core > 1 (worker programs are compiled each run).")
         if run_from_bin and os.path.exists(instruction_bin_path) and os.path.exists(instruction_meta_path):
             try:
-                with open(instruction_meta_path, "r") as meta_file:
+                with open(instruction_meta_path) as meta_file:
                     cached_meta = json.load(meta_file)
                 cached_bin_size = os.path.getsize(instruction_bin_path)
             except (OSError, ValueError, TypeError):
@@ -1719,7 +1714,7 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
             return cached
         import string
         allowed = set(string.punctuation) | set(string.whitespace) | set("—–’‘“”…·•‹›«»¡¿")
-        ids = set(int(i) for i in (getattr(self.tokenizer, "all_special_ids", []) or []))
+        ids = {int(i) for i in (getattr(self.tokenizer, "all_special_ids", []) or [])}
         for i in range(self.EMBEDDING_ELEMENTS):
             s = self.tokenizer.decode([i]).strip()
             if s == "" or all(ch in allowed for ch in s):
@@ -1768,7 +1763,7 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
         """
         # Mode-specific bin/meta (decode matmul kernel + penalty) that compile_llama produced.
         meta_path = getattr(self, "_instruction_meta_path", None) or self._instruction_paths()[1]
-        with open(meta_path, "r") as f:
+        with open(meta_path) as f:
             meta = json.load(f)
 
         self.load_program_instructions_from_file(os.path.join(self.script_dir, meta["instruction_bin"]))
@@ -2140,18 +2135,18 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
         L.append(f"- **Peak throughput:** {peak_gflops:.2f} GFLOPS "
                  f"({freq_mhz:.1f} MHz × 128 × {cores} core(s))")
         L.append("")
-        L.append(f"## Weights")
+        L.append("## Weights")
         L.append("")
         L.append(f"- **Weight bin:** `{os.path.basename(weight_bin_path)}` — {_mb(weight_bin_size)}")
         L.append(f"- **Total weight DRAM (quantized, on FPGA):** {total_weight_dram_mb:.1f} MB")
         L.append("")
-        L.append(f"## Program image")
+        L.append("## Program image")
         L.append("")
         L.append(f"- **Prefill program:** {_kb(prefill_kb)}")
         L.append(f"- **Decoder program:** {_kb(decoder_kb)}")
         L.append(f"- **Combined program image:** {_kb(combined_kb)}")
         L.append("")
-        L.append(f"## Prefill")
+        L.append("## Prefill")
         L.append("")
         L.append(f"- **Prefill tokens (seq_len):** {pf_tokens if pf_tokens is not None else 'n/a'}")
         if pf_hw_ms is not None:
@@ -2162,7 +2157,7 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
         if pf_cpu_ms is not None:
             L.append(f"- **Prefill end-to-end (CPU timer):** {pf_cpu_ms / 1e3:.2f} s")
         L.append("")
-        L.append(f"## Decode")
+        L.append("## Decode")
         L.append("")
         L.append(f"- **Decoded tokens:** {dec_n if dec_n is not None else 'n/a'} generated "
                  f"(sequence total {total_tok if total_tok is not None else 'n/a'})")
@@ -2178,15 +2173,15 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
         if dec_avg_ms is not None:
             L.append(f"- **Decode average HW latency:** {dec_avg_ms:.1f} ms/tok")
         L.append("")
-        L.append(f"## Prompt & output")
+        L.append("## Prompt & output")
         L.append("")
-        L.append(f"### Full prefill prompt")
+        L.append("### Full prefill prompt")
         L.append("")
         L.append("```")
         L.append(prompt_text)
         L.append("```")
         L.append("")
-        L.append(f"### Decoded text")
+        L.append("### Decoded text")
         L.append("")
         L.append("```")
         L.append(decoded_text)
@@ -2254,7 +2249,7 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
         """
         meta_path = getattr(self, "_instruction_meta_path", None) or \
             os.path.join(self.script_dir, "llama3.2_1b_bin/llama3.2_1b_profile_program.json")
-        with open(meta_path, "r") as f:
+        with open(meta_path) as f:
             meta = json.load(f)
 
         self.load_program_instructions_from_file(os.path.join(self.script_dir, meta["instruction_bin"]))

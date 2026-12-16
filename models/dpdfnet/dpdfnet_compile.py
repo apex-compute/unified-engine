@@ -7,7 +7,6 @@ import argparse
 import contextlib
 import hashlib
 import io
-import itertools
 import json
 import math
 import os
@@ -1478,10 +1477,6 @@ class GraphCompiler:
 
     def emit_reduce_sum(self, index, node):
         source, output = self.layout(node.input[0]), self.layout(node.output[0])
-        attrs = {
-            value.name: self.onnx.helper.get_attribute_value(value)
-            for value in node.attribute
-        }
         axes = (self._integer_initializer(node.input[1]).tolist()
                 if len(node.input) > 1 else list(range(len(source.shape))))
         axes = sorted(int(axis) % len(source.shape) for axis in axes)
@@ -1637,7 +1632,6 @@ class GraphCompiler:
         aux = self.conv_aux[index]
         packed_input, packed_output, attrs = (
             aux["input"], aux["output"], aux["attrs"])
-        channels = packed_input.logical_last
         cpad = packed_input.padded_last
         input_width = packed_input.shape[1]
         output_width = packed_output.shape[1]

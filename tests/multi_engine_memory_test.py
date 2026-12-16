@@ -95,7 +95,7 @@ def _upload_program(ue, emit):
     written = ue.write_captured_instructions_to_dram(address)
     expected = ue.get_capture_instruction_size_bytes()
     if written != expected:
-        raise IOError(f"program upload at 0x{address:x}: {written}/{expected} bytes")
+        raise OSError(f"program upload at 0x{address:x}: {written}/{expected} bytes")
     ue.allocate_program_dram(expected)
     return address
 
@@ -165,7 +165,7 @@ def _write_data(ue, address, data):
     expected = data.numel() * data.element_size()
     written = ue.dma_write(ue.h2c_device, address, data, expected)
     if written != expected:
-        raise IOError(f"data upload at 0x{address:x}: {written}/{expected} bytes")
+        raise OSError(f"data upload at 0x{address:x}: {written}/{expected} bytes")
 
 
 def _run_case(windows, engine_ids, layout, size_kib, iterations, samples,
@@ -210,7 +210,7 @@ def _run_case(windows, engine_ids, layout, size_kib, iterations, samples,
             actual = torch.empty_like(expected)
             received = ue.dma_read(ue.c2h_device, region.destination, actual, transfer_bytes)
             if received != transfer_bytes:
-                raise IOError(f"readback at 0x{region.destination:x}: {received}/{transfer_bytes} bytes")
+                raise OSError(f"readback at 0x{region.destination:x}: {received}/{transfer_bytes} bytes")
             if not torch.equal(expected.view(torch.int16), actual.view(torch.int16)):
                 mismatches = torch.count_nonzero(expected.view(torch.int16) != actual.view(torch.int16)).item()
                 raise AssertionError(f"{layout} engine {region.engine}, sample {sample}: "

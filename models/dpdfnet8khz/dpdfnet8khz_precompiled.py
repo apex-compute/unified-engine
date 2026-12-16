@@ -21,10 +21,14 @@ for search_path in (HERE, ROOT / "models" / "dpdfnet", ROOT, ROOT / "models" / "
         sys.path.insert(0, str(search_path))
 
 from dpdfnet_precompiled import (
-    MODEL_BASE, MODEL_LIMIT, INPUT_BASE, INPUT_LIMIT, TENSOR_BASE, TENSOR_LIMIT,
-    STATE_ALIGNMENT, TENSOR_ALIGNMENT, TensorLayout, DeviceEmitter, align_up,
-    build_layout_plan, tensor_manifest, physical_indices, make_layout,
-    pack_tensor, unpack_tensor, manifest_sha256, transform_source_indices,
+    MODEL_BASE, MODEL_LIMIT, INPUT_BASE, INPUT_LIMIT as INPUT_LIMIT,
+    TENSOR_BASE, TENSOR_LIMIT, STATE_ALIGNMENT as STATE_ALIGNMENT,
+    TENSOR_ALIGNMENT as TENSOR_ALIGNMENT, TensorLayout,
+    DeviceEmitter as DeviceEmitter, align_up as align_up,
+    build_layout_plan as build_layout_plan, tensor_manifest as tensor_manifest,
+    physical_indices as physical_indices, make_layout as make_layout,
+    pack_tensor as pack_tensor, unpack_tensor as unpack_tensor, manifest_sha256,
+    transform_source_indices as transform_source_indices,
     WholeGraphBackend as _FrameBackend, shared, udc,
 )
 from dpdfnet8khz_common import load_config

@@ -858,7 +858,7 @@ def compute_lloyd_max_codebook(d: int, bits: int, max_iter: int = 200, tol: floa
 
     # Lloyd-Max iterations
     prev_cost = float("inf")
-    for iteration in range(max_iter):
+    for _iteration in range(max_iter):
         # Compute boundaries (midpoints between consecutive centroids)
         boundaries = np.zeros(n_clusters + 1)
         boundaries[0] = -1.0
@@ -910,7 +910,7 @@ def get_codebook(d: int, bits: int) -> dict:
     os.makedirs(_CODEBOOK_DIR, exist_ok=True)
     path = os.path.join(_CODEBOOK_DIR, f"codebook_d{d}_b{bits}.json")
     if os.path.exists(path):
-        with open(path, "r") as f:
+        with open(path) as f:
             cb = json.load(f)
         _CODEBOOK_CACHE[key] = cb
         return cb

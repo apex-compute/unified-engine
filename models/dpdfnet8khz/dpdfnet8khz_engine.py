@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
 from models.engine_geometry import fixed_64_lane_driver
 fixed_64_lane_driver(model='DPDFNet8K')
 from user_dma_core import UnifiedEngine, dma_copy_into, dma_payload
+import contextlib
 
 
 class StreamingEngine(UnifiedEngine):
@@ -59,10 +60,8 @@ class StreamingEngine(UnifiedEngine):
     def _discard_dma_fd(self, key):
         fd = self._dma_fds.pop(key, None)
         if fd is not None:
-            try:
+            with contextlib.suppress(OSError):
                 os.close(fd)
-            except OSError:
-                pass
 
     def _dma_transfer(self, device, address, buffer, size, *, read):
         direction = "read" if read else "write"
@@ -113,10 +112,8 @@ class StreamingEngine(UnifiedEngine):
             fd = getattr(self, "_user_fd", None)
             self._user_fd = None
             if fd is not None:
-                try:
+                with contextlib.suppress(OSError):
                     os.close(fd)
-                except OSError:
-                    pass
 
     def __enter__(self):
         if self._dma_closed:
