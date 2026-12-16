@@ -63,6 +63,7 @@ from user_dma_core import UnifiedEngine
 from user_dma_core import ue_35bit_addr_shifter
 from user_dma_core import INSTRUCTION_SIZE_BYTES
 from user_dma_core import UE_MODE
+from ue_sram import bank_rows, hw_rows
 from multi_engine_shard import (MULTICORE_WINDOW_BYTES, PRIVATE_ALIGN,
                                 MultiEngineScheduler, PrivateArena,
                                 dram_interleaved, model_multicore_layout,
@@ -132,6 +133,11 @@ TILED_ISA_BYTES = 16 * 2**20               # per-core ISA slice, inside the wind
 # engine-1 program is 16.1 MiB -- over the 16 MiB slice (ISA overflow). 32 MiB
 # costs 32 MiB of the 4 GiB shared region.
 KINTEX_ISA_BYTES = 32 * 2**20
+# Quarter-depth activation SRAM: the kernels tile smaller, so the same programs
+# take more instructions. E4B's master LM image is 9.6 MB on a full bank and
+# 28.4 MB on a quarter one, past the 28 MiB the 32 MiB slice leaves after the
+# vision image (half depth still fits 32 MiB).
+KINTEX_ISA_BYTES_REDUCED_SRAM = 48 * 2**20
 # 64 MiB: vision attention scratch is 13.12 MiB, the tensor-parallel prefill
 # MLP adds four per-engine lane buffers (gate, up, product, down partial) at
 # 1.5 MiB each, and prefill attention needs V^T [512, S] + scores [512, S] =
@@ -1361,6 +1367,8 @@ class Gemma4_UnifiedEngine(Gemma4LMMixin, Gemma4VisionMixin,
         self._tile_isa_bytes = (KINTEX_ISA_BYTES if (self._kintex_tiled_map
                                                      or multi_core < TILED_MAP_MIN_ENGINES)
                                 else TILED_ISA_BYTES)
+        if self._tile_isa_bytes == KINTEX_ISA_BYTES and bank_rows() * 4 <= hw_rows():
+            self._tile_isa_bytes = KINTEX_ISA_BYTES_REDUCED_SRAM
         if self.strassen:   # every Strassen call adds program on every engine
             self._tile_isa_bytes += self._strassen_extra_bytes(script_dir, multi_core)[1]
         # The floor per map, raised to what this model's slices need (E4B).
@@ -3903,8 +3911,11 @@ def main():
     dram_read_speed_mbps = None
     if args.multi_core > 1:
         from user_hw_test import multi_core_dram_speed_test
+        from ue_sram import bank_bytes
         print(f"\n--- Measuring {args.multi_core}-core aggregate DRAM read speed ---")
+        # 512 kB (the default, one full bank) or the live bank on a reduced-depth build.
         dram_read_speed_mbps = multi_core_dram_speed_test(
+            data_size_kB=min(512, bank_bytes() // 1024),
             num_engines=args.multi_core)
 
     ue = Gemma4_UnifiedEngine(**engine_kwargs)

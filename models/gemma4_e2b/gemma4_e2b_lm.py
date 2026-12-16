@@ -25,6 +25,8 @@ import torch.nn.functional as F
 import multi_engine_shard as mes
 import user_dma_core
 from models.program_heartbeat import program_heartbeat
+import nn_lib
+from ue_sram import bank_bytes, bank_elements
 from user_dma_core import (
     DMA_DEVICE_H2C, DRAM_INSTRUCTION_ADDR, TYPE, UE_FMAX_CONTEXT_SIZE,
     UE_VECTOR_SIZE, UE_ARGMAX_INDEX, URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS,
@@ -338,8 +340,11 @@ class Gemma4LMMixin:
 
     def _st_on(self) -> bool:
         """Strassen prefill MLP in use (the switch, ST_MIN_ENGINES+ engines, tiled map)."""
+        # nn_lib's online weight sums keep three strassen_piece_elements() slots in
+        # URAM_A, sized to the live bank depth (guard only).
         return bool(getattr(self, "strassen", False) and self._tiled_map
-                    and int(self.multi_core) >= ST_MIN_ENGINES)
+                    and int(self.multi_core) >= ST_MIN_ENGINES
+                    and 3 * 2 * nn_lib.strassen_piece_elements() <= bank_bytes())
 
     def _st_lane_level(self, layer_idx: int) -> int:
         """Level of this layer's MLP lanes; 0 = plain layout (and today's code)."""
@@ -443,7 +448,7 @@ class Gemma4LMMixin:
     def _st_gather_cols(self, ue, src: int, pitch: int, cols: int, rows: int, dst: int) -> None:
         """`cols` lanes of each of `rows` rows at row pitch `pitch` -> contiguous [rows, cols]."""
         bpe = self.bytes_per_element
-        step = max(1, 131072 // cols)
+        step = max(1, min(131072, bank_elements()) // cols)  # 131072 on full/half; the live bank on quarter
         for r0 in range(0, rows, step):
             take = min(step, rows - r0)
             stride = dict(stride_bytes_per_chunk=cols * bpe, stride_jump_bytes=pitch * bpe) if take > 1 else {}
