@@ -1,134 +1,72 @@
-"""Greedy text inference with the Bonsai 2.5 MLX checkpoint on three Apex cards."""
+"""Greedy, tensor-parallel inference for the 27B Bonsai 2.5 MLX checkpoint."""
 import json
-import math
 
-import torch
-from safetensors import safe_open
-
-
-def rotate(x, block, signs, inverse=False):
-    """Normalized Walsh-Hadamard on each block; the embedding reverses the sign step."""
-    if not inverse:
-        x = x * signs
-    y = x.float().reshape(-1, block)
-    width = 1
-    while width < block:
-        a, b = y.reshape(-1, 2, width).unbind(1)
-        y = torch.stack((a + b, a - b), dim=1)
-        width *= 2
-    y = y.reshape(x.shape) / math.sqrt(block)
-    return y * signs if inverse else y
+CARDS = 2
+CONTEXT = 16384
+HIDDEN = 5120
+VOCAB = 248320
 
 
-def decode_rows(words, scales, biases):
-    shifts = torch.arange(0, 32, 2)
-    codes = (words.long().unsqueeze(-1) >> shifts) & 3
-    return (codes.reshape(len(words), -1, 128) * scales.float().unsqueeze(-1)
-            + biases.float().unsqueeze(-1)).reshape(len(words), -1)
+def partition(blocks, rank, rotation=0):
+    """Even contiguous blocks, rotating the extra MLP blocks across layers."""
+    half, extra = divmod(blocks, CARDS)
+    middle = (half + (extra if rotation % CARDS == 0 else 0)) * 1024
+    return slice(0, middle) if rank == 0 else slice(middle, blocks * 1024)
 
 
-class Projection(torch.nn.Module):
-    def __init__(self, mod, tensors, cards):
-        super().__init__()
-        self.path = mod["path"]
-        self.block = mod["block"]
-        self.cards = cards
-        prefix = "language_model." + self.path + "."
-        self.signs = tensors.get_tensor(prefix + "signs")
-        if self.block <= 0 or self.block & (self.block - 1) or self.signs.numel() % self.block:
-            raise ValueError(f"Invalid Hadamard block for {self.path}")
-        if not ((self.signs == 1) | (self.signs == -1)).all():
-            raise ValueError(f"Invalid signs for {self.path}")
-        self.embedding = mod["embedding"]
-        if self.embedding:
-            self.table = tuple(tensors.get_tensor(prefix + s) for s in ("weight", "scales", "biases"))
-
-    def forward(self, x):
-        if self.embedding:
-            rows = tuple(torch.index_select(t, 0, x.flatten()) for t in self.table)
-            embedded = decode_rows(*rows).reshape(*x.shape, -1)
-            return rotate(embedded, self.block, self.signs, inverse=True)
-        return self.cards.project(self.path, rotate(x, self.block, self.signs))
-
-
-def read_config(directory):
+def read_config(directory, context):
     config = json.loads((directory / "config.json").read_text())
     if (config.get("schema_version") != 2 or config.get("model_type") != "prism_hadamard_qwen35"
             or config.get("gdn_activation_layout") != "grouped"
             or config.get("quantization") != {"bits": 2, "group_size": 128, "mode": "affine"}):
         raise ValueError("Expected PrismML's grouped, affine 2-bit Bonsai 2.5 MLX checkpoint")
-    return config
+    cfg = config["text_config"]
+    required = dict(hidden_size=HIDDEN, vocab_size=VOCAB, intermediate_size=17408, num_hidden_layers=64,
+                    num_attention_heads=24, num_key_value_heads=4, head_dim=256, attn_output_gate=True,
+                    attention_bias=False, hidden_act="silu", tie_word_embeddings=False,
+                    linear_num_key_heads=16, linear_num_value_heads=48, linear_conv_kernel_dim=4,
+                    linear_key_head_dim=128, linear_value_head_dim=128, rms_norm_eps=1e-6,
+                    layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 16)
+    if (any(cfg.get(k) != v for k, v in required.items()) or cfg["max_position_embeddings"] < context
+            or cfg["rope_parameters"]["partial_rotary_factor"] != 0.25
+            or cfg["rope_parameters"]["rope_type"] != "default"
+            or any(m["block"] != 1024 for m in config["modules"])):
+        raise ValueError("Unsupported Bonsai 2.5 decoder geometry; expected the 27B checkpoint")
+    return cfg
 
 
-def load_model(directory, config, cards):
-    from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
-    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextRotaryEmbedding
+class ParallelModel:
+    context = CONTEXT
 
-    cfg = Qwen3_5TextConfig(**config["text_config"])
-    with torch.device("meta"):
-        model = Qwen3_5ForCausalLM(cfg)
-    model.model.rotary_emb = Qwen3_5TextRotaryEmbedding(cfg)
-    with safe_open(directory / "model.safetensors", framework="pt") as weights:
-        for mod in config["modules"]:
-            model.set_submodule(mod["path"], Projection(mod, weights, cards), strict=True)
-        params = {}
-        for name, param in model.named_parameters():
-            value = weights.get_tensor("language_model." + name)
-            if name.endswith(".conv1d.weight"):
-                value = value.transpose(1, 2).contiguous()
-            elif name.endswith(("layernorm.weight", ".q_norm.weight", ".k_norm.weight")) or name == "model.norm.weight":
-                # MLX stores gamma; the Transformers Qwen RMSNorm adds one to its parameter.
-                value = value - 1
-            if value.shape != param.shape:
-                raise ValueError(f"{name}: expected {param.shape}, found {value.shape}")
-            params[name] = value
-        model.load_state_dict(params, strict=True, assign=True)
-    return model.eval()
-
-
-class ThreeCardModel:
     def __init__(self, directory, devices):
         from tokenizers import Tokenizer
         from transformers import AutoTokenizer
-        from .cards import ThreeCards
+        from .cards import Cards
 
-        config = read_config(directory)
-        self.context = config["text_config"]["max_position_embeddings"]
+        if len(devices) != CARDS:
+            raise ValueError("Bonsai 2.5 needs two cards")
+        cfg = read_config(directory, self.context)
         self.chat = AutoTokenizer.from_pretrained(directory, local_files_only=True, trust_remote_code=False)
         self.tokenizer = Tokenizer.from_file(str(directory / "tokenizer.json"))
         eos = json.loads((directory / "generation_config.json").read_text())["eos_token_id"]
         self.eos = set(eos if isinstance(eos, list) else [eos])
-        self.cards = ThreeCards(devices, directory, config["modules"])
-        try:
-            self.model = load_model(directory, config, self.cards)
-        except BaseException:
-            self.close()
-            raise
+        self.cards = Cards(devices, directory, cfg)
         self.resident_bytes = self.cards.resident_bytes
 
-    @torch.inference_mode()
     def tokens(self, ids, limit, stop):
-        # Bound transient host activations. Each card executes prefill projections
-        # in tiles of up to 32 rows; only the last prefill block needs vocabulary logits.
-        cache = None
-        for start in range(0, len(ids), 128):
+        if not ids or limit < 1 or len(ids) + limit > self.context:
+            raise ValueError("Prompt and generation exceed the FPGA context")
+        for pos, value in enumerate(ids):
             if stop.is_set():
                 return
-            block = torch.tensor([ids[start:start + 128]])
-            if start + 128 < len(ids):
-                cache = self.model.model(input_ids=block, past_key_values=cache, use_cache=True).past_key_values
-            else:
-                result = self.model(input_ids=block, past_key_values=cache, use_cache=True, logits_to_keep=1)
+            token = self.cards.step(value, pos, pos == len(ids) - 1)
         for step in range(limit):
+            if stop.is_set():
+                return
             if step:
-                result = self.model(input_ids=torch.tensor([[token]]), past_key_values=result.past_key_values,
-                                    use_cache=True, logits_to_keep=1)
-            scores = result.logits[0, -1]
-            if not torch.isfinite(scores).all():
-                raise ArithmeticError("Non-finite output logits")
-            token = int(scores.argmax())
+                token = self.cards.step(token, len(ids) + step - 1, True)
             yield token
-            if token in self.eos or stop.is_set():
+            if token in self.eos:
                 return
 
     def close(self):

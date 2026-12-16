@@ -129,6 +129,46 @@ def memory_plan(manifest, context_length=512, dram_base=0x80000000, dram_bytes=D
     return plan
 
 
+def row_address(e, dest, index, base, stride):
+    if stride % 8 or stride // 8 > 65535:
+        raise ValueError('device table stride must fit the word-address multiplier')
+    e.generate_instruction_reg_mul_imm(dest, index, stride // 8)
+    e.generate_instruction_add_imm(dest, base >> 3)
+
+
+def device_embedding(e, token_reg, tmp_reg, width, data, scales, data_stride, scale_stride, output):
+    """Dequantize just one row on the device; no host weight expansion."""
+    pointer = e.alloc_inst_ptr()
+    try:
+        row_address(e, tmp_reg, token_reg, scales, scale_stride)
+        e.generate_instruction_pbi_init(dma_length=width // LANES * 2, inst_pointer_idx=pointer)
+        e.generate_instruction_pbi_inc(inst_pointer_idx=pointer,
+                                       pbi_field_select=core.PBI_FIELD.DRAM_ADDR,
+                                       general_reg_src=tmp_reg)
+        e.ue_memcpy_from_dram(0, 0, core.MEMCPY_TYPE.BRAM.value, 0, 0, inst_pointer_idx=pointer)
+        row_address(e, tmp_reg, token_reg, data, data_stride)
+        # PBI operations consume the pointer row, then apply descriptor
+        # deltas. Prime geometry here; the arithmetic descriptor is zero.
+        e.generate_instruction_pbi_init(inst_pointer_idx=pointer, uram_row_stride_z=1,
+                                       dma_length=width // 4, output_size=width // LANES,
+                                       uram_length=width // LANES)
+        e.generate_instruction_pbi_inc(inst_pointer_idx=pointer,
+                                       pbi_field_select=core.PBI_FIELD.DRAM_ADDR,
+                                       general_reg_src=tmp_reg)
+        e.ue_arithmetic_op(
+            broadcast_mode=0, max_clear_en=0, stride_z=0, lalu_a=0, lalu_b=0,
+            lalu_mode=core.LALU_MODE.BYPASS.value, scalar=0,
+            uram_section=core.URAM_SECTION.URAM_A.value, uram_dst_addr=0,
+            uram_wb_addr=0, uram_write_src=core.URAM_WRITE_SRC.URAM_WRITE_BACK.value,
+            mode=core.UE_MODE.DEQUANTIZE, data_type=core.TYPE.INT2.value,
+            uram_a_start_addr=0, uram_b_start_addr=0, uram_length=0,
+            dma_start_addr=0, dma_length=0, output_size=0,
+            inst_pointer_idx=pointer)
+        e.sram_to_accelerator_memory(0, output, width)
+    finally:
+        e.release_inst_ptr(pointer)
+
+
 class BonsaiModel:
     """Offline compiler for the single resident decoder used by both model sizes."""
 
@@ -357,45 +397,10 @@ class BonsaiModel:
         return (self.address(name) if name in self.plan['regions'] else
                 self.tensor_address('token_embd.weight', scales))
 
-    def _row_address(self, dest, index, base, stride):
-        e = self.engine
-        if stride % 8 or stride // 8 > 65535:
-            raise ValueError('device table stride must fit the word-address multiplier')
-        e.generate_instruction_reg_mul_imm(dest, index, stride // 8)
-        e.generate_instruction_add_imm(dest, base >> 3)
-
     def device_embedding(self, token_reg, tmp_reg):
-        """Dequantize just one row on the device; no host weight expansion."""
-        e = self.engine
-        pointer = e.alloc_inst_ptr()
-        try:
-            self._row_address(tmp_reg, token_reg, self._embedding_address(True), self.embedding_scale_stride)
-            e.generate_instruction_pbi_init(dma_length=self.h // LANES * 2, inst_pointer_idx=pointer)
-            e.generate_instruction_pbi_inc(inst_pointer_idx=pointer,
-                                           pbi_field_select=core.PBI_FIELD.DRAM_ADDR,
-                                           general_reg_src=tmp_reg)
-            e.ue_memcpy_from_dram(0, 0, core.MEMCPY_TYPE.BRAM.value, 0, 0, inst_pointer_idx=pointer)
-            self._row_address(tmp_reg, token_reg, self._embedding_address(), self.embedding_data_stride)
-            # PBI operations consume the pointer row, then apply descriptor
-            # deltas. Prime geometry here; the arithmetic descriptor is zero.
-            e.generate_instruction_pbi_init(inst_pointer_idx=pointer, uram_row_stride_z=1,
-                                           dma_length=self.h // 4, output_size=self.h // LANES,
-                                           uram_length=self.h // LANES)
-            e.generate_instruction_pbi_inc(inst_pointer_idx=pointer,
-                                           pbi_field_select=core.PBI_FIELD.DRAM_ADDR,
-                                           general_reg_src=tmp_reg)
-            e.ue_arithmetic_op(
-                broadcast_mode=0, max_clear_en=0, stride_z=0, lalu_a=0, lalu_b=0,
-                lalu_mode=core.LALU_MODE.BYPASS.value, scalar=0,
-                uram_section=core.URAM_SECTION.URAM_A.value, uram_dst_addr=0,
-                uram_wb_addr=0, uram_write_src=core.URAM_WRITE_SRC.URAM_WRITE_BACK.value,
-                mode=core.UE_MODE.DEQUANTIZE, data_type=core.TYPE.INT2.value,
-                uram_a_start_addr=0, uram_b_start_addr=0, uram_length=0,
-                dma_start_addr=0, dma_length=0, output_size=0,
-                inst_pointer_idx=pointer)
-            e.sram_to_accelerator_memory(0, self.address('hidden'), self.h)
-        finally:
-            e.release_inst_ptr(pointer)
+        device_embedding(self.engine, token_reg, tmp_reg, self.h,
+                         self._embedding_address(), self._embedding_address(True),
+                         self.embedding_data_stride, self.embedding_scale_stride, self.address('hidden'))
 
     def _dynamic_layer(self, layer, pos, tmp, batch, sequence, bias):
         e, addr, prefix = self.engine, self.address, f'blk.{layer}.'
@@ -411,7 +416,7 @@ class BonsaiModel:
             e.rope_hf_core_decode_d64(self.d, addr('key_norm')+head*self.d*2,
                                       self._cache_address('key_cache', layer, head),
                                       addr('rope'), pos, tmp, output_pos_strided=True)
-            self._row_address(tmp, pos, self._cache_address('value_cache', layer, head), self.d*2)
+            row_address(e, tmp, pos, self._cache_address('value_cache', layer, head), self.d*2)
             e.accelerator_memcpy(addr('value')+head*self.d*2, 0, self.d*2, gr_dst_addr=tmp)
         ratio = self.q // self.kv
         for head in range(self.kv):
@@ -510,7 +515,7 @@ class BonsaiModel:
                 e.generate_instruction_add_imm(pos, LANES, sequence)
                 e.generate_instruction_shr(sequence, sequence, 7)
                 e.generate_instruction_shl(sequence, sequence, 7)
-                self._row_address(bias, pos, self.address('causal_masks'), self.mask_stride)
+                row_address(e, bias, pos, self.address('causal_masks'), self.mask_stride)
                 for layer in range(self.layers):
                     self._dynamic_layer(layer, pos, tmp, batch, sequence, bias)
                 skip_logits = e._emit_forward_skip_jz(include_logits, base)
