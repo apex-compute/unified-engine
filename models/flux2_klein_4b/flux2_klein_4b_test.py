@@ -91,6 +91,8 @@ from user_dma_core import (  # noqa: E402
 import flux2_klein_4b_ref as ref  # noqa: E402
 import flux2_klein_4b_weights as W  # noqa: E402
 import flux2_klein_4b_vae  # noqa: E402
+import ue_sram  # noqa: E402
+import nn_lib  # noqa: E402
 from nn_lib import (  # noqa: E402
     strassen_if4_cells, strassen_matmul_core_dram, strassen_online_sum_count,
     strassen_online_sums_core, strassen_online_tree,
@@ -115,6 +117,46 @@ ST_LEVEL = 1
 ST_MAX_ROWS = 1152      # most rows one call takes (bounds the private scratch)
 ST_MIN_ROWS = 128       # fewer rows per call: the plain kernel is as fast
 ST_MIN_WIDTH = 1024     # a narrower lane or K: the plain kernel is as fast
+
+
+def st_fits_sram() -> bool:
+    """nn_lib's online Strassen sums and activation hold strassen_piece_elements()-weight pieces
+    in the lower half of URAM_A; the piece follows the live bank depth, so this holds on full,
+    half and quarter banks (kept as a guard)."""
+    return nn_lib.strassen_piece_elements() // UE_VECTOR_SIZE <= ue_sram.bank_rows() // 2
+
+
+def k_max() -> int:
+    """Largest K one matmat_mul_core weight strip takes on the live activation SRAM (the
+    driver's matmat_mul_core_dynamic check: 16320 on a full bank, 8192 on half / quarter)."""
+    min_strip = 8 if ue_sram.bank_rows() <= ue_sram.hw_rows() // 4 else 16
+    return user_dma_core.ue_dot_z_rows() // min_strip * UE_VECTOR_SIZE
+
+
+def k_lanes(K: int) -> int:
+    """K-lanes a projection is split into: 1 when K fits one strip (every projection on a full
+    bank), else the fewest equal lanes of whole 64-element quant blocks that fit."""
+    kmax = k_max()
+    if K <= kmax:
+        return 1
+    for lanes in range(2, K // UE_VECTOR_SIZE + 1):
+        if K % (lanes * UE_VECTOR_SIZE) == 0 and K // lanes <= kmax:
+            return lanes
+    raise ValueError(f"K={K} has no K-lane split under {kmax}")
+
+
+def _b_bits(Bw: dict) -> int:
+    assert Bw.get("is_B_quantized"), "K-split weights are quantized B operands"
+    return 4 if Bw["data_type"] == TYPE.IF4 else 8
+
+
+def ks_lane(Bw: dict, N: int, K: int, lanes: int, lane: int) -> dict:
+    """The B operand of K-lane ``lane``: plane ``lane`` of the re-cut weight (_ks_recut)."""
+    LK = K // lanes
+    Bl = dict(Bw)
+    Bl["B_DRAM_ADDR"] += lane * N * LK * _b_bits(Bw) // 8
+    Bl["SCALE_DRAM_ADDR"] += lane * N * (LK // 64) * BPE
+    return Bl
 
 # The engine cores print a line per emitted op; a 4-step DiT program is ~10^5
 # ops, so printing is switched off while compiling (qwen3's _SILENT_MODE).
@@ -278,7 +320,13 @@ class Flux2KleinEngine(_OfflineMixin, UnifiedEngine):
         self.weight_init()
         self._st_init()
         self.tensor_init()
-        # worker engines: shared DRAM, own program slot after the primary's
+        # worker engines: shared DRAM, own program slot after the primary's.
+        # A reduced-depth bank tiles finer (and Strassen sums run in smaller pieces), so the
+        # programs grow: there each engine takes an equal share of the program window below
+        # 4 GiB (256 MiB on 2 engines, still 64 MiB on 8). A full bank keeps 64 MiB slots.
+        if ue_sram.is_reduced():
+            self.PROGRAM_SLOT = max(self.PROGRAM_SLOT,
+                                    ((1 << 32) - self._program_dram_base) // self.ne // (1 << 20) << 20)
         slot = self.PROGRAM_SLOT
         assert self._program_dram_base + self.ne * slot <= (1 << 32), "program slots exceed the 4 GiB window"
         self.workers = [
@@ -393,7 +441,7 @@ class Flux2KleinEngine(_OfflineMixin, UnifiedEngine):
         params arena above the weight image (the sum leaves of its lane, the kernel scratch)."""
         self.st, self.st_buf, self.st_bytes = {}, [], 0
         q = self.cfg["quantization"]["precision"]
-        if not self.st_groups or q not in ("if4", "int4", "fp4"):
+        if not self.st_groups or q not in ("if4", "int4", "fp4") or not st_fits_sram():
             return
         D, Dm = self.D, self.Dm
         sites = {"te": [(("te", nm), self.L, self.TE_H, self.TE_I) for nm in ("gate", "up")],
@@ -664,11 +712,16 @@ class Flux2KleinEngine(_OfflineMixin, UnifiedEngine):
                 self.cur.sram_to_accelerator_memory(0x00000, dst + r * width * BPE, width)
         self.B()
 
-    def _mm(self, M, K, N, A, OUT, mkind: str, Bw: dict, st: tuple | None = None, **kw) -> None:
+    def _mm(self, M, K, N, A, OUT, mkind: str, Bw: dict, st: tuple | None = None,
+            ks: tuple | None = None, **kw) -> None:
         """A[M,K] @ B[N,K]^T -> OUT[M,N], split over output columns.
-        st: the weight's Strassen key; when it has a plan the call goes through _mm_st."""
+        st: the weight's Strassen key; when it has a plan the call goes through _mm_st.
+        ks: (gather, partial) DRAM scratch for a K-split (_mm_ksplit) when K is too large for
+        one weight strip of the live activation SRAM (reduced banks only; full never splits)."""
         if st is not None and st in self.st:
             return self._mm_st(M, K, N, A, OUT, Bw, self.st[st], dict(kw) or None)
+        if ks is not None and k_lanes(K) > 1:
+            return self._mm_ksplit(M, K, N, A, OUT, mkind, Bw, ks, kw)
         c0, n = self._cols(N)
         if n:
             Bw = dict(Bw)
@@ -689,6 +742,67 @@ class Flux2KleinEngine(_OfflineMixin, UnifiedEngine):
                 self.cur.release_isa_reg()
             self._flops_acc += f if f else 2 * M * K * n
         self.B()
+
+    def _mm_ksplit(self, M, K, N, A, OUT, mkind: str, Bw: dict, ks: tuple, kw: dict) -> None:
+        """_mm over K-lanes (reduced activation SRAM: K past one weight strip). The same matmul
+        (same quantized B, same type) runs once per K-lane, then the partial outputs are added.
+        A's lane l (columns [l*LK, (l+1)*LK)) is gathered by strided DMA into a dense plane of
+        ``gather`` (rows split over engines); the weight's lane l is the dense (N, LK) plane l
+        the host re-cut wrote (_ks_recut). Lane 0 writes OUT, lane l > 0 writes plane l-1 of
+        ``partial``, and row-split eltwise adds fold them into OUT."""
+        assert not kw, "a K-split projection carries no epilogue (it would apply per lane)"
+        lanes = k_lanes(K)
+        LK = K // lanes
+        gather, partial = ks
+        r0, m = self._rows(M)
+        if m:
+            rows = max(1, ue_sram.near_full_elements() // LK)
+            for lane in range(lanes):
+                for s in range(r0, r0 + m, rows):
+                    t = min(rows, r0 + m - s)
+                    self.cur.accelerator_memory_to_sram(A + (s * K + lane * LK) * BPE, 0x00000, t * LK,
+                                                        stride_bytes_per_chunk=LK * BPE, stride_jump_bytes=K * BPE)
+                    self.cur.sram_to_accelerator_memory(0x00000, gather + (lane * M + s) * LK * BPE, t * LK)
+        self.B()
+        for lane in range(lanes):
+            self._mm(M, LK, N, gather + lane * M * LK * BPE,
+                     OUT if lane == 0 else partial + (lane - 1) * M * N * BPE, mkind, ks_lane(Bw, N, K, lanes, lane))
+        for lane in range(1, lanes):
+            self._elt(M, N, OUT, partial + (lane - 1) * M * N * BPE, OUT, UE_MODE.ELTWISE_ADD, mkind)
+
+    def _ks_weights(self, phase: str) -> list[tuple[dict, int, int]]:
+        """(B operand, N, K) of every K-split projection the phase's image holds (see _mm_ksplit)."""
+        if phase == "te":
+            out = [(self.te_B(li, "down"), self.TE_H, self.TE_I) for li in range(self.TE_L)]
+        else:
+            out = [(self.dbl_B(i, f"{s}_ff_out"), self.D, self.Dm) for i in range(self.N_DOUBLE) for s in ("txt", "img")]
+            out += [(self.sgl_B(i, "out_mlp"), self.D, self.Dm) for i in range(self.N_SINGLE)]
+        return [w for w in out if k_lanes(w[2]) > 1]
+
+    def _ks_recut(self, data, phase: str):
+        """Host side, per load: every K-split weight's (N, K) data and scales re-grouped in place into
+        k_lanes(K) dense (N, K/lanes) planes laid end to end (same bytes, nothing re-quantized).
+        Unchanged when the phase has none (always on a full-depth bank)."""
+        entries = self._ks_weights(phase)
+        if not entries:
+            return data
+        t0 = time.time()
+        if isinstance(data, str):
+            blob = bytearray(os.path.getsize(data))
+            with open(data, "rb") as f:
+                assert f.readinto(blob) == len(blob)
+        else:
+            blob = data if isinstance(data, bytearray) else bytearray(data)
+        buf = np.frombuffer(blob, dtype=np.uint8)
+        base = self.params_base
+        for Bw, N, K in entries:
+            lanes = k_lanes(K)
+            for addr, row in ((Bw["B_DRAM_ADDR"], K * _b_bits(Bw) // 8), (Bw["SCALE_DRAM_ADDR"], K // 64 * BPE)):
+                o = addr - base
+                plane = buf[o:o + N * row].reshape(N, lanes, row // lanes)
+                buf[o:o + N * row] = np.ascontiguousarray(plane.transpose(1, 0, 2)).reshape(-1)
+        _log(f"  [{phase} weights] {len(entries)} weights re-cut into K-lanes in {time.time() - t0:.1f}s")
+        return blob
 
     def _mm_st(self, M, K, N, A, OUT, Bw: dict, p: dict, act: dict | None) -> None:
         """_mm by Strassen: this engine's lane of the re-cut weight. The engine makes its own lane's
@@ -862,7 +976,7 @@ class Flux2KleinEngine(_OfflineMixin, UnifiedEngine):
             self._mm(L, H, I, self.TE_XN2, self.TE_GATE, "TE", self.te_B(li, "gate"), st=("te", "gate"), silu_enable=True)
             self._mm(L, H, I, self.TE_XN2, self.TE_UP, "TE", self.te_B(li, "up"), st=("te", "up"))
             self._elt(L, I, self.TE_GATE, self.TE_UP, self.TE_MULT, UE_MODE.ELTWISE_MUL, "TE")
-            self._mm(L, I, H, self.TE_MULT, self.TE_DOWN, "TE", self.te_B(li, "down"))
+            self._mm(L, I, H, self.TE_MULT, self.TE_DOWN, "TE", self.te_B(li, "down"), ks=(self.TE_GATE, self.TE_UP))
             self._elt(L, H, self.TE_RES, self.TE_DOWN, XO, UE_MODE.ELTWISE_ADD, "TE")
             if (li + 1) in self.TE_TAPS:
                 k = self.TE_TAPS.index(li + 1)
@@ -968,7 +1082,8 @@ class Flux2KleinEngine(_OfflineMixin, UnifiedEngine):
             self._mm(M, D, Dm, self.HN + rb(r0), self.MU + r0 * Dm * BPE, kM, self.dbl_B(i, f"{s}_ff_up"),
                      st=("dbl", f"{s}_ff_up"))
             self._elt(M, Dm, self.MG + r0 * Dm * BPE, self.MU + r0 * Dm * BPE, self.MM + r0 * Dm * BPE, UE_MODE.ELTWISE_MUL, kM)
-            self._mm(M, Dm, D, self.MM + r0 * Dm * BPE, self.MO + rb(r0), kM, self.dbl_B(i, f"{s}_ff_out"))
+            self._mm(M, Dm, D, self.MM + r0 * Dm * BPE, self.MO + rb(r0), kM, self.dbl_B(i, f"{s}_ff_out"),
+                     ks=(self.MG + r0 * Dm * BPE, self.MU + r0 * Dm * BPE))
             self._elt(M, D, self.MO + rb(r0), self.GATE_B[f"{s}_mlp"], self.G + rb(r0), UE_MODE.ELTWISE_MUL, kM)
             self._elt(M, D, H2 + rb(r0), self.G + rb(r0), H + rb(r0), UE_MODE.ELTWISE_ADD, kM)
         return cur
@@ -988,7 +1103,7 @@ class Flux2KleinEngine(_OfflineMixin, UnifiedEngine):
         self._joint_attention()
         self._elt(S, Dm, self.MG, self.MU, self.MM, UE_MODE.ELTWISE_MUL, "S")
         self._mm(S, D, D, self.ATT, self.AO, "S", self.sgl_B(i, "out_attn"))
-        self._mm(S, Dm, D, self.MM, self.MO, "S", self.sgl_B(i, "out_mlp"))
+        self._mm(S, Dm, D, self.MM, self.MO, "S", self.sgl_B(i, "out_mlp"), ks=(self.MG, self.MU))
         self._elt(S, D, self.AO, self.MO, self.Y, UE_MODE.ELTWISE_ADD, "S")
         self._elt(S, D, self.Y, self.GATE_B["single"], self.G, UE_MODE.ELTWISE_MUL, "S")
         self._elt(S, D, H, self.G, H2, UE_MODE.ELTWISE_ADD, "S")
@@ -1030,13 +1145,15 @@ class Flux2KleinEngine(_OfflineMixin, UnifiedEngine):
 
     def program_signature(self) -> str:
         g = self.geo
-        key = json.dumps({"h": g.height, "w": g.width, "L": g.max_sequence_length, "steps": g.num_inference_steps,
+        key = {"h": g.height, "w": g.width, "L": g.max_sequence_length, "steps": g.num_inference_steps,
                           "sigmas": [round(float(x), 7) for x in self.sigmas], "layout": self.cfg["dram_layout"],
                           "q": self.cfg["quantization"], "engines": self.ne, "emitter": self._emitter_hash(),
                           "vae_emitter": flux2_klein_4b_vae.emitter_hash(),
                           "vae_conv3x3": self.cfg["vae"].get("conv3x3_mode", "walker"), "v": 4,
-                          "strassen": {f"{g}.{n}": [p["L"], p["rows"], p["lanes"]] for (g, n), p in self.st.items()}},
-                         sort_keys=True)
+                          "strassen": {f"{g}.{n}": [p["L"], p["rows"], p["lanes"]] for (g, n), p in self.st.items()}}
+        if ue_sram.is_reduced():                          # the full-depth key stays as it was
+            key["sram_rows"] = ue_sram.bank_rows()
+        key = json.dumps(key, sort_keys=True)
         return hashlib.sha1(key.encode()).hexdigest()[:12]
 
     def _emit_phase(self, name: str, stream_fn) -> tuple[int, int, int, list[int], list[bytes]]:
@@ -1242,7 +1359,7 @@ class Flux2KleinEngine(_OfflineMixin, UnifiedEngine):
         """The token embedding table must be on the board (load_embed_table)."""
         L = self.L
         assert input_ids.shape[-1] == L
-        self._dma_blob(self._st_recut(params_te_bin, "te"), self.params_base, "TE weights")
+        self._dma_blob(self._ks_recut(self._st_recut(params_te_bin, "te"), "te"), self.params_base, "TE weights")
         self._st_zero()
         blk =self.embed_gather_block(meta, input_ids.reshape(-1).tolist())
         addr = meta["te_program_start_addr"] + meta["te_embed_gather"]["offset"]
@@ -1261,7 +1378,7 @@ class Flux2KleinEngine(_OfflineMixin, UnifiedEngine):
 
     def run_dit(self, meta: dict, noise: torch.Tensor, params_dit_bin: str,
                 prompt_embeds: torch.Tensor | None = None) -> torch.Tensor:
-        self._dma_blob(self._st_recut(params_dit_bin, "dit"), self.params_base, "DiT weights")
+        self._dma_blob(self._ks_recut(self._st_recut(params_dit_bin, "dit"), "dit"), self.params_base, "DiT weights")
         self._st_zero()
         if prompt_embeds is not None:                       # bypass the TE phase (cached / host embeds)
             self.dma_to_accelerator_memory(self.TXT_EMB_IN, prompt_embeds.reshape(self.L, self.J).to(torch.bfloat16))
@@ -1367,6 +1484,8 @@ def program_paths(cfg: dict, geo: ref.Flux2Geometry, engines: int, strassen: tup
     os.makedirs(d, exist_ok=True)
     strassen = tuple(g for g in ST_GROUPS if g in strassen)
     tag = "" if strassen == ST_DEFAULT else "_st-" + ("-".join(strassen) or "off")
+    if ue_sram.is_reduced():                              # reduced-depth programs never replace the full ones
+        tag += f"_sram{ue_sram.bank_rows()}"
     stem = os.path.join(d, f"{config_key(geo)}_e{engines}{tag}")
     return stem + ".bin", stem + ".json"
 
