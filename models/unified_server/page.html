@@ -23,6 +23,8 @@
   .top select { width:auto; min-width: 260px; font-weight: 600; }
   .sub { color: var(--muted); margin: 4px 0 16px; }
   .boardline { font-size: 13px; color: var(--muted); margin: 0 0 16px; }
+  #hardware { margin-bottom: 16px; }
+  #hardware table { margin-top: 8px; }
   .boardline a { color: var(--accent); margin-left: 8px; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:18px 20px; margin-bottom:16px; }
   label { display:block; font-size:13px; color:var(--muted); margin-bottom:4px; }
@@ -128,6 +130,12 @@
   </div>
   <p class="sub" id="blurb"></p>
   <p class="boardline" id="boardline"></p>
+
+  <details id="hardware">
+    <summary>Card hardware</summary>
+    <div class="tw"><table id="hardwaretable" aria-label="Card hardware registers"></table></div>
+    <div class="note" id="hardwarenote" role="status"></div>
+  </details>
 
   <!-- ===================== chat models ===================== -->
   <section id="detectview" hidden>
@@ -274,9 +282,45 @@ function showBoard() {
     $('boardline').textContent = 'Board: releasing…'; setTimeout(loadModels, 2000);
   };
 }
+let hardwareModel = null, hardwareRequest = 0;
+async function showHardware() {
+  const m = model(), request = ++hardwareRequest;
+  if (!m || !$('hardware').open) return;
+  try {
+    const response = await fetch('/api/hardware?model=' + encodeURIComponent(m.id));
+    if (!response.ok) throw Error('Hardware information is unavailable.');
+    const { cards } = await response.json();
+    if (request !== hardwareRequest) return;
+    const note = [];
+    const body = cards.map(c => {
+      if (c.status === 'busy') note.push(c.device + (c.read_at ? ' is in use. Last read ' + c.read_at + '.' : ' is in use. No register reading yet.'));
+      else if (c.error) note.push(c.device + ': ' + c.error);
+      return { cells: [esc(c.device), esc(c.pci_address || '—'), esc(c.pci_id || '—'), esc(c.firmware || '—'),
+        esc(c.hw_info || '—'), c.dram_gib == null ? '—' : c.dram_gib + ' GiB', c.cores ?? '—', c.lanes ?? '—',
+        c.axi_bits == null ? '—' : c.axi_bits + ' bit', esc(c.sram || '—'),
+        c.queue == null ? '—' : (c.queue ? 'on' : 'off'), c.clock_mhz == null ? '—' : c.clock_mhz.toFixed(3) + ' MHz'] };
+    });
+    $('hardwaretable').innerHTML = rows(['Device', 'PCI address', 'PCI ID', 'Firmware', 'HW_INFO (0x00A0)',
+      'DRAM', 'Cores', 'Lanes', 'AXI', 'SRAM', 'Queue', 'Clock'], body);
+    $('hardwarenote').textContent = cards.length ? note.join(' ') : 'No cards configured for this model.';
+  } catch (e) {
+    if (request === hardwareRequest) {
+      $('hardwaretable').replaceChildren();
+      $('hardwarenote').textContent = e.message;
+    }
+  }
+}
+$('hardware').ontoggle = showHardware;
 function showModel(reset) {
   const m = model(); if (!m) return;
   localSet('model', m.id);
+  if (hardwareModel !== m.id) {
+    hardwareModel = m.id;
+    $('hardwaretable').replaceChildren();
+    $('hardwarenote').textContent = '';
+    $('hardware').open = !!m.static?.devices;
+  }
+  showHardware();
   $('blurb').textContent = m.blurb;
   $('chatview').hidden = m.kind !== 'chat';
   $('fluxview').hidden = m.kind !== 'image';
@@ -308,6 +352,7 @@ function showChatStatic() {
     { cells: ['Prefill program rows', s.prefill_max ? s.prefill_max + ' per chunk (longer prompts chunked)' : '—'] },
     { cells: [`Weight file (${esc(s.weights_file.name)})`, s.weights_file.bytes ? gb(s.weights_file.bytes) : (s.engines === 10 ? (s.ready ? 'ten-shard plan found' : 'ten-shard plan missing') : 'not generated')] },
     { cells: ['Weights in board DRAM (quantized)', live ? gb(live.weights_dram_bytes) : 'known once loaded'] },
+    ...(s.devices ? [{ cells: ['Cards', s.devices.length ? s.devices.map(esc).join(', ') : 'Not configured'] }] : []),
     { cells: ['Engines', live ? live.engines : (s.engines || state.engines)] },
   ];
   if (live) body.push({ cells: ['Load (weights → DRAM) + program image', live.compile_s == null ? sec(live.load_s) : `${live.load_s.toFixed(1)} s + ${live.compile_s.toFixed(1)} s`] });
@@ -612,7 +657,7 @@ function showMetrics(bot) {
     'Decode tok/s on the engines sums every token\'s counter; the first-token rate is the single fastest point. ' +
     (mm.compile_s > 0.05 ? `This prompt length needed a program-image ${mm.compile_reused ? 'reload' : 'recompile'} on the host (${mm.compile_s.toFixed(1)} s, outside the figures above). ` : '') +
     (mm.history_dropped ? `${mm.history_dropped} earlier turn(s) were dropped to fit the prompt window. ` : '');
-  if (info.devices) $('cnote').textContent = 'Decode throughput uses elapsed wall time across all five cards.' +
+  if (info.devices) $('cnote').textContent = 'Decode throughput uses elapsed wall time on ' + info.devices.join(', ') + '.' +
     (mm.history_dropped ? ' Earlier turns dropped: ' + mm.history_dropped + '.' : '');
   $('cmetrics').hidden = false;
 }
