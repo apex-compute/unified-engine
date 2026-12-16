@@ -388,7 +388,8 @@ class Gemma3_NumericEngine(Gemma3_UnifiedEngine):
         """Load OUTPUT_NORM gamma and LM_HEAD weight (bf16) from weight_bin for torch ref."""
         wd = self.weight_defs
         block_size = self._cfg["special"]["quantization"]["block_size"]
-        # OUTPUT_NORM_WEIGHT: gamma (vector_length,)
+        # OUTPUT_NORM_WEIGHT: gamma (vector_length,), stored with the (1 + w) offset baked in
+        # like every per-layer norm (weight_bin_generate), so the reference reads it as is.
         off = wd["OUTPUT_NORM_WEIGHT"]
         sz = wd["OUTPUT_NORM_WEIGHT_SIZE"]
         gamma = user_dma_core.tensor_from_le_bytes(self.weight_bin[off : off + sz], torch.bfloat16)

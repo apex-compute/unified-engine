@@ -264,8 +264,9 @@ def weight_bin_generate(output_path: str | None = None, config_path: str | None 
         raw = (user_dma_core.tensor_le_bytes(rope_tensor) + b"\x00" * sz)[:sz]
         write_at(weight_defs[off_key], raw)
 
-    # OUTPUT_NORM
-    out_norm = model.model.norm.weight.detach().cpu().to(torch.bfloat16)
+    # OUTPUT_NORM: Gemma3RMSNorm scales by (1 + w), like every per-layer norm above;
+    # the hardware RMS norm multiplies by gamma as stored, so the offset is baked in here.
+    out_norm = (model.model.norm.weight.detach().cpu().to(torch.bfloat16).float() + gamma_offset).to(torch.bfloat16)
     sz = weight_defs["OUTPUT_NORM_WEIGHT_SIZE"]
     raw = (user_dma_core.tensor_le_bytes(out_norm) + b"\x00" * sz)[:sz]
     write_at(weight_defs["OUTPUT_NORM_WEIGHT"], raw)
