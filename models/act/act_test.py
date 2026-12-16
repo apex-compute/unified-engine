@@ -72,6 +72,7 @@ def quiet_print(*args, **kwargs):
 builtins.print = quiet_print
 
 import user_dma_core
+import ue_sram
 from user_dma_core import (
     DMA_DEVICE_H2C, DMA_DEVICE_C2H, DRAM_INSTRUCTION_ADDR,
     UE_VECTOR_SIZE, URAM_NEAR_FULL_ELEMENTS,
@@ -461,7 +462,8 @@ class ACT_UnifiedEngine(UnifiedEngine):
         st = os.stat(wp)
         with open(os.path.abspath(__file__), "rb") as f:
             code = hashlib.sha1(f.read()).hexdigest()[:10]
-        return f"{st.st_size}:{int(st.st_mtime)}:{code}"
+        rows = f":r{ue_sram.bank_rows()}" if ue_sram.is_reduced() else ""   # plan + programs depend on depth
+        return f"{st.st_size}:{int(st.st_mtime)}:{code}{rows}"
 
     def _prog_dir(self) -> str:
         return os.path.join(self.bin_dir, f"programs_e{self.NE}" + ("_wino" if self.conv_router else ""))
@@ -658,7 +660,7 @@ class ACT_UnifiedEngine(UnifiedEngine):
     def memcpy(self, ue, SRC, DST, numel):
         off = 0
         while off < numel:
-            n = min(URAM_NEAR_FULL_ELEMENTS, numel - off)
+            n = min(ue_sram.near_full_elements(), numel - off)
             ue.accelerator_memory_to_sram(SRC + off * _BPE, 0x00000, n)
             ue.sram_to_accelerator_memory(0x00000, DST + off * _BPE, n)
             off += n
@@ -687,17 +689,23 @@ class ACT_UnifiedEngine(UnifiedEngine):
     # ------------------------------------------------------------------
     # SRAM-window conv (all 3x3 convs of the net)
     # ------------------------------------------------------------------
-    SRAM_STRIP_MAX = 200 * 1024      # weight-strip elements (N_s x K_g) allowed in URAM B
+    SRAM_STRIP_MAX = 200 * 1024      # weight-strip elements (N_s x K_g) allowed in a full URAM B
+
+    @classmethod
+    def _strip_max(cls) -> int:
+        """Weight-strip elements allowed in URAM B at the live bank depth (SRAM_STRIP_MAX on full)."""
+        return ue_sram.scaled(cls.SRAM_STRIP_MAX)
     COL_SHARD_MIN_WEIGHT_BYTES = 1 << 20   # convs with more weight than this shard by output channel
 
     def _conv_plan(self, conv: dict, Cin: int, Cout: int):
         """Choose K-groups (tap subsets) and the N-strip width so one weight strip fits URAM B.
         Returns (groups, N_s) with groups = [(taps, k_cols_in_group)]; the bias ones-column rides
         in the LAST group (its K is +64)."""
+        strip_max = self._strip_max()
         taps_all = [t for g in conv["groups"] for t in g[0]]
         K1 = len(taps_all) * Cin + 64
         for N_s in (Cout, 512, 256, 128, 64):
-            if N_s <= Cout and Cout % N_s == 0 and N_s * K1 <= self.SRAM_STRIP_MAX:
+            if N_s <= Cout and Cout % N_s == 0 and N_s * K1 <= strip_max:
                 return [(taps_all, K1)], N_s
         # K-split by dy row (3 taps each); pick the widest strip that fits the largest group
         rows = [[t for t in taps_all if t // 3 == dy] for dy in range(3)]
@@ -705,7 +713,13 @@ class ACT_UnifiedEngine(UnifiedEngine):
         groups = [(r, len(r) * Cin + (64 if i == len(rows) - 1 else 0)) for i, r in enumerate(rows)]
         Kmax = max(k for _, k in groups)
         for N_s in (256, 128, 64):
-            if N_s <= Cout and Cout % N_s == 0 and N_s * Kmax <= self.SRAM_STRIP_MAX:
+            if N_s <= Cout and Cout % N_s == 0 and N_s * Kmax <= strip_max:
+                return groups, N_s
+        # reduced SRAM depth: K-split per tap (one tap per group; never reached on a full bank)
+        groups = [([t], Cin + (64 if i == len(taps_all) - 1 else 0)) for i, t in enumerate(taps_all)]
+        Kmax = Cin + 64
+        for N_s in (256, 128, 64):
+            if N_s <= Cout and Cout % N_s == 0 and N_s * Kmax <= strip_max:
                 return groups, N_s
         raise AssertionError(f"no SRAM conv plan for Cin={Cin} Cout={Cout}")
 
@@ -790,15 +804,16 @@ class ACT_UnifiedEngine(UnifiedEngine):
 
         # URAM B: weight strip + zero row.  URAM A: input rows, staging row, output chunk.
         B_W, B_Z = 0x80000, 0x80000 + N_s * Kmax * _BPE
-        assert N_s * Kmax + 3 * Cin <= URAM_NEAR_FULL_ELEMENTS
+        near_full = ue_sram.near_full_elements()
+        assert N_s * Kmax + 3 * Cin <= near_full
 
         def a_need(rows):
             nin = (rows + 2 if stride == 1 else 2 * rows + 2) * Wp_in * Cin
             return nin + Kst + rows * W * N_s
         rows_per = h1 - h0
-        while rows_per > 1 and a_need(rows_per) > URAM_NEAR_FULL_ELEMENTS:
+        while rows_per > 1 and a_need(rows_per) > near_full:
             rows_per -= 1
-        assert a_need(rows_per) <= URAM_NEAR_FULL_ELEMENTS, (rows_per, a_need(rows_per))
+        assert a_need(rows_per) <= near_full, (rows_per, a_need(rows_per))
         ue.accelerator_memory_to_sram(self.ZERO_ROW, B_Z, 3 * Cin)
 
         for c0 in range(h0, h1, rows_per):
@@ -866,7 +881,7 @@ class ACT_UnifiedEngine(UnifiedEngine):
             relu_enable=residual is None, band=(h0, h1, 0, W), params_ue=self, cache=self._wino_cache,
             scratch_addr=arena + dense, scratch_bytes=self.WINO_ARENA_BYTES - dense) * (h1 - h0) // g.H
         strided = dict(stride_bytes_per_chunk=row * _BPE, stride_jump_bytes=g.Wp * C * _BPE)
-        step = URAM_NEAR_FULL_ELEMENTS // row
+        step = ue_sram.near_full_elements() // row
         for r0 in range(h0, h1, step):
             n = min(step, h1 - r0) * row
             src, dst = arena + (r0 - h0) * row * _BPE, out_buf + g.idx(r0, 0) * C * _BPE
@@ -921,7 +936,7 @@ class ACT_UnifiedEngine(UnifiedEngine):
                 pb, ow = (1, -1) if dx == -1 else (dx, 0)
                 taps.append(planes[pa * 2 + pb] + (base + oh * g.Wp + ow) * C * _BPE)
         ROWB = C * _BPE
-        CH = 1024                                   # rows per chunk
+        CH = ue_sram.scaled(1024)                   # rows per chunk (1024 on a full bank)
         A_TAP, A_TMP, A_RELU = 0x00000, CH * ROWB, 2 * CH * ROWB
         B_OUT, B_EYE = 0x80000, 0x80000 + CH * ROWB
         ue.accelerator_memory_to_sram(self.IDENTITY_64, B_EYE, 64 * 64)
