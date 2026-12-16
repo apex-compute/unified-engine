@@ -385,6 +385,9 @@ def _build_memory_plan(payload: dict, winograd_layers=()):
             source = layouts[operation["inputs"][0]]
             scratch_bytes = max(scratch_bytes, yolov5_winograd.SCRATCH_BYTES
                                 + yolov5_winograd.padded_bytes(source))
+    if _reduced_bank():
+        # Sub-vector conv chunks spill their tile here (see _scatter_conv_tile).
+        scratch_bytes = max(scratch_bytes, _spill_bytes())
     scratch_address = _align_up(cursor, _LINE_BYTES)
     cursor = scratch_address + scratch_bytes
     if cursor > TENSOR_LIMIT:
@@ -435,7 +438,13 @@ def _expanded_channel_weights(
 
 def _prepare_conv_plan(operation: dict, weight: dict, source: _PackedMap,
                        destination: _PackedMap, image: _ImageBuilder, *,
-                       min_oc_chunk: int = 64) -> dict:
+                       min_oc_chunk: int | None = None) -> dict:
+    if min_oc_chunk is None:
+        # Whole 64-channel chunks on a full bank (unchanged programs). A reduced
+        # activation-SRAM bank holds fewer weight blocks, so a wide layer may only
+        # fit an OC32/16/8 chunk; _scatter_conv_tile writes those per row and
+        # shard_conv splits them by tile (as unet / bigcodec / dpdfnet do).
+        min_oc_chunk = 64 if user_dma_core.URAM_ROWS >= user_dma_core.engine_config.URAM_HW_ROWS else 8
     precision = weight["precision"]
     data_type = user_dma_core.TYPE[precision.upper()]
     codes = _unpack_codes(
@@ -623,11 +632,42 @@ def _stage_conv_window(engine: _WholeGraphEngine, source: _PackedMap,
             memcpy_length_bytes=row_bytes)
 
 
+def _reduced_bank() -> bool:
+    return user_dma_core.URAM_ROWS < user_dma_core.engine_config.URAM_HW_ROWS
+
+
+def _spill_bytes() -> int:
+    """A conv tile's writeback never exceeds one live URAM bank."""
+    return _align_up(user_dma_core.URAM_BANK_BYTES, _LINE_BYTES)
+
+
 def _scatter_conv_tile(engine: _WholeGraphEngine, destination: _PackedMap,
-                       tile, oc0: int, oc_chunk: int) -> None:
+                       tile, oc0: int, oc_chunk: int, spill: int | None = None) -> None:
     oy, ox, th, tw = (int(value) for value in tile[:4])
     source_row_bytes = tw * oc_chunk * 2
     destination_pixel_bytes = destination.physical_channels * 2
+    if oc_chunk != destination.physical_channels and th > 1 and source_row_bytes % _LINE_BYTES:
+        # A sub-vector chunk (reduced SRAM banks only) packs tile rows that do not start
+        # on an SRAM line, and a DMA cannot start mid-line. Spill the tile to this
+        # engine's DRAM scratch, then bring each row back to an aligned line.
+        if spill is None:
+            raise RuntimeError(
+                f"OC{oc_chunk} tile rows of {source_row_bytes} bytes are not line aligned "
+                "and no spill scratch was given")
+        engine.sram_to_accelerator_memory(
+            _WB_SRAM_ADDRESS, spill, 0, memcpy_length_bytes=th * source_row_bytes)
+        for row in range(th):
+            engine.accelerator_memory_to_sram(
+                spill + row * source_row_bytes, _WB_SRAM_ADDRESS, 0,
+                memcpy_length_bytes=source_row_bytes)
+            _copy_contiguous_or_strided_write(
+                engine, sram=_WB_SRAM_ADDRESS,
+                destination=destination.address + (
+                    ((oy + row) * destination.width + ox)
+                    * destination_pixel_bytes + oc0 * 2),
+                total=source_row_bytes, chunk=oc_chunk * 2,
+                jump=destination_pixel_bytes)
+        return
     if oc_chunk == destination.physical_channels:
         destination_address = destination.address + (
             (oy * destination.width + ox) * destination_pixel_bytes)
@@ -649,7 +689,7 @@ def _scatter_conv_tile(engine: _WholeGraphEngine, destination: _PackedMap,
 
 
 def _emit_conv(engine: _WholeGraphEngine, plan: dict,
-               zero_address: int, select=None) -> None:
+               zero_address: int, select=None, spill: int | None = None) -> None:
     """``select(chunk_index, tile_index)`` keeps a subset of the work (one
     engine's share); ``None`` emits everything in the original order."""
     operation = plan["operation"]
@@ -693,7 +733,7 @@ def _emit_conv(engine: _WholeGraphEngine, plan: dict,
                     c_in=plan["convolution_c"],
                     weight_reuse=True)
                 _scatter_conv_tile(
-                    engine, destination, tile, oc0, plan["oc_chunk"])
+                    engine, destination, tile, oc0, plan["oc_chunk"], spill)
 
 
 def shard_conv(group, plan: dict, emit) -> None:
@@ -727,12 +767,17 @@ def shard_conv(group, plan: dict, emit) -> None:
     group.parallel(count, run_tiles, areas)
 
 
-def _shard_native_conv(group, plan: dict, zero_address: int) -> None:
+def _shard_native_conv(group, plan: dict, zero_address: int,
+                       scratch_address: int | None = None) -> None:
+    # Sub-vector chunks (reduced banks) need a per-engine spill (_scatter_conv_tile).
+    sub = plan["oc_chunk"] % user_dma_core.UE_VECTOR_SIZE != 0 and scratch_address is not None
     if group.single:
-        _emit_conv(group.primary, plan, zero_address)
+        _emit_conv(group.primary, plan, zero_address,
+                   spill=scratch_address if sub else None)
         return
-    shard_conv(group, plan, lambda engine, _index, select: _emit_conv(
-        engine, plan, zero_address, select))
+    shard_conv(group, plan, lambda engine, index, select: _emit_conv(
+        engine, plan, zero_address, select,
+        spill=group.scratch(index, scratch_address) if sub else None))
 
 
 def _maxpool_rows(operation: dict, source: _PackedMap):
@@ -1061,7 +1106,8 @@ def _compile_precompiled_hardware(payload: dict, *, winograd: bool = False,
     # scratch (the padded input map stays shared and row-split).
     group = wge.EngineGroup(
         engine, engines, make_engine=_WorkerEmitter,
-        worker_scratch_bytes=yolov5_winograd.SCRATCH_BYTES if winograd_layers else 0)
+        worker_scratch_bytes=max(yolov5_winograd.SCRATCH_BYTES if winograd_layers else 0,
+                                 _spill_bytes() if _reduced_bank() else 0))
     entries = []
     engine.start_capture()
     group.begin()
@@ -1075,7 +1121,8 @@ def _compile_precompiled_hardware(payload: dict, *, winograd: bool = False,
                     group, conv_plans[operation["name"]], scratch_address,
                     zero_address, _ACT_TEMPLATE_BYTES)
             else:
-                _shard_native_conv(group, conv_plans[operation["name"]], zero_address)
+                _shard_native_conv(group, conv_plans[operation["name"]], zero_address,
+                                   scratch_address)
         elif operation["op"] == "attention":
             # Not row-local (every query reads every key): primary only.
             group.on_primary(lambda primary, operation=operation: yolo_attention.emit(
