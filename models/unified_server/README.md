@@ -12,6 +12,8 @@ One web page for the models that run on the board, picked from a dropdown:
 | Qwen3.8 27B | text, image | five cards, 8,192-token context |
 | GPT-OSS 20B | text | five cards, 8,192-token context, streams the Harmony final answer |
 | Gemma 4 26B-A4B | text, image | five cards, 8,192-token context, tensor-parallel vision encoder |
+| Ternary Bonsai 1.7B and 8B | text | resident INT2 decoder on one card, 4,096-token context |
+| Bonsai 2.5 27B | text | row-sharded INT2 projections on three 4 GiB cards, host attention and KV cache |
 | YOLO26s-OBB | image | oriented object detection on one engine, returns an annotated image |
 | FLUX.2 [klein] 4B | text → image | text encoder, diffusion transformer, VAE decoder |
 
@@ -26,6 +28,7 @@ One web page for the models that run on the board, picked from a dropdown:
 | `--engines` | 8 | engines for the single-card chat models |
 | `--dev` | xdma0 | device for single-card models and YOLO26 |
 | `--tp-devices` | first five cards in PCI order | five comma-separated XDMA names in shard order, also configurable through `APEX_TP_DEVICES` |
+| `--bonsai-devices` | `BONSAI_DEVICES` | three comma-separated INT2 XDMA names or PCI addresses, in shard order |
 | `--python` | this interpreter | interpreter for the runners |
 | `--reload-per-image` | off | FLUX: untick "keep the board loaded" by default (weights reloaded per image) |
 
@@ -118,6 +121,7 @@ as its own server.
 
 | Method | Path | Body / result |
 |---|---|---|
+| GET | `/api/hardware?model=bonsai25` | PCI identities, firmware and decoded HW_INFO for the selected model’s cards |
 | GET | `/api/models` | models, static figures, resident process, FLUX configs |
 | POST | `/api/chat` | `{model, messages:[{role, content}], image?:{name, data(base64)}, audio?:{...}, max_new_tokens}` → `{id}` |
 | POST | `/api/detect` | `{image: {name, data}}` with base64 data → `{id, position}` |
@@ -136,6 +140,39 @@ The models' own artifacts, built once by their test scripts:
 `models/gemma4_e4b/gemma4_e4b_bin/params.bin` (a chat model without them
 generates them on first load, which takes minutes), and the FLUX program sets
 under `models/flux2_klein_4b/flux2_klein_4b_bin/programs/`.
+
+### Bonsai
+
+Select **Bonsai 2.5 27B (3 cards)** in the model picker. Set
+`BONSAI25_MODEL_DIR` to the local PrismML Bonsai 2.5 27B MLX checkpoint
+directory containing `config.json`, `model.safetensors`, the tokenizer, chat
+template and generation config. [Checkpoint files](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit/tree/aa432fd0e17612f6684e728d4d3c42b6656bcabb)
+
+For example, on Octo run the server with
+
+```bash
+export BONSAI25_MODEL_DIR="$HOME/bonsai25/model"
+python models/unified_server/unified_server.py --host 0.0.0.0 --port 8080 \
+  --bonsai-devices 0000:02:00.0,0000:03:00.0,0000:04:00.0
+```
+
+Each selected card needs a 128-lane INT2 queue-mode image and at least 4 GiB
+of DRAM. **Card hardware** shows one row per selected card with its XDMA name,
+PCI address and ID, firmware register, raw HW_INFO (0x00A0), DRAM size, cores,
+lanes, AXI width, SRAM size, queue mode and clock. An idle card is read under
+its board lease. While a runner owns it, the page shows the last read time.
+The panel also works for the other models when expanded. The server loads
+the model once, replays each conversation with the checkpoint chat template,
+and streams the answer. The token control defaults to the checkpoint context.
+Generation stops at EOS, the requested output length, or the remaining context.
+The three-card job reports hardware program launches per card in its metrics.
+
+The 1.7B and 8B choices use one engine on the first configured Bonsai card,
+or `--dev` on a single-card server. They prepare the pinned weights, tokenizer
+and 4,096-token decoder bundle on first use. The 8B requires a 4 GiB card.
+Switching models or clicking **release the board** releases the resident worker.
+
+### Five-card models
 
 For the five-card models, follow the slicing and embedding steps in the
 [multi-card setup guide](../apex-tp-llm/README.md#installation). Set

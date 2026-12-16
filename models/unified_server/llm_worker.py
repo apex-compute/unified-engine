@@ -36,6 +36,7 @@ import threading
 import time
 import traceback
 
+import bonsai_models
 import tp_models
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -902,14 +903,30 @@ class QwenBackend:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--model", required=True, choices=("gemma3", "gemma4_e2b", "gemma4_e4b", "qwen2.5_omni_7b", *tp_models.MODELS))
+    ap.add_argument("--model", required=True, choices=("gemma3", "gemma4_e2b", "gemma4_e4b", "qwen2.5_omni_7b", *tp_models.MODELS, *bonsai_models.MODELS))
     ap.add_argument("--engines", type=int, default=8)
     ap.add_argument("--dev", default="xdma0")
     ap.add_argument("--tp-devices", default="", help="five comma-separated XDMA names")
+    ap.add_argument("--bonsai-devices", type=bonsai_models.device_group, default=())
     args = ap.parse_args(argv)
     os.chdir(ROOT)
 
     try:
+        if args.model in bonsai_models.MODELS:
+            # Configure the SDK only in the isolated INT2 worker, before driver import.
+            os.environ.update(ANDROMEDA_INT2="1", ANDROMEDA_VECTOR_SIZE="128")
+            sys.path.insert(0, ROOT)
+            devices = args.bonsai_devices
+            if args.model == "bonsai25" and not devices:
+                raise ValueError("Configure three INT2 cards with --bonsai-devices")
+            if args.model != "bonsai25":
+                devices = (devices[0] if devices else args.dev,)
+            stop = threading.Event()
+            backend = bonsai_models.Chat(args.model, devices, stop, lambda phase: emit("status", text=phase))
+            try:
+                return serve_requests(backend, stop)
+            finally:
+                backend.close()
         if args.model in tp_models.MODELS:
             def serve(**runtime):
                 stop = threading.Event()
@@ -968,7 +985,7 @@ def serve_requests(backend, stop):
             emit("result", id=rid, metrics=metrics)
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
-            fatal = isinstance(backend, tp_models.Chat) and not isinstance(e, ValueError)
+            fatal = isinstance(backend, (tp_models.Chat, bonsai_models.Chat)) and not isinstance(e, ValueError)
             emit("error", id=rid, error=f"{type(e).__name__}: {e}", fatal=fatal)
             if fatal:
                 return 1

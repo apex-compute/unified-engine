@@ -121,12 +121,9 @@ def _user_device(device: str, base_addr: int | None) -> tuple[str, int]:
     return path, base
 
 
-def probe_hardware_info(device: str = "xdma0", base_addr: int | None = None) -> HardwareInfo:
-    """Read HW_INFO using only the standard library, before host ABI import.
-
-    Hold the normal board lease for the read. Execution later reads HW_INFO
-    again under its own lease, rejecting a board reprogrammed between phases.
-    """
+def probe_registers(device: str, offsets: tuple[int, ...], base_addr: int | None = None,
+                    *, wait_seconds: float | None = None) -> tuple[int, ...]:
+    """Read 32-bit registers from one user BAR under one board lease."""
     import contextlib
     import os
     import struct
@@ -142,19 +139,32 @@ def probe_hardware_info(device: str = "xdma0", base_addr: int | None = None) -> 
         if not pcie_lock.disabled() and pcie_lock.inherited_holder(device) is None:
             # Keep --json/--vector-size stdout machine-readable while waiting.
             with contextlib.redirect_stdout(sys.stderr):
-                lock_fd = pcie_lock.acquire(device)
+                try:
+                    lock_fd = pcie_lock.acquire(device, wait_seconds)
+                except RuntimeError as exc:
+                    if wait_seconds != 0:
+                        raise
+                    raise BlockingIOError(f"{device} is in use") from exc
         fd = os.open(path, os.O_RDONLY)
         try:
-            raw = os.pread(fd, 4, base + UE_HW_INFO_ADDR)
+            values = []
+            for offset in offsets:
+                raw = os.pread(fd, 4, base + offset)
+                if len(raw) != 4:
+                    raise OSError(f"Short read from {path} register {offset:#06x}: expected 4 bytes, got {len(raw)}")
+                values.append(struct.unpack("=I", raw)[0])
+            return tuple(values)
         finally:
             os.close(fd)
-        if len(raw) != 4:
-            raise OSError(f"Short read from {path} HW_INFO: expected 4 bytes, got {len(raw)}")
-        # The user BAR follows the driver's native-endian register ABI.
-        return decode_hardware_info(struct.unpack("=I", raw)[0])
     finally:
         if lock_fd is not None:
             pcie_lock.release(device, lock_fd)
+
+
+def probe_hardware_info(device: str = "xdma0", base_addr: int | None = None) -> HardwareInfo:
+    """Read and decode HW_INFO under the normal board lease before host ABI import."""
+    raw, = probe_registers(device, (UE_HW_INFO_ADDR,), base_addr)
+    return decode_hardware_info(raw)
 
 
 def main(argv=None) -> int:
