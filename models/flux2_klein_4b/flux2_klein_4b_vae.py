@@ -86,6 +86,7 @@ for p in (ROOT, HERE):
 import user_dma_core as udc  # noqa: E402
 from user_dma_core import TYPE, UE_VECTOR_SIZE, INSTRUCTION_SIZE_BYTES, TensorFormats, StorageFormat  # noqa: E402
 import flux2_klein_4b_weights as W  # noqa: E402
+import ue_sram  # noqa: E402
 
 LINE = UE_VECTOR_SIZE * 2          # one 64-lane bf16 URAM line (bytes)
 URAM_B = 0x80000                   # URAM bank B byte offset
@@ -94,8 +95,35 @@ MAP_ALIGN = 256 * 1024             # map buffers are padded so round-based ops m
 K_PIECE = 8192                     # ladder reduction piece (rows) per matmul
 GN_FLUSH = udc.GROUP_NORM_MAX_ACC_DEPTH
 MM9_MAX_M = 2048                   # pixels per row-block matmul of a 3x3 conv (R = MM9_MAX_M // Wp rows)
-WEIGHT_REUSE_BANK = 512 * 1024     # URAM_B: the one [oc][tap] weight pattern a weight_reuse launch holds
+WEIGHT_REUSE_BANK = 512 * 1024     # URAM_B (full depth): the one [oc][tap] weight pattern a weight_reuse launch holds
 CONV_WB_CANDIDATES = (0x300, 0x600, 0x900, 0xC00)   # URAM_A lines below the conv writeback: the window region
+# (full depth; both scale with the live bank depth through ue_sram: weight_reuse_bank(), conv_wb_candidates())
+
+
+def weight_reuse_bank() -> int:
+    return ue_sram.scaled(WEIGHT_REUSE_BANK)
+
+
+def conv_wb_candidates() -> tuple:
+    return tuple(ue_sram.sram_row(wb) for wb in CONV_WB_CANDIDATES)
+
+
+def plan_group_norm(C, Hp, Wp, groups):
+    """udc.plan_group_norm with the slot budget this module's passes need: the stats pass keeps four
+    slot_lines regions in URAM_B (repeat, zeros, copy, acc). On a full bank that is the driver's plan
+    as is (1024-line slots); a reduced bank caps slot_lines at a quarter of its rows."""
+    plan = udc.plan_group_norm(C, Hp, Wp, groups)
+    budget = ue_sram.bank_rows() // 4
+    ct, slots, slot_lines = plan[0], plan[1], plan[2]
+    if slot_lines <= budget:
+        return plan
+    assert ct <= budget, f"GroupNorm: one pixel ({ct} lines) exceeds the {budget}-line slot budget"
+    slots = min(budget // ct, Hp * Wp)
+    slot_lines = slots * ct
+    n_full, tail = divmod(Hp * Wp, slots)
+    n_chunks = n_full + (1 if tail else 0)
+    flush_every = min(max(1, udc.GROUP_NORM_MAX_ACC_DEPTH), max(1, n_chunks))
+    return (ct, slots, slot_lines, n_full, tail, flush_every, -(-n_chunks // flush_every))
 WINO_BUDGET = 32 << 20             # conv2d_auto Winograd scratch (D + M planes) per engine (bytes)
 
 
@@ -289,7 +317,7 @@ class Flux2VaeOneShot:
         out_h, out_w, oc_chunk, tiles = udc.plan_conv2d_layer_tiles(
             c_in=C, oc_count=OC, in_h=H, in_w=Wd, kernel_h=kh, kernel_w=kw, stride_s=1,
             pad=pad, pad_h=pad, dilation=1, gather=use_gather, bias_enabled=True, wb_uram_addr=wb_lines,
-            weight_block_limit=4096 if self.native else udc.SCALE_BRAM_ELEMENTS)
+            weight_block_limit=ue_sram.bank_rows() if self.native else udc.SCALE_BRAM_ELEMENTS)
         groups, act_bytes, chunk_out = udc.conv2d_tiled_dram_layout(tiles, ct, oc_chunk)
         sg = max(groups, key=lambda g: g[2] * g[3])
         return dict(ct=ct, taps=taps, chunks=chunks, use_gather=use_gather, out_h=out_h, out_w=out_w,
@@ -301,7 +329,7 @@ class Flux2VaeOneShot:
         """The URAM split with the fewest tiles that still gives every engine one
         (the weight pattern is re-DMA'd per launch, so fewer, larger tiles amortise it)."""
         best = None
-        for wb in CONV_WB_CANDIDATES:
+        for wb in conv_wb_candidates():
             g = self._conv_geometry(C, H, Wd, OC, kh, kw, pad, wb)
             n = len(g["tiles"])
             key = (n >= self.ne, -n if n >= self.ne else n)      # enough tiles first, then the fewest
@@ -443,7 +471,7 @@ class Flux2VaeOneShot:
         g = self._best_conv_geometry(C, H, Wd, OC_eff, kh, kw, pad)
         n_oc, nck = g["oc_chunk"], g["n_chunks"]
         block_bytes = n_oc * g["blocks_per_oc"] * (2 * UE_VECTOR_SIZE if self.native else UE_VECTOR_SIZE)
-        assert block_bytes <= WEIGHT_REUSE_BANK, f"{key}: weight pattern {block_bytes} B exceeds URAM_B"
+        assert block_bytes <= weight_reuse_bank(), f"{key}: weight pattern {block_bytes} B exceeds URAM_B"
         if not self._dry and key in self.conv_chunks:
             raise RuntimeError(key)
         WBLK = [self._calloc(block_bytes) for _ in range(nck)]
@@ -538,14 +566,19 @@ class Flux2VaeOneShot:
         """GroupNorm, with the SiLU that follows it fused into the apply pass when ``silu``."""
         C, H, Wd = x.shape()
         ct = x.ct
-        (_, slots, slot_lines, n_full, tail, flush_every, _nf) = udc.plan_group_norm(C, x.Hp, x.Wp, self.groups)
+        (_, slots, slot_lines, n_full, tail, flush_every, _nf) = plan_group_norm(C, x.Hp, x.Wp, self.groups)
         n_chunks = n_full + (1 if tail else 0)
         chunk_bytes = slot_lines * LINE
-        assert 2 * slot_lines <= 4096 and 4 * slot_lines <= 4096
+        assert 4 * slot_lines <= ue_sram.bank_rows()
         ranges = _split(n_chunks, self.ne)
         n_fl = [-(-(b - a) // flush_every) if b > a else 0 for a, b in ranges]
+        # a reduction piece is K = blocks * slots rows: a 64-multiple. Fewer than 64 slots (a quarter
+        # bank at 512 channels) -> every engine's flush blocks padded to a multiple of u with zero blocks
+        u = UE_VECTOR_SIZE // math.gcd(slots, UE_VECTOR_SIZE)
+        n_pad = [-(-n // u) * u - n for n in n_fl]
+        n_fl = [n + p for n, p in zip(n_fl, n_pad)]
         F = sum(n_fl)
-        bpp = max(1, K_PIECE // slots)                             # flush blocks per reduction piece
+        bpp = max(u, K_PIECE // slots // u * u)                    # flush blocks per reduction piece
         # every engine reduces its own flush blocks (global indices [b0, b1)) in pieces; the partial
         # sums meet in a shared row per engine after a barrier
         starts = [sum(n_fl[:e]) for e in range(self.ne)]
@@ -563,10 +596,10 @@ class Flux2VaeOneShot:
                     REP=self._scratch(f"gn_REP{e}", 3 * chunk_bytes)) for e in range(self.ne)]
         out = self._new_buf("padded", C, H, Wd)
         if silu:
-            assert slot_lines % 2 == 0 and 3 * slot_lines <= 4096 and slot_lines + slot_lines // 2 <= 0xFFF
+            assert slot_lines % 2 == 0 and 3 * slot_lines <= ue_sram.bank_rows() and slot_lines + slot_lines // 2 <= 0xFFF
         self._step("gn", key + ".silu" if silu else key, out,
                    dict(x=x, out=out, C=C, ct=ct, slots=slots, slot_lines=slot_lines, n_full=n_full,
-                        tail=tail, flush_every=flush_every, ranges=ranges, n_fl=n_fl, F=F,
+                        tail=tail, flush_every=flush_every, ranges=ranges, n_fl=n_fl, n_pad=n_pad, F=F,
                         pieces=pieces, SUM=SUM, SQ=SQ, SH=SH, sum_off=sum_off, per=per, gamma=gamma,
                         beta=beta, chunk_bytes=chunk_bytes, n_pix=H * Wd, silu=silu))
         return out
@@ -574,7 +607,7 @@ class Flux2VaeOneShot:
     def add(self, x: Buf, y: Buf, key: str):
         assert x.shape() == y.shape() and x.layout == y.layout
         total_lines = x.lines
-        round_lines = min(udc.URAM_NEAR_FULL_SIZE // LINE, 4096)
+        round_lines = min(udc.URAM_NEAR_FULL_SIZE // LINE, ue_sram.bank_rows())
         n_rounds = -(-total_lines // round_lines)
         out = self._new_buf(x.layout, *x.shape())
         self._step("add", key, out, dict(x=x, y=y, out=out, total_lines=total_lines, round_lines=round_lines,
@@ -648,12 +681,16 @@ class Flux2VaeOneShot:
             return
         px = b.ct * LINE
         row = b.Wp * px
-        assert row <= udc.URAM_NEAR_FULL_SIZE
-        self._load(self.consts["ZERO"], URAM_B, max(row, b.H * px))
-        self._store(URAM_B, b.addr, row)                                         # top row
-        self._store(URAM_B, b.addr + (b.Hp - 1) * row, row)                      # bottom row
-        self._store(URAM_B, b.addr + row, b.H * px, chunk=px, jump=row)          # left column
-        self._store(URAM_B, b.addr + row + (b.Wp - 1) * px, b.H * px, chunk=px, jump=row)   # right column
+        # one zero block: the whole row and column when they fit the live bank, else pieces of it
+        zb = min(max(row, b.H * px), udc.URAM_NEAR_FULL_SIZE // px * px)
+        self._load(self.consts["ZERO"], URAM_B, zb)
+        for r in (0, (b.Hp - 1) * row):                                          # top, bottom row
+            for off in range(0, row, zb):
+                self._store(URAM_B, b.addr + r + off, min(zb, row - off))
+        n = zb // px
+        for c in (0, (b.Wp - 1) * px):                                           # left, right column
+            for y in range(0, b.H, n):
+                self._store(URAM_B, b.addr + (1 + y) * row + c, min(n, b.H - y) * px, chunk=px, jump=row)
 
     def _loop_store(self, sram, dram, nbytes, count):
         """Write the same URAM block ``count`` times to consecutive DRAM slots."""
@@ -854,6 +891,9 @@ class Flux2VaeOneShot:
                     self._store(b_ln(B_ACC), base + (j // fe) * cb, cb)
                     if i != c1 - 1:
                         self._load(ZERO, b_ln(B_ACC), cb)
+            n_pad = st.get("n_pad", [0] * self.ne)[e]
+            for j in range(n_pad):                                   # zero pad blocks (see gn: u)
+                self._store(b_ln(B_ZERO), base + (st["n_fl"][e] - n_pad + j) * cb, cb)
 
         def reduce_(region, scale, shared):
             """This engine column-sums ITS flush blocks on the ladder (pieces of <= K_PIECE rows) into a
@@ -995,13 +1035,15 @@ class Flux2VaeOneShot:
         row_in = x.Wp * px
         row_out = out.Wp * px
         y0, y1 = st["ranges"][e]
-        assert x.W * px <= udc.URAM_NEAR_FULL_SIZE
+        n = min(x.W, udc.URAM_NEAR_FULL_SIZE // px)                 # input pixels per load (a whole row on a full bank)
         for y in range(y0, y1):
-            self._load(x.addr + ((y + x.border) * x.Wp + x.border) * px, 0, x.W * px)
-            for a in (0, 1):
-                for b in (0, 1):
-                    self._store(0, out.addr + ((2 * y + a + 1) * out.Wp + 1 + b) * px, x.W * px,
-                                chunk=px, jump=2 * px)
+            for x0 in range(0, x.W, n):
+                w = min(n, x.W - x0)
+                self._load(x.addr + ((y + x.border) * x.Wp + x.border + x0) * px, 0, w * px)
+                for a in (0, 1):
+                    for b in (0, 1):
+                        self._store(0, out.addr + ((2 * y + a + 1) * out.Wp + 1 + b + 2 * x0) * px, w * px,
+                                    chunk=px, jump=2 * px)
         if e == 0:
             self._zero_borders(out)
         self._B()

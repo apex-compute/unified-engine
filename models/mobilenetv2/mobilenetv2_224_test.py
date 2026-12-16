@@ -60,6 +60,7 @@ def quiet_print(*args, **kwargs):
 builtins.print = quiet_print
 
 import user_dma_core
+import ue_sram
 sys.path.insert(0, SCRIPT_DIR)
 from mbv2_multi_engine import RowShardMixin, resolve_engines
 from user_dma_core import (
@@ -229,7 +230,7 @@ def _install_flop_meter(ue, shared: dict | None = None) -> dict:
 def dram_zero_fill(ue: UnifiedEngine, DRAM_ADDR: int, num_elements: int) -> None:
     """Fill a DRAM region with zeros using SRAM as staging buffer."""
     from user_dma_core import URAM_SECTION, URAM_START_ADDR
-    chunk_elems = min(URAM_NEAR_FULL_ELEMENTS, num_elements)
+    chunk_elems = min(ue_sram.near_full_elements(), num_elements)
     zeros = torch.zeros(chunk_elems, dtype=torch.bfloat16)
     zeros_dram = ue.get_params_dram_addr()
     ue.allocate_params_dram(chunk_elems * _BPE)
@@ -307,7 +308,7 @@ def conv2d_3x3_stride2_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM
     K = 9 * C_in
     H_out = (H_in - 1) // 2 + 1
     W_out = (W_in - 1) // 2 + 1
-    W_CHUNK = max(1, URAM_NEAR_FULL_ELEMENTS // K)
+    W_CHUNK = max(1, ue_sram.near_full_elements() // K)
     for h_out in (range(H_out) if rows is None else range(*rows)):
         h_in = h_out * 2
         for w_start in range(0, W_out, W_CHUNK):
@@ -383,10 +384,10 @@ def conv2d_3x3_dw_tapwise_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_D
     # SRAM layout (128-byte aligned, banks A/B kept disjoint where eltwise
     # ops require it: eltwise_mul/eltwise_add both assert A and B sit in
     # different URAMs).
-    A_SRAM    = 0x10000  # URAM_A — gathered shifted-input slab
-    B_SRAM    = 0x80000  # URAM_B — weight tile / bias tile
-    TEMP_SRAM = 0x40000  # URAM_A — eltwise_mul output (different bank from ACC)
-    ACC_SRAM  = 0xC0000  # URAM_B — running accumulator
+    A_SRAM    = ue_sram.sram(0x10000)  # URAM_A — gathered shifted-input slab
+    B_SRAM    = ue_sram.sram(0x80000)  # URAM_B — weight tile / bias tile
+    TEMP_SRAM = ue_sram.sram(0x40000)  # URAM_A — eltwise_mul output (different bank from ACC)
+    ACC_SRAM  = ue_sram.sram(0xC0000)  # URAM_B — running accumulator
     SCAT_SRAM = 0x00000  # URAM_A — scratch for the final strided scatter
 
     W_chunk = min(W_chunk_max, W_out)
@@ -505,7 +506,7 @@ def eltwise_add_dram(ue: UnifiedEngine, A_ADDR: int, B_ADDR: int,
     """Element-wise add of two DRAM buffers, written back to OUT_ADDR.
     Used for the residual connection in inverted residual blocks.
     """
-    chunk = min(URAM_NEAR_FULL_ELEMENTS, num_elements)
+    chunk = min(ue_sram.near_full_elements(), num_elements)
     offset = 0
     while offset < num_elements:
         take = min(chunk, num_elements - offset)
@@ -955,10 +956,10 @@ class MobileNetV2_UnifiedEngine(RowShardMixin, UnifiedEngine):
         self.block_tensors: list[dict] = []
         # IM2COL scratch sized to the worst case across stem/depthwise.
         max_im2col_dw = max(
-            max(1, URAM_NEAR_FULL_ELEMENTS // (9 * 64 + 64)) * 9 * 64 + max(1, URAM_NEAR_FULL_ELEMENTS // (9 * 64 + 64)) * 64
+            max(1, ue_sram.near_full_elements() // (9 * 64 + 64)) * 9 * 64 + max(1, ue_sram.near_full_elements() // (9 * 64 + 64)) * 64
             for _ in [0]  # constant across blocks (depthwise uses 64-channel slabs)
         )
-        max_im2col_stem = max(1, URAM_NEAR_FULL_ELEMENTS // (9 * 64)) * 9 * 64
+        max_im2col_stem = max(1, ue_sram.near_full_elements() // (9 * 64)) * 9 * 64
         self.IM2COL_BYTES = max(max_im2col_dw, max_im2col_stem) * _BPE
         self.IM2COL_DRAM = self._alloc_tensor(max(max_im2col_dw, max_im2col_stem))
 

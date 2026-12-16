@@ -67,13 +67,14 @@ from user_dma_core import (                          # noqa: E402
     UnifiedEngine, DMA_DEVICE_H2C, DMA_DEVICE_C2H,
     UE_VECTOR_SIZE, TYPE,
     LALU_MODE, UE_MODE, URAM_SECTION, URAM_WRITE_SRC, BROADCAST_MODE,
-    MEMCPY_TYPE, URAM_START_ADDR, URAM_NEAR_FULL_ELEMENTS,
+    MEMCPY_TYPE, URAM_START_ADDR,
     DRAM_ACTIVATION_ADDR,
     LALU_CLAMP_RELU_A, LALU_CLAMP_RELU_B,
     ue_35bit_addr_shifter, set_dma_device, INSTRUCTION_SIZE_BYTES,
 )
 from models.profile_report import (aggregate_checkpoints, annotate_execution,
                                    measurement, write_profile_markdown)
+from ue_sram import sram, bank_elements, near_full_elements, is_reduced           # noqa: E402
 
 BF16 = 2
 MODEL_PATH = "/srv/model_files/Qwen3.5-2B-ModelFiles/Qwen3.5-2B"
@@ -903,8 +904,8 @@ class Qwen3_5_2b_UnifiedEngine(UnifiedEngine):
         SA_MAT            = 0x00000   # URAM_A: S/m/etc loads
         SA_V              = 0x00400   # URAM_A: v load (step 3)
         SA_DELTA          = 0x00800   # URAM_A: δ (step 3 output / step 4 input)
-        SA_OUTER          = 0x10000   # URAM_A: legacy slot (no longer used for T=1)
-        SA_SCALAR_SCRATCH = 0x60000   # URAM_A: scalar→LALU staging
+        SA_OUTER          = sram(0x10000)   # URAM_A: legacy slot (no longer used for T=1)
+        SA_SCALAR_SCRATCH = sram(0x60000)   # URAM_A: scalar→LALU staging
         SB_AS             = 0x80000   # URAM_B: αS load for step 5
         SB_NBM            = 0x90000   # URAM_B: -β·m intermediate (step 3)
 
@@ -919,7 +920,7 @@ class Qwen3_5_2b_UnifiedEngine(UnifiedEngine):
         # Phase B/D matmul (M=16, K=128, N=2048) fills URAM_B rows 0..3967 with
         # B-chunks; SB_E0 must live above that so e_0 survives across phases
         # without needing per-phase reloads.  Row 4032 = byte 0xFE000 fits.
-        SB_E0 = 0xFE000   # URAM_B row 4032: e_0 = [1, 0, ..., 0] selector
+        SB_E0 = sram(0xFE000)   # URAM_B row 4032 (scaled on reduced banks; see reload_e0): e_0 = [1, 0, ..., 0] selector
 
         def _emit_scalar_via_dot_product(slot_dram_addr: int) -> None:
             """Extract α[h] from a 64-element slot (slot[0]=α, rest zeros)
@@ -1060,9 +1061,13 @@ class Qwen3_5_2b_UnifiedEngine(UnifiedEngine):
         # 2 × (1 DMA load + 1 DMA load + 1 eltwise + 1 DMA store) = 8 instr,
         # vs. the previous 16 × (load αS + add + store) = 48 instructions.
         def _phase_E_S_new_batched(t: int) -> None:
-            chunk_elems = (num_heads * Dk * Dv) // 2          # 131072 elts
-            chunk_bytes = chunk_elems * BPE                    # 262144 B
-            for chunk in range(2):
+            total_elems = num_heads * Dk * Dv
+            # 2 chunks of 131072 elts on full; more, smaller chunks when the
+            # live bank holds fewer elements (half/quarter depth).
+            chunk_elems = min(total_elems // 2, bank_elements())
+            assert total_elems % chunk_elems == 0
+            chunk_bytes = chunk_elems * BPE                    # 262144 B on full
+            for chunk in range(total_elems // chunk_elems):
                 off_bytes = chunk * chunk_bytes
                 self.accelerator_memory_to_sram(
                     self._outer_wide_dram + off_bytes,
@@ -1098,9 +1103,15 @@ class Qwen3_5_2b_UnifiedEngine(UnifiedEngine):
                 element_size=num_heads * Dv)
 
         # ---- Drive the five phases (one decode token per outer iteration) --
+        # On a reduced-depth bank the Phase B matmul's B strip (K=128 x 1024
+        # columns) fills all of URAM_B, so e_0 is reloaded before Phase C.
+        # Full depth leaves rows 3968+ alone (no reload; same program).
+        reload_e0 = is_reduced()
         for t in range(T):
             _phase_A_alpha_S(t)
             _phase_B_m_wide(t)
+            if reload_e0:
+                self.accelerator_memory_to_sram(self._e0_dram, SB_E0, N)
             for h in range(num_heads):
                 _phase_C_per_head(t, h)
             _phase_E_S_new_batched(t)
@@ -2417,12 +2428,13 @@ def _emit_rope_split_64(
     only positions [0:half_rot] populated (the rest are zero).
     """
     half_rot = rot_dim // 2
-    SA_X_LO   = 0x40000
-    SA_X_HI   = 0x40080
-    SA_OUT_LO  = 0x40100
-    SA_OUT_HI  = 0x40180
-    SA_TMP_A   = 0x40200
-    SA_PASS    = 0x40280
+    _sa = sram(0x40000)  # scratch base, scaled to the live bank depth
+    SA_X_LO   = _sa + 0x000
+    SA_X_HI   = _sa + 0x080
+    SA_OUT_LO  = _sa + 0x100
+    SA_OUT_HI  = _sa + 0x180
+    SA_TMP_A   = _sa + 0x200
+    SA_PASS    = _sa + 0x280
     SB_COS     = 0x80000
     SB_NEG_SIN = 0x80080
     SB_SIN_HI  = 0x80100
@@ -3082,7 +3094,7 @@ def run_causal_conv1d_4tap(ue, X_DRAM: int, W_host: torch.Tensor,
         ue.dma_write(DMA_DEVICE_H2C, waddr, _bf(wt), nbytes)
         WTILE_DRAM.append(waddr)
 
-    rows_per_chunk = max(1, URAM_NEAR_FULL_ELEMENTS // C)
+    rows_per_chunk = max(1, near_full_elements() // C)
     if rows_per_chunk > T:
         rows_per_chunk = T
 
@@ -3505,11 +3517,12 @@ def _run_full_attn_layer(ue, X_DRAM: int, layer_idx: int, T: int,
         # ================================================================
         # SRAM scratch (must not conflict with flash attention internals).
         # 0x40000-0x40400: used by _emit_rope_split_64 (reused sequentially).
-        SA_QTMP  = 0x40000  # Q de-interleave scratch           (URAM_A, reused)
-        SA_KV_K  = 0x40600  # K for GQA expand                 (URAM_A)
-        SA_KV_V  = 0x40800  # V for GQA expand                 (URAM_A)
-        SA_ATTN  = 0x40A00  # flash output row extract          (URAM_A)
-        SB_GATE  = 0x8C000  # gate scratch                      (URAM_B)
+        _sa = sram(0x40000)  # scratch base, scaled to the live bank depth
+        SA_QTMP  = _sa + 0x000  # Q de-interleave scratch           (URAM_A, reused)
+        SA_KV_K  = _sa + 0x600  # K for GQA expand                 (URAM_A)
+        SA_KV_V  = _sa + 0x800  # V for GQA expand                 (URAM_A)
+        SA_ATTN  = _sa + 0xA00  # flash output row extract          (URAM_A)
+        SB_GATE  = sram(0x8C000)  # gate scratch                    (URAM_B)
 
         rot_dim = rotary_dim  # 64
 
@@ -4858,9 +4871,10 @@ def _emit_rotary_per_row(ue, src_dram, out_dram,
                          cos_pad_dram, neg_sin_pad_dram, sin_hi_pad_dram,
                          load_cos_sin: bool):
     rot_dim, half_rot = 64, 32
-    SA_X_LO,   SA_X_HI    = 0x40000, 0x40080
-    SA_OUT_LO, SA_OUT_HI  = 0x40100, 0x40180
-    SA_TMP_A              = 0x40200
+    _sa = sram(0x40000)  # scratch base, scaled to the live bank depth
+    SA_X_LO,   SA_X_HI    = _sa + 0x000, _sa + 0x080
+    SA_OUT_LO, SA_OUT_HI  = _sa + 0x100, _sa + 0x180
+    SA_TMP_A              = _sa + 0x200
     SB_COS, SB_NEG_SIN    = 0x80000, 0x80080
     SB_SIN_HI, SB_TMP_B   = 0x80100, 0x80180
     if load_cos_sin:

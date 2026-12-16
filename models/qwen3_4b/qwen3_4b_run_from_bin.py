@@ -68,6 +68,48 @@ builtins.print = quiet_print
 # down_proj K=6144 ≤ SCALE_BRAM_ELEMENTS=8192 — no K-split needed.
 # (Previously was 8960 which required splitting; mlp_elements corrected to 6144.)
 
+# Same K-slicing as qwen3_4b_test.py (this script does not import it): a bin
+# compiled on a reduced activation bank expects down_proj stored as K-slices.
+def _live_matmul_k_max() -> int:
+    """Largest K one matmat_mul_core weight strip takes on the live activation bank
+    (matmat_mul_core_dynamic: K/64 <= dot rows // narrowest strip). 16320 on a full
+    bank, 8192 on half and quarter. Read at call time: it follows HW_INFO."""
+    rows = user_dma_core.ue_dot_z_rows()
+    hw_rows = user_dma_core.engine_config.URAM_HW_ROWS
+    min_strip = 8 if user_dma_core.URAM_ROWS <= hw_rows // 4 else 16
+    return rows // min_strip * UE_VECTOR_SIZE
+
+
+def _k_slices(K: int, block: int = 64) -> list[tuple[int, int]]:
+    """Split K into (k_off, k_len) slices that each fit one live weight strip, on
+    ``block`` (IF4 scale block) boundaries. One slice whenever K fits (always on a
+    full bank for this model, so the full-depth program is unchanged)."""
+    k_max = _live_matmul_k_max() // block * block
+    if K <= k_max:
+        return [(0, K)]
+    assert K % block == 0, f"K={K} is not a multiple of the {block}-element scale block"
+    blocks = K // block
+    n = -(-K // k_max)
+    base, rem = divmod(blocks, n)
+    out, off = [], 0
+    for i in range(n):
+        kl = (base + (1 if i < rem else 0)) * block
+        out.append((off, kl))
+        off += kl
+    return out
+
+
+def _split_k_rows(raw, N: int, K: int, slices) -> bytes:
+    """Repack an [N, K]-row-major weight blob (any per-K byte width: IF4 data, IF4
+    scales, bf16) into its K-slices stored one after another, each [N, k_len]
+    row-major: slice j starts at N * bytes(k_off_j)."""
+    a = np.frombuffer(bytes(raw), dtype=np.uint8).reshape(N, -1)
+    row = a.shape[1]
+    assert all(k0 * row % K == 0 and kl * row % K == 0 for k0, kl in slices), (row, K, slices)
+    return b"".join(np.ascontiguousarray(a[:, k0 * row // K:(k0 + kl) * row // K]).tobytes()
+                    for k0, kl in slices)
+
+
 def _parse_offset(val) -> int:
     """Parse offset/size from JSON: int or hex string like '0x24000000'."""
     if isinstance(val, str):
@@ -422,12 +464,39 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
             sz = w.numel() * 2  # bf16
             addr = self.allocate_params_dram(sz)
             raw = user_dma_core.tensor_le_bytes(w)
+            if name == "down" and len(self._down_k_slices()) > 1:
+                raw = _split_k_rows(raw, w.shape[0], w.shape[1], self._down_k_slices())
             self.dma_write(DMA_DEVICE_H2C, addr, raw, sz)
             self._last_layer_bf16_addrs[name] = addr
             total_bytes += sz
         del hf_model
         print(f"  bf16 L{self.LAYER_SIZE-1} weights DMA'd: {total_bytes / 1024 / 1024:.1f} MB "
               f"in {_time.perf_counter() - _t0:.1f}s")
+
+    def _down_k_slices(self) -> list[tuple[int, int]]:
+        """(k_off, k_len) K-slices of down_proj (K = mlp_elements = 9728) that each fit
+        one weight strip of the live bank: [(0, 9728)] on a full bank, two 4864-wide
+        slices on half / quarter (limit 8192). Read at call time."""
+        return _k_slices(self.mlp_elements)
+
+    def _repack_down_k_slices(self) -> None:
+        """Reduced bank only: rewrite every layer's IF4 down_proj data and scales in
+        place as consecutive K-slices (_down_k_slices), each [N, k_len] row-major.
+        Same bytes and same DRAM region; nothing changes when there is one slice."""
+        slices = self._down_k_slices()
+        if len(slices) == 1:
+            return
+        N, K = self.vector_length, self.mlp_elements
+        stride = self.weight_defs["LAYER_WEIGHT_SIZE"]
+        for key, attr, size in (("BLK0_FFN_DOWN_WEIGHT_DATA", "DRAM_ADDR_LAYER0_MLP_DOWN_QUANT", N * K // 2),
+                                ("BLK0_FFN_DOWN_WEIGHT_SCALE", "DRAM_ADDR_LAYER0_MLP_DOWN_SCALE", N * (K // 64) * 2)):
+            off = self.weight_defs[key]
+            assert self.weight_defs[f"{key}_SIZE"] == size, (key, self.weight_defs[f"{key}_SIZE"], size)
+            for li in range(self.LAYER_SIZE):
+                blob = _split_k_rows(self.weight_bin[off + li * stride: off + li * stride + size], N, K, slices)
+                self.dma_write(DMA_DEVICE_H2C, getattr(self, attr) + li * stride, blob, size)
+        print(f"  down_proj repacked as K-slices {[kl for _, kl in slices]} for the "
+              f"{user_dma_core.URAM_ROWS}-row activation bank")
 
     def get_embedding_for_tokens(self, token_ids: list[int] | tuple) -> torch.Tensor:
         """Return (len(token_ids), vector_length) bfloat16 tensor from self.embedding_weight (no scaling)."""
@@ -538,6 +607,7 @@ class Qwen3_4b_UnifiedEngine(UnifiedEngine):
             setattr(self, attr, nl_base_dram + nl_offset)
             nl_offset += self.weight_defs[sz_key]
 
+        self._repack_down_k_slices()
         self._load_rope_host()
 
         # Load last-layer matmul weights as bf16 to mitigate INT4 amplification

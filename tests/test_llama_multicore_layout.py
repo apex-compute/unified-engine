@@ -47,7 +47,7 @@ class LlamaMulticoreLayout(unittest.TestCase):
         self.stack = self.enterContext(ExitStack())
         forbid_hardware(self.stack)
         self.stack.enter_context(patch.multiple(
-            core, CLOCK_CYCLE_TIME_NS=4.0, QUEUE_MODE_ENABLED=True,
+            core, CLOCK_CYCLE_TIME_NS=4.0,
             UE_AXI_DATA_WIDTH_BITS=256))
         self.directory = self.enterContext(tempfile.TemporaryDirectory())
         self.weights = Path(self.directory) / "empty-weights.bin"

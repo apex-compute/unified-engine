@@ -77,6 +77,8 @@ import user_dma_core
 from user_dma_core import DRAM_INSTRUCTION_ADDR, TYPE, UE_MODE, UE_VECTOR_SIZE, UnifiedEngine
 from multi_engine_shard import MultiEngineScheduler, PrivateArena, model_multicore_layout
 from nn_lib import eltwise_add_core_dram, layer_norm_core_dram_post_add
+import nn_lib
+from ue_sram import bank_bytes, bank_elements
 from nn_lib import (strassen_if4_slab_cells, strassen_levels, strassen_matmul_core_dram, strassen_online_items,
                     strassen_online_sum_count, strassen_online_sums_core, strassen_online_tree, strassen_scratch_elements,
                     strassen_weight_tree)
@@ -104,6 +106,27 @@ LH, LML, QH, KVH, HD, LI, VOCAB = (T["hidden_size"], T["num_layers"], T["num_hea
 LQW, KVW = QH * HD, KVH * HD            # 2048 query lanes, 1024 key / value lanes (LM and expert alike)
 EH, EI, NWAY = X["hidden_size"], X["intermediate_size"], X["num_action_tokens"]
 BPE = 2
+
+
+def _pj_k_parts():
+    """Input-column (K) parts of the projector fc2 (K = 11520): 1 on a full bank (the
+    kernel takes K <= 16320); on half / quarter depth the kernel takes K <= 8192, so fc2
+    runs as K-slices, each a matmat_mul_core, add-reduced (the vision MLP's `parts`).
+    The count follows the live strip capacity: K/64 <= ue_dot_z_rows() / min strip."""
+    z = user_dma_core.ue_dot_z_rows()
+    strip = 8 if user_dma_core.URAM_ROWS <= user_dma_core.engine_config.URAM_HW_ROWS // 4 else 16
+    p = 1
+    while (PJ_HID // p) // UE_VECTOR_SIZE > z // strip or PJ_HID % (p * UE_VECTOR_SIZE):
+        p += 1
+    return p
+
+
+def _fit_rows(cap, row_elems):
+    """Rows of `row_elems` elements per SRAM bounce: the full-depth `cap`, fewer when the
+    live (half / quarter) activation bank cannot hold cap rows. Read at emit time."""
+    return max(1, min(cap, bank_elements() // row_elems))
+
+
 SEQ_ALIGN = 128            # flash score rows want a 128-element pitch (LocateAnything MoonViT)
 MASK_VALUE = -1e38         # proven flash-bias mask value
 
@@ -566,13 +589,16 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
     @staticmethod
     def _transpose_10(ue, src, dst, d0, d1, last):
         """[d0, d1, last] -> [d1, d0, last] by strided gather (strided scatter is wrong on device)."""
+        step = _fit_rows(d0, last)                    # d0 (one bounce) unless the live bank is smaller
         for i1 in range(d1):
-            ue.accelerator_memory_to_sram(
-                accelerator_dram_address=src + i1 * last * BPE, sram_address=0x00000,
-                element_size=d0 * last, stride_bytes_per_chunk=last * BPE, stride_jump_bytes=d1 * last * BPE)
-            ue.sram_to_accelerator_memory(
-                sram_address=0x00000, accelerator_dram_address=dst + i1 * d0 * last * BPE,
-                element_size=d0 * last)
+            for a in range(0, d0, step):
+                t = min(step, d0 - a)
+                ue.accelerator_memory_to_sram(
+                    accelerator_dram_address=src + (a * d1 + i1) * last * BPE, sram_address=0x00000,
+                    element_size=t * last, stride_bytes_per_chunk=last * BPE, stride_jump_bytes=d1 * last * BPE)
+                ue.sram_to_accelerator_memory(
+                    sram_address=0x00000, accelerator_dram_address=dst + (i1 * d0 + a) * last * BPE,
+                    element_size=t * last)
 
     def _attention_head(self, E, n, N, q, k, v_t, bias, out, out_row_stride):
         """One head: softmax(Q K^T / sqrt(128) + bias) V, v_t = its V^T [72, N]. Q.K^T contracts over the padded 128,
@@ -715,6 +741,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
     def _emit_post(self, E, im, rows_per_chunk=128):
         """POST[:n] -> the image's rows of VIS_OUT (whole rows; 1152 lanes = 18 SRAM rows each)."""
         src, dst = self.pbuf[E.e]["POST"], self.buf["OUT"] + im["out_off"] * VH * BPE
+        rows_per_chunk = _fit_rows(rows_per_chunk, VH)
         for r0 in range(0, im["n"], rows_per_chunk):
             take = min(rows_per_chunk, im["n"] - r0)
             E.ue.accelerator_memory_to_sram(accelerator_dram_address=src + r0 * VH * BPE,
@@ -958,10 +985,11 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
             if li == VDEPTH:                                                # post-norm, real rows -> OUT
                 ue.layer_norm_core_dram(M=n, N=VH, A_DRAM_ADDR=h, OUTPUT_DRAM_ADDR=b["POST"],
                                         GAMMA_DRAM_ADDR=self.vw["post_w"], BETA_DRAM_ADDR=self.vw["post_b"])
+                rpc = _fit_rows(128, VH)
                 for k, a, _e, c in segs:
                     im = plan["ims"][k]
-                    for r0 in range(a, min(_e, im["n"]), 128):
-                        take = min(128, im["n"] - r0, _e - r0)
+                    for r0 in range(a, min(_e, im["n"]), rpc):
+                        take = min(rpc, im["n"] - r0, _e - r0)
                         ue.accelerator_memory_to_sram(accelerator_dram_address=b["POST"] + (c + r0 - a) * VH * BPE,
                                                       sram_address=0x00000, element_size=take * VH)
                         ue.sram_to_accelerator_memory(sram_address=0x00000, element_size=take * VH,
@@ -1032,9 +1060,14 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
             N, m = im["N"], q1 - q0
             for h in range(VN):
                 for src, dst, rows in ((sb["SQ"] + (off + q0) * row, b["Q_HM"], m), (sb["SK"] + off * row, b["K_HM"], N)):
-                    ue.accelerator_memory_to_sram(accelerator_dram_address=src + h * VDP * BPE, sram_address=0x00000,
-                                                  element_size=rows * VDP, stride_bytes_per_chunk=VDP * BPE, stride_jump_bytes=row)
-                    ue.sram_to_accelerator_memory(sram_address=0x00000, accelerator_dram_address=dst, element_size=rows * VDP)
+                    step = _fit_rows(rows, VDP)       # all rows in one bounce unless the live bank is smaller
+                    for r0 in range(0, rows, step):
+                        t = min(step, rows - r0)
+                        ue.accelerator_memory_to_sram(accelerator_dram_address=src + r0 * row + h * VDP * BPE,
+                                                      sram_address=0x00000, element_size=t * VDP,
+                                                      stride_bytes_per_chunk=VDP * BPE, stride_jump_bytes=row)
+                        ue.sram_to_accelerator_memory(sram_address=0x00000, accelerator_dram_address=dst + r0 * VDP * BPE,
+                                                      element_size=t * VDP)
                 self._attention_head(E, m, N, b["Q_HM"], b["K_HM"], sb["SVVT"] + (VN * VD * off + h * VD * N) * BPE,
                                      self.mask[im["key"]], sb["SATTN"] + ((off + q0) * VOW + h * VD) * BPE, out_row_stride=VOW)
 
@@ -1048,6 +1081,11 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
         # fc2 (11520 -> 2048, no activation) on Strassen; the plain weight stays for odd rows and short calls.
         # fc1 carries the fused GELU, which the Strassen routine cannot apply.
         self.pw["st_fc2"] = self._st_node(w[PROJ + "linear_fc2.weight"], w[PROJ + "linear_fc2.bias"], getattr(self, "pj_level", 0), "SV")
+        # Reduced-depth SRAM: fc2's K-slices as their own contiguous weights (see _pj_k_parts).
+        parts = _pj_k_parts()
+        self.pw["k_parts"] = parts
+        if parts > 1:
+            self.pw["fc2_k"] = [st(c.contiguous()) for c in w[PROJ + "linear_fc2.weight"].split(PJ_HID // parts, dim=1)]
         tokens = self.total_real // MERGE2
         self.buf["PJ_LN"] = self._alloc(self.total_real * VH)
         self.buf["PJ_HID"] = self._alloc(tokens * PJ_HID)
@@ -1072,6 +1110,29 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
         ue.layer_norm_core_dram(M=n * MERGE2, N=VH, A_DRAM_ADDR=b["OUT"] + t0 * PJ_IN * BPE,
                                 OUTPUT_DRAM_ADDR=b["PJ_LN"] + t0 * PJ_IN * BPE,
                                 GAMMA_DRAM_ADDR=pw["ln_w"], BETA_DRAM_ADDR=pw["ln_b"])
+        parts = pw["k_parts"]
+        if parts > 1:
+            # Reduced-depth SRAM: fc1 in `parts` output-column planes [n, KP] (n rows apart in
+            # PJ_HID, as the vision MLP lays them), then fc2 as KP-wide K-slices, add-reduced.
+            # This call's PJ_LN rows (n x 4608, dead after fc1) are the two [n, 2048] partials.
+            KP = PJ_HID // parts
+            a_ln, a_hid = b["PJ_LN"] + t0 * PJ_IN * BPE, b["PJ_HID"] + t0 * PJ_HID * BPE
+            a_img = b["IMG"] + t0 * PJ_OUT * BPE
+            for j in range(parts):
+                ue.matmat_mul_core(M=n, K=PJ_IN, N=KP, A_DRAM_ADDR=a_ln, B_DRAM_ADDR=pw["fc1"] + j * KP * PJ_IN * BPE,
+                                   OUTPUT_DRAM_ADDR=a_hid + j * n * KP * BPE, C_DRAM_ADDR=pw["fc1_b"] + j * KP * BPE,
+                                   bias_mode="broadcast_N", gelu_enable=True, gpr_M_reg=r_tok)
+            alt, part = a_ln, a_ln + n * PJ_OUT * BPE
+            acc = a_img if parts % 2 else alt
+            ue.matmat_mul_core(M=n, K=KP, N=PJ_OUT, A_DRAM_ADDR=a_hid, B_DRAM_ADDR=pw["fc2_k"][0],
+                               OUTPUT_DRAM_ADDR=acc, C_DRAM_ADDR=pw["fc2_b"], bias_mode="broadcast_N", gpr_M_reg=r_tok)
+            for j in range(1, parts):
+                nxt = alt if acc == a_img else a_img
+                ue.matmat_mul_core(M=n, K=KP, N=PJ_OUT, A_DRAM_ADDR=a_hid + j * n * KP * BPE, B_DRAM_ADDR=pw["fc2_k"][j],
+                                   OUTPUT_DRAM_ADDR=part, gpr_M_reg=r_tok)
+                eltwise_add_core_dram(ue, size=n * PJ_OUT, A_DRAM_ADDR=acc, B_DRAM_ADDR=part, OUTPUT_DRAM_ADDR=nxt)
+                acc = nxt
+            return
         ue.matmat_mul_core(M=n, K=PJ_IN, N=PJ_HID, A_DRAM_ADDR=b["PJ_LN"] + t0 * PJ_IN * BPE, B_DRAM_ADDR=pw["fc1"],
                            OUTPUT_DRAM_ADDR=b["PJ_HID"] + t0 * PJ_HID * BPE, C_DRAM_ADDR=pw["fc1_b"],
                            bias_mode="broadcast_N", gelu_enable=True, gpr_M_reg=r_tok)
@@ -1392,6 +1453,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
     def _gather(ue, src, col, ncols, rows, dst, rows_per_chunk=1024):
         """Column `col` (128 lanes) of a token-major [rows, ncols*128] buffer -> contiguous [rows, 128]."""
         row_bytes = HD * BPE
+        rows_per_chunk = _fit_rows(rows_per_chunk, HD)
         for r0 in range(0, rows, rows_per_chunk):
             take = min(rows_per_chunk, rows - r0)
             stride = dict(stride_bytes_per_chunk=row_bytes, stride_jump_bytes=ncols * row_bytes) if take > 1 else {}
@@ -1646,9 +1708,10 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
         t0 = time.time()
 
         def scatter():        # projector output -> the image rows of the prompt embedding
+            rpc = _fit_rows(64, LH)
             for row, src, n in image_runs:
-                for r0 in range(0, n, 64):
-                    take = min(64, n - r0)
+                for r0 in range(0, n, rpc):
+                    take = min(rpc, n - r0)
                     self.accelerator_memory_to_sram(accelerator_dram_address=b["IMG"] + (src + r0) * LH * BPE,
                                                     sram_address=0x00000, element_size=take * LH)
                     self.sram_to_accelerator_memory(sram_address=0x00000,
@@ -1864,7 +1927,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
         # of those round trips costs. (No plain, softmax-free version of this matmul here: with
         # K = 128 it takes the board down -- every register reads 0xffffffff -- twice on 2026-11-18.)
         print("\nprobe: attention scores against one DRAM read + write of the score matrix (all heads of one layer / step)")
-        CH = 1 << 17                                    # elements per DRAM <-> SRAM transfer
+        CH = min(1 << 17, bank_elements())              # elements per DRAM <-> SRAM transfer
 
         def copy(ue, addr, elements):
             for e0 in range(0, elements, CH):
@@ -2084,6 +2147,13 @@ def main():
 
     user_dma_core.set_dma_device(args.dev)
     user_dma_core.configure_clock_from_hardware()
+    # lm.* Strassen makes its weight sums online (nn_lib): three pieces in URAM_A, sized to the
+    # live bank by strassen_piece_elements(), so every depth keeps Strassen (guard only).
+    if any(o.startswith("lm.") for o in ST_OPS) and 3 * 2 * nn_lib.strassen_piece_elements() > bank_bytes():
+        ST_OPS = tuple(o for o in ST_OPS if not o.startswith("lm."))
+        print(f"reduced-depth SRAM: lm.* Strassen off (online sums do not fit the bank); Strassen on {', '.join(ST_OPS) or 'nothing'}")
+    if "pj.fc2" in ST_OPS and _pj_k_parts() > 1:   # the projector fc2 runs as K-slices instead (emit_projector)
+        ST_OPS = tuple(o for o in ST_OPS if o != "pj.fc2")
     cores = getattr(user_dma_core, "ANDROMEDA_CORE_COUNT", None) or 1
     engines = 1 if args.staged else (cores if args.engines == "max" else int(args.engines))
     assert 1 <= engines <= cores, f"--engines {engines} but the bitstream reports {cores} core(s)"

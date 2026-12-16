@@ -58,6 +58,7 @@ from user_dma_core import UnifiedEngine, DRAM_INSTRUCTION_ADDR, MEMCPY_TYPE
 from user_dma_core import ue_35bit_addr_shifter
 import quant_lib
 from multi_engine_decode import reset_engine_queues
+from ue_sram import bank_rows, is_reduced, near_full_elements, sram
 from multi_engine_shard import (MultiEngineScheduler, PrivateArena, max_shards,
                                 model_multicore_layout, sequential_windows)
 
@@ -185,7 +186,10 @@ def _params_paths(script_dir):
 
 def _programs_paths(script_dir):
     d = _la_bin_dir(script_dir)
-    return os.path.join(d, "programs.bin"), os.path.join(d, "programs.json")
+    # A half/quarter SRAM build has its own programs (and down_proj K-lane weight
+    # layout): keep it apart from the full-depth programs.bin, whose name is unchanged.
+    stem = f"programs_sram{bank_rows()}" if is_reduced() else "programs"
+    return os.path.join(d, f"{stem}.bin"), os.path.join(d, f"{stem}.json")
 
 
 def params_bin_write_region(script_dir, region_name, raw_bytes, sub_manifest):
@@ -1104,9 +1108,19 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                  ("gate", d, f, True), ("up", d, f, True), ("down", f, d, True))
         t0 = time.perf_counter()
         shards = {}
+        lanes = self._down_lanes()
         for li, la in enumerate(self.lm_layer_addrs):
             for op, K, N, quant in specs:
                 cap = min(sched.num_engines, max_shards(N))
+                if op == "down" and lanes > 1:
+                    # Lane-major down image: shard each dense [N, K/lanes] lane.
+                    for ln in range(lanes):
+                        wa, sa = self._down_lane(la, ln, lanes)
+                        shards[(op, li, ln)] = sched.shard_quantized_weight(
+                            name=f"dec_{op}_L{li}_k{ln}", main_weight_addr=wa,
+                            main_scale_addr=sa, K=K // lanes, N=N, layers=1,
+                            main_layer_stride=0, data_type=TYPE.IF4, max_engines=cap, verbose=False)
+                    continue
                 if quant:
                     shards[(op, li)] = sched.shard_quantized_weight(
                         name=f"dec_{op}_L{li}", main_weight_addr=la[f"{op}_data"],
@@ -1289,6 +1303,87 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
     def _lm_st_on(self, op: str) -> bool:
         return STRASSEN and LM_STRASSEN and op in LM_ST_OPS
 
+    def _down_lanes(self) -> int:
+        """K lanes of the plain LM down_proj (K = mlp_elements = 11008).
+
+        A full-depth bank takes K <= 16320 in one dequantizing matmat_mul_core strip, so
+        full keeps 1 (the historical single call). A half or quarter bank caps K at
+        ue_dot_z_rows() // min_strip vectors (8192), so there down_proj runs as the
+        smallest whole-block split that fits: each lane a matmat_mul_core with the same
+        IF4 settings over its K slice, partials summed with an eltwise add. The stored
+        weight is lane-major on that path (_lane_major_q4_blob); gate/up write their
+        output N-slices to per-lane planes so each lane's A operand is dense."""
+        if not is_reduced() or self._lm_st_on("down"):
+            return 1
+        K = self.mlp_elements
+        quarter = user_dma_core.URAM_ROWS <= user_dma_core.engine_config.URAM_HW_ROWS // 4
+        max_k = user_dma_core.ue_dot_z_rows() // (8 if quarter else 16) * UE_VECTOR_SIZE
+        for n in range(1, K // UE_VECTOR_SIZE + 1):
+            if K % n == 0 and (K // n) % UE_VECTOR_SIZE == 0 and K // n <= max_k:
+                return n
+        raise ValueError(f"down_proj K={K} has no whole-block split within K <= {max_k}")
+
+    def _mlp_k_lanes(self, eng, la: dict, rows: int, m_reg: int, at) -> int:
+        """gate (SiLU) / up / multiply / down of one row block as K lanes (reduced bank).
+
+        Lane c's gate/up are the N-slice [c*Kc, (c+1)*Kc) of their (N, K) weights -- a
+        contiguous row block, so plain address arithmetic -- written to a dense
+        [rows, Kc] plane of GATE/UP/MULT (plane c at c * MAX_CONTEXT_SIZE * Kc). That
+        plane is exactly lane c's A operand of down, which multiplies the lane-major down
+        image's lane c (same IF4 matmat_mul_core settings). Lane 0 writes MLP_DOWN, every
+        later lane MLP_DOWN_PART, summed in. ``at(base, row_bytes)`` maps a buffer base to
+        this engine's first row."""
+        lanes = self._down_lanes()
+        bpe, H, MLP = self.bytes_per_element, self.vector_length, self.mlp_elements
+        kc = MLP // lanes
+        plane = self.MAX_CONTEXT_SIZE * kc * bpe
+        flops = 0
+        for ln in range(lanes):
+            g = at(self.LAYER0_MLP_GATE_DRAM + ln * plane, kc * bpe)
+            u = at(self.LAYER0_MLP_UP_DRAM + ln * plane, kc * bpe)
+            mu = at(self.LAYER0_MLP_MULT_DRAM + ln * plane, kc * bpe)
+            for w, out, act in (('gate', g, {"silu_enable": True}), ('up', u, {})):
+                flops += eng.matmat_mul_core(is_B_quantized=True, M=rows, K=H, N=kc,
+                    A_DRAM_ADDR=at(self.LAYER0_PRE_MLP_NORM_DRAM, H * bpe),
+                    B_DRAM_ADDR=la[f'{w}_data'] + ln * kc * (H // 2),
+                    OUTPUT_DRAM_ADDR=out,
+                    SCALE_DRAM_ADDR=la[f'{w}_scale'] + ln * kc * (H // UE_VECTOR_SIZE) * bpe,
+                    data_type=TYPE.IF4, gpr_M_reg=m_reg, **act) or 0
+            eng.eltwise_core_dram(M=rows, N=kc, dram_a=g, dram_b=u, dram_out=mu,
+                                  mode=UE_MODE.ELTWISE_MUL, gpr_M_reg=m_reg)
+            dd, ds = self._down_lane(la, ln, lanes)
+            dst = self.LAYER0_MLP_DOWN_DRAM if ln == 0 else self.LAYER0_MLP_DOWN_PART_DRAM
+            flops += eng.matmat_mul_core(is_B_quantized=True, M=rows, K=kc, N=H,
+                A_DRAM_ADDR=mu, B_DRAM_ADDR=dd, OUTPUT_DRAM_ADDR=at(dst, H * bpe),
+                SCALE_DRAM_ADDR=ds, data_type=TYPE.IF4, gpr_M_reg=m_reg) or 0
+            if ln:
+                eng.eltwise_core_dram(M=rows, N=H,
+                    dram_a=at(self.LAYER0_MLP_DOWN_DRAM, H * bpe),
+                    dram_b=at(self.LAYER0_MLP_DOWN_PART_DRAM, H * bpe),
+                    dram_out=at(self.LAYER0_MLP_DOWN_DRAM, H * bpe),
+                    mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m_reg)
+        return flops
+
+    def _down_lane(self, la: dict, lane: int, lanes: int) -> tuple:
+        """(data, scale) addresses of one K lane of the lane-major down_proj image."""
+        if lanes == 1:
+            return la['down_data'], la['down_scale']
+        kc, n = self.mlp_elements // lanes, self.vector_length
+        return (la['down_data'] + lane * n * (kc // 2),
+                la['down_scale'] + lane * n * (kc // UE_VECTOR_SIZE) * self.bytes_per_element)
+
+    @staticmethod
+    def _lane_major_q4_blob(raw, N: int, K: int, lanes: int) -> bytes:
+        """Re-group a Q4_64 blob of an [N, K] weight (scales (N, K/64) bf16, then
+        nibbles (N, K/2)) into `lanes` dense [N, K/lanes] planes end to end. Same bytes."""
+        raw = raw.tobytes() if hasattr(raw, "tobytes") else bytes(raw)
+        bk = K // UE_VECTOR_SIZE
+        sc = np.frombuffer(raw[:N * bk * 2], dtype="<u2").reshape(N, lanes, bk // lanes)
+        dt = np.frombuffer(raw[N * bk * 2:N * bk * 2 + N * K // 2], dtype=np.uint8).reshape(
+            N, lanes, K // 2 // lanes)
+        return (np.ascontiguousarray(sc.transpose(1, 0, 2)).tobytes()
+                + np.ascontiguousarray(dt.transpose(1, 0, 2)).tobytes())
+
     def _lm_st_shape(self, op: str) -> tuple[int, int]:
         """(N, K) of an LM projection."""
         d, q, f = self.vector_length, self.head_dim * self.group_size, self.mlp_elements
@@ -1377,7 +1472,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         dsts = [self.LM_SLAB_A + j * cap * k * bpe for j in range(parts)]
         for j, dst in enumerate(dsts):
             self._emit_pbi_scatter_per_token(read_base=A + j * k * bpe, read_stride_bytes=K * bpe,
-                                             write_specs=[(dst, k * bpe)], sram_byte_addr=0x10000, element_count=k,
+                                             write_specs=[(dst, k * bpe)], sram_byte_addr=sram(0x10000), element_count=k,
                                              gf_seq_len=self.gf_seq_len, template_seq_len=seq_len)
         return dsts
 
@@ -1489,7 +1584,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         usable_uram_a_start_addr = UE_VECTOR_SIZE * UE_VECTOR_SIZE * bytes_per_element
 
         # URAM_B is used for V matrix, we need to chunk the V matrix into smaller chunks that can fit in URAM_B
-        usable_uram_b_elements = URAM_NEAR_FULL_ELEMENTS
+        usable_uram_b_elements = user_dma_core.URAM_NEAR_FULL_ELEMENTS
         N_chunk = min(N, (usable_uram_b_elements // K) // UE_VECTOR_SIZE * UE_VECTOR_SIZE)
         N_chunk_aligned = None
         if N_chunk < UE_VECTOR_SIZE:
@@ -1501,14 +1596,14 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 assert False, f"K={K} is too large to fit in usable URAM elements={usable_uram_b_elements}"
             N_chunk_aligned = UE_VECTOR_SIZE
 
-        usable_uram_a_elements = URAM_FULL_ELEMENTS - UE_VECTOR_SIZE * UE_VECTOR_SIZE
+        usable_uram_a_elements = user_dma_core.URAM_FULL_ELEMENTS - UE_VECTOR_SIZE * UE_VECTOR_SIZE
         output_N_size = N_chunk_aligned if N_chunk_aligned is not None else N_chunk
         M_chunk = min(M, usable_uram_a_elements // output_N_size)
         assert M_chunk >= 1 and M_chunk <= M
 
         print(f"M_chunk: {M_chunk}, N_chunk: {N_chunk}", f"N_chunk_aligned: {N_chunk_aligned}")
-        print(f"URAM_A usage: {100 * (UE_VECTOR_SIZE * UE_VECTOR_SIZE + M_chunk * output_N_size) / URAM_FULL_ELEMENTS:.2f}% of URAM_NEAR_FULL_ELEMENTS")
-        print(f"URAM_B usage: {100 * N_chunk * K / URAM_FULL_ELEMENTS:.2f}% of URAM_FULL_ELEMENTS")
+        print(f"URAM_A usage: {100 * (UE_VECTOR_SIZE * UE_VECTOR_SIZE + M_chunk * output_N_size) / user_dma_core.URAM_FULL_ELEMENTS:.2f}% of URAM_NEAR_FULL_ELEMENTS")
+        print(f"URAM_B usage: {100 * N_chunk * K / user_dma_core.URAM_FULL_ELEMENTS:.2f}% of URAM_FULL_ELEMENTS")
 
         output_sram_wb_addr = usable_uram_a_start_addr
         uram_b_start_addr = 0x80000
@@ -1555,7 +1650,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         M = 1
         K = head_dim
         N = seq_len
-        usable_uram_b_elements = URAM_NEAR_FULL_ELEMENTS
+        usable_uram_b_elements = user_dma_core.URAM_NEAR_FULL_ELEMENTS
         N_chunk = min(N, (usable_uram_b_elements // K) // UE_VECTOR_SIZE * UE_VECTOR_SIZE)
         N_chunk_aligned = None
         if N_chunk < UE_VECTOR_SIZE:
@@ -1567,14 +1662,14 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 assert False, f"K={K} is too large to fit in usable URAM elements={usable_uram_b_elements}"
             N_chunk_aligned = UE_VECTOR_SIZE
 
-        usable_uram_a_elements = URAM_FULL_ELEMENTS
+        usable_uram_a_elements = user_dma_core.URAM_FULL_ELEMENTS
         output_N_size = N_chunk_aligned if N_chunk_aligned is not None else N_chunk
         M_chunk = min(UE_FMAX_CONTEXT_SIZE, M, usable_uram_a_elements // (K + output_N_size))
         assert M_chunk >= 1 and M_chunk <= M
 
         print(f"M_chunk: {M_chunk}, N_chunk: {N_chunk}", f"N_chunk_aligned: {N_chunk_aligned}")
-        print(f"URAM_A usage: {100 * (M_chunk * K + M_chunk * output_N_size) / URAM_FULL_ELEMENTS:.2f}% of URAM_NEAR_FULL_ELEMENTS")
-        print(f"URAM_B usage: {100 * N_chunk * K / URAM_FULL_ELEMENTS:.2f}% of URAM_FULL_ELEMENTS")
+        print(f"URAM_A usage: {100 * (M_chunk * K + M_chunk * output_N_size) / user_dma_core.URAM_FULL_ELEMENTS:.2f}% of URAM_NEAR_FULL_ELEMENTS")
+        print(f"URAM_B usage: {100 * N_chunk * K / user_dma_core.URAM_FULL_ELEMENTS:.2f}% of URAM_FULL_ELEMENTS")
 
         uram_a_start_addr = 0x00000
         uram_b_start_addr = 0x80000
@@ -1590,7 +1685,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
 
             output_sram_wb_addr = uram_a_start_addr + m_take * K * bytes_per_element
 
-            assert output_sram_wb_addr < 0x80000, f"output_sram_wb_addr={output_sram_wb_addr} is greater than 0x80000"
+            assert output_sram_wb_addr < user_dma_core.URAM_BANK_BYTES, f"output_sram_wb_addr={output_sram_wb_addr} is past URAM_A ({user_dma_core.URAM_BANK_BYTES:#x} B)"
 
             clear_en = 1
             for j, n_take in self.chunk_ranges(N, N_chunk):
@@ -1602,7 +1697,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     self.accelerator_memory_to_bias_sram(accelerator_dram_address=BIAS_DRAM_ADDR + j * bytes_per_element,
                                                        element_size=n_take)
 
-                assert m_take * K + n_take * m_take <= URAM_FULL_ELEMENTS
+                assert m_take * K + n_take * m_take <= user_dma_core.URAM_FULL_ELEMENTS
 
                 for output_row in range(m_take):
                     # removed bias_enable as per causal mask drop
@@ -1638,7 +1733,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
 
 
             # SOFTMAX CALCULATION
-            max_m_take = min((URAM_FULL_ELEMENTS - UE_VECTOR_SIZE) // N, UE_FMAX_CONTEXT_SIZE) # worst case scenario, leave one row for output
+            max_m_take = min((user_dma_core.URAM_FULL_ELEMENTS - UE_VECTOR_SIZE) // N, UE_FMAX_CONTEXT_SIZE) # worst case scenario, leave one row for output
 
             for m_take_chunk_idx, m_take_chunk_size in self.chunk_ranges(m_take, max_m_take):
                 self.accelerator_memory_to_sram(accelerator_dram_address=SCRATCH_DRAM_PARTIAL_SM + m_take_chunk_idx * N * bytes_per_element,
@@ -1659,21 +1754,21 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                                     accelerator_dram_address=SM_OUTPUT_DRAM_ADDR + (i + m_take_chunk_idx) * N * bytes_per_element,
                                     element_size=m_take_chunk_size * N)
 
-                v_tr_row_chunk_size = min((URAM_NEAR_FULL_ELEMENTS // seq_len // UE_VECTOR_SIZE) * UE_VECTOR_SIZE,
-                                        ((URAM_FULL_ELEMENTS - m_take_chunk_size * seq_len) // m_take_chunk_size // UE_VECTOR_SIZE) * UE_VECTOR_SIZE,
+                v_tr_row_chunk_size = min((user_dma_core.URAM_NEAR_FULL_ELEMENTS // seq_len // UE_VECTOR_SIZE) * UE_VECTOR_SIZE,
+                                        ((user_dma_core.URAM_FULL_ELEMENTS - m_take_chunk_size * seq_len) // m_take_chunk_size // UE_VECTOR_SIZE) * UE_VECTOR_SIZE,
                                         head_dim)
 
                 v_tr_row_chunk_size_aligned = None
                 if v_tr_row_chunk_size < UE_VECTOR_SIZE:
                     v_tr_row_chunk_size_aligned = UE_VECTOR_SIZE
-                    if seq_len * 32 <= URAM_NEAR_FULL_ELEMENTS:
+                    if seq_len * 32 <= user_dma_core.URAM_NEAR_FULL_ELEMENTS:
                         v_tr_row_chunk_size = 32
-                    elif seq_len * 16 <= URAM_NEAR_FULL_ELEMENTS:
+                    elif seq_len * 16 <= user_dma_core.URAM_NEAR_FULL_ELEMENTS:
                         v_tr_row_chunk_size = 16
                     else:
                         assert False, f"v_tr_row_chunk_size={v_tr_row_chunk_size} is too large"
 
-                v_t_sram_start_addr = 0x80000 # URAM_B start
+                v_t_sram_start_addr = sram(0x80000) # URAM_B start
                 output_sram_wb_addr = uram_a_start_addr + m_take_chunk_size * seq_len * bytes_per_element
 
                 for v_tr_column_idx, v_tr_column_take in self.chunk_ranges(head_dim, v_tr_row_chunk_size):
@@ -1908,6 +2003,12 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 hf_sub = 'self_attn.o_proj' if proj == 'o' else 'mlp.down_proj'
                 if self._lm_st_on(proj):
                     self._lm_st_store(la, proj, lm_cache[f'{prefix}.{hf_sub}.weight.{lm_prec}'])
+                elif proj == 'down' and self._down_lanes() > 1:
+                    # Reduced SRAM bank: K = 11008 runs as K lanes (see _down_lanes).
+                    la['down_scale'], la['down_data'] = store_quantized_weight(
+                        self, self._lane_major_q4_blob(lm_cache[f'{prefix}.{hf_sub}.weight.{lm_prec}'],
+                                                       self.vector_length, self.mlp_elements,
+                                                       self._down_lanes()))
                 else:
                     la[f'{proj}_scale'], la[f'{proj}_data'] = store_quantized_weight(self, lm_cache[f'{prefix}.{hf_sub}.weight.{lm_prec}'])
             # Biases from binary
@@ -2176,6 +2277,9 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                                        torch.zeros(1, self.EMBEDDING_ELEMENTS, dtype=torch.bfloat16))
         if getattr(self, "_lm_st", False):
             self._lm_st_tensors()
+        if self._down_lanes() > 1:
+            # Reduced SRAM bank only: one down K lane's partial before it is summed.
+            self.LAYER0_MLP_DOWN_PART_DRAM = self.allocate_tensor_dram(seq_len * self.vector_length * 2)
 
         print(f"    Allocate tensor dram end at DRAM address: 0x{self.get_tensor_dram_addr():X}, usage: {self.get_tensor_dram_usage()} bytes")
         # Pre-allocate the identity matrix used by attention cores.
@@ -2236,15 +2340,20 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         NOTE: strided WRITE (scatter) produces wrong output on device — stay on
         the gather (strided read) path."""
         bpe = self.bytes_per_element
+        # One block per load when it fits the live bank (always on a full bank); a
+        # reduced bank takes the d0 rows in chunks of what fits.
+        step = d0 if d0 * last <= near_full_elements() else max(1, near_full_elements() // last)
         for i1 in range(d1):
-            self.accelerator_memory_to_sram(
-                accelerator_dram_address=input_addr + i1 * last * bpe,
-                sram_address=0x00000, element_size=d0 * last,
-                stride_bytes_per_chunk=last * bpe, stride_jump_bytes=d1 * last * bpe)
-            self.sram_to_accelerator_memory(
-                sram_address=0x00000,
-                accelerator_dram_address=output_addr + i1 * d0 * last * bpe,
-                element_size=d0 * last)
+            for r0 in range(0, d0, step):
+                take = min(step, d0 - r0)
+                self.accelerator_memory_to_sram(
+                    accelerator_dram_address=input_addr + (r0 * d1 + i1) * last * bpe,
+                    sram_address=0x00000, element_size=take * last,
+                    stride_bytes_per_chunk=last * bpe, stride_jump_bytes=d1 * last * bpe)
+                self.sram_to_accelerator_memory(
+                    sram_address=0x00000,
+                    accelerator_dram_address=output_addr + (i1 * d0 + r0) * last * bpe,
+                    element_size=take * last)
 
     def compile_encoder(self, num_layers: int = None) -> int:
         """Compile vision encoder FPGA program. Returns program DRAM address."""
@@ -2329,11 +2438,19 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         def _vis_flash_call(q_src, k_src, v_src, out_dst, seg_len):
             """Marshal one segment's Q/K/V into fixed buffers, run unified attention, scatter to out_dst."""
             elems = seg_len * VD_PAD
+
+            def _copy(src, dst):
+                # One load when it fits the live bank (always on a full bank).
+                step = elems if elems <= near_full_elements() else near_full_elements() // VD_PAD * VD_PAD
+                for o in range(0, elems, step):
+                    n = min(step, elems - o)
+                    self.accelerator_memory_to_sram(src + o * bpe, 0x00000, n)
+                    self.sram_to_accelerator_memory(0x00000, dst + o * bpe, n)
+
             for src, dst in ((q_src, self.VIS_FLASH_Q_DRAM),
                              (k_src, self.VIS_FLASH_K_DRAM),
                              (v_src, self.VIS_FLASH_V_DRAM)):
-                self.accelerator_memory_to_sram(src, 0x00000, elems)
-                self.sram_to_accelerator_memory(0x00000, dst, elems)
+                _copy(src, dst)
             self.unified_attention_core(
                 batch=seg_len,
                 aligned_seq_len=seg_len,
@@ -2345,8 +2462,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 OUTPUT_DRAM_ADDR=self.VIS_FLASH_OUT_DRAM,
                 SCRATCH_DRAM_ADDR=self.VIS_ATTN_SCRATCH_DRAM,
                 IDENTITY_DRAM_ADDR=self.IDENTITY_DRAM_ADDR)
-            self.accelerator_memory_to_sram(self.VIS_FLASH_OUT_DRAM, 0x00000, elems)
-            self.sram_to_accelerator_memory(0x00000, out_dst, elems)
+            _copy(self.VIS_FLASH_OUT_DRAM, out_dst)
 
         for layer_idx in range(total_layers):
             _original_print(f"    vision layer {layer_idx + 1}/{total_layers}", end="\r", flush=True)
@@ -2356,8 +2472,8 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
 
             # Layer 0 copies patch input to IO_A
             if layer_idx == 0:
-                for chunk_start in range(0, VS * VH, URAM_NEAR_FULL_ELEMENTS):
-                    chunk_take = min(URAM_NEAR_FULL_ELEMENTS, VS * VH - chunk_start)
+                for chunk_start in range(0, VS * VH, user_dma_core.URAM_NEAR_FULL_ELEMENTS):
+                    chunk_take = min(user_dma_core.URAM_NEAR_FULL_ELEMENTS, VS * VH - chunk_start)
                     self.accelerator_memory_to_sram(
                         accelerator_dram_address=self.VIS_PATCH_INPUT_DRAM + chunk_start * bpe,
                         sram_address=0x00000, element_size=chunk_take)
@@ -2412,7 +2528,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
             perm_temp = self.VIS_PERMUTE_TEMP_DRAM + VS * VN_VD_PAD * bpe
 
             # Extract Q/K from interleaved QK output using strided DMA
-            ext_chunk = URAM_NEAR_FULL_ELEMENTS // VN_VD_PAD
+            ext_chunk = user_dma_core.URAM_NEAR_FULL_ELEMENTS // VN_VD_PAD
             for proj_idx, (proj_col_off, pad_dst) in enumerate([
                 (0,              self.VIS_Q_PAD_DRAM),
                 (VN_VD_PAD,      self.VIS_K_PAD_DRAM),
@@ -2473,7 +2589,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                                         self.VIS_V_PAD_DRAM + off, self.VIS_ATTN_OUT_DRAM + off, w_len)
 
             # Trim: extract first 80 from each 128-element row. Batch per head using strided DMA.
-            trim_chunk = URAM_NEAR_FULL_ELEMENTS // VD  # rows per SRAM batch
+            trim_chunk = user_dma_core.URAM_NEAR_FULL_ELEMENTS // VD  # rows per SRAM batch
             for h in range(VN):
                 src_head = self.VIS_ATTN_OUT_DRAM + h * head_stride_pad
                 dst_head = self.VIS_ATTN_TRIM_DRAM + h * head_stride_raw
@@ -2519,16 +2635,16 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 C_DRAM_ADDR=la['up_bias'], bias_mode="broadcast_N", gpr_M_reg=vis_M_reg)
 
             # gate * up chunked
-            _M_CHUNK = min((0x80000 - 0x10000) // 2 // VIS_MLP_PAD, VS)
+            _M_CHUNK = min((user_dma_core.URAM_BANK_BYTES - sram(0x10000)) // 2 // VIS_MLP_PAD, VS)
             for _t in range(0, VS, _M_CHUNK):
                 _m_take = min(_M_CHUNK, VS - _t)
                 _g_row = self.VIS_MLP_GATE_DRAM + _t * VIS_MLP_PAD * bpe
                 _u_row = self.VIS_MLP_UP_DRAM   + _t * VIS_MLP_PAD * bpe
                 _m_row = self.VIS_MLP_MULT_DRAM  + _t * VIS_MLP_PAD * bpe
-                self.accelerator_memory_to_sram(_g_row, 0x10000, _m_take * VIS_MLP_PAD)
-                self.accelerator_memory_to_sram(_u_row, 0x90000, _m_take * VIS_MLP_PAD)
-                self.eltwise_mul_core(0x10000, 0x90000, 0x10000, _m_take * VIS_MLP_PAD)
-                self.sram_to_accelerator_memory(0x10000, _m_row, _m_take * VIS_MLP_PAD)
+                self.accelerator_memory_to_sram(_g_row, sram(0x10000), _m_take * VIS_MLP_PAD)
+                self.accelerator_memory_to_sram(_u_row, sram(0x90000), _m_take * VIS_MLP_PAD)
+                self.eltwise_mul_core(sram(0x10000), sram(0x90000), sram(0x10000), _m_take * VIS_MLP_PAD)
+                self.sram_to_accelerator_memory(sram(0x10000), _m_row, _m_take * VIS_MLP_PAD)
 
             # down_proj
             self.matmat_mul_core(is_B_quantized=True,
@@ -2553,8 +2669,8 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
             GAMMA_DRAM_ADDR=self.merger_ln_q_weight)
 
         merge_dim = VMERGE * VMERGE * VH
-        for chunk_start in range(0, VS * VH, URAM_NEAR_FULL_ELEMENTS):
-            chunk_take = min(URAM_NEAR_FULL_ELEMENTS, VS * VH - chunk_start)
+        for chunk_start in range(0, VS * VH, user_dma_core.URAM_NEAR_FULL_ELEMENTS):
+            chunk_take = min(user_dma_core.URAM_NEAR_FULL_ELEMENTS, VS * VH - chunk_start)
             self.accelerator_memory_to_sram(
                 self.VIS_POST_NORM_DRAM + chunk_start * bpe, 0x00000, chunk_take)
             self.sram_to_accelerator_memory(
@@ -2867,7 +2983,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     read_base=self.LAYER0_OUTPUT_DRAM,
                     read_stride_bytes=self.vector_length * bpe,
                     write_specs=[(self.LAYER0_INPUT_DRAM, self.vector_length * bpe)],
-                    sram_byte_addr=0x10000,
+                    sram_byte_addr=sram(0x10000),
                     element_count=self.vector_length,
                     gf_seq_len=self.gf_seq_len,
                     template_seq_len=seq_len,
@@ -2962,7 +3078,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     read_base=self.LAYER0_K_DRAM + kv_h * ahd * bpe,
                     read_stride_bytes=nkvh * ahd * bpe,
                     write_specs=k_write_specs,
-                    sram_byte_addr=0x10000,
+                    sram_byte_addr=sram(0x10000),
                     element_count=ahd,
                     gf_seq_len=self.gf_seq_len,
                     template_seq_len=seq_len,
@@ -2976,7 +3092,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     read_base=self.LAYER0_V_PROJ_TEMP + kv_h * ahd * bpe,
                     read_stride_bytes=nkvh * ahd * bpe,
                     write_specs=v_write_specs,
-                    sram_byte_addr=0x20000,
+                    sram_byte_addr=sram(0x20000),
                     element_count=ahd,
                     gf_seq_len=self.gf_seq_len,
                     template_seq_len=seq_len,
@@ -2987,7 +3103,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     read_base=self.LAYER0_Q_DRAM + kv_h * qpkv * ahd * bpe,
                     read_stride_bytes=nkvh * qpkv * ahd * bpe,
                     write_specs=[(self.LAYER0_FLASH_Q_DRAM, qpkv * ahd * bpe)],
-                    sram_byte_addr=0x30000,
+                    sram_byte_addr=sram(0x30000),
                     element_count=qpkv * ahd,
                     gf_seq_len=self.gf_seq_len,
                     template_seq_len=seq_len,
@@ -3014,7 +3130,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     read_stride_bytes=qpkv * ahd * bpe,
                     write_specs=[(self.LAYER0_FLASH_OUTPUT_DRAM + kv_h * qpkv * ahd * bpe,
                                   hd * qpkv * bpe)],
-                    sram_byte_addr=0x40000,
+                    sram_byte_addr=sram(0x40000),
                     element_count=qpkv * ahd,
                     gf_seq_len=self.gf_seq_len,
                     template_seq_len=seq_len,
@@ -3041,21 +3157,24 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                         A_DRAM_ADDR=r(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, vlb),
                         OUTPUT_DRAM_ADDR=r(self.LAYER0_PRE_MLP_NORM_DRAM, vlb),
                         GAMMA_DRAM_ADDR=la['ln2_gamma'], gpr_M_reg=m) or 0
-                    acc[0] += eng.matmat_mul_core(is_B_quantized=True, M=ctx.rows, K=self.vector_length, N=self.mlp_elements,
-                        A_DRAM_ADDR=r(self.LAYER0_PRE_MLP_NORM_DRAM, vlb), B_DRAM_ADDR=la['gate_data'],
-                        OUTPUT_DRAM_ADDR=r(self.LAYER0_MLP_GATE_DRAM, mlpb),
-                        SCALE_DRAM_ADDR=la['gate_scale'], data_type=TYPE.IF4, silu_enable=True, gpr_M_reg=m) or 0
-                    acc[0] += eng.matmat_mul_core(is_B_quantized=True, M=ctx.rows, K=self.vector_length, N=self.mlp_elements,
-                        A_DRAM_ADDR=r(self.LAYER0_PRE_MLP_NORM_DRAM, vlb), B_DRAM_ADDR=la['up_data'],
-                        OUTPUT_DRAM_ADDR=r(self.LAYER0_MLP_UP_DRAM, mlpb),
-                        SCALE_DRAM_ADDR=la['up_scale'], data_type=TYPE.IF4, gpr_M_reg=m) or 0
-                    eng.eltwise_core_dram(M=ctx.rows, N=self.mlp_elements,
-                        dram_a=r(self.LAYER0_MLP_GATE_DRAM, mlpb), dram_b=r(self.LAYER0_MLP_UP_DRAM, mlpb),
-                        dram_out=r(self.LAYER0_MLP_MULT_DRAM, mlpb), mode=UE_MODE.ELTWISE_MUL, gpr_M_reg=m)
-                    acc[0] += eng.matmat_mul_core(is_B_quantized=True, M=ctx.rows, K=self.mlp_elements, N=self.vector_length,
-                        A_DRAM_ADDR=r(self.LAYER0_MLP_MULT_DRAM, mlpb), B_DRAM_ADDR=la['down_data'],
-                        OUTPUT_DRAM_ADDR=r(self.LAYER0_MLP_DOWN_DRAM, vlb),
-                        SCALE_DRAM_ADDR=la['down_scale'], data_type=TYPE.IF4, gpr_M_reg=m) or 0
+                    if self._down_lanes() > 1:
+                        acc[0] += self._mlp_k_lanes(eng, la, ctx.rows, m, lambda a, rb: r(a, rb))
+                    else:
+                        acc[0] += eng.matmat_mul_core(is_B_quantized=True, M=ctx.rows, K=self.vector_length, N=self.mlp_elements,
+                            A_DRAM_ADDR=r(self.LAYER0_PRE_MLP_NORM_DRAM, vlb), B_DRAM_ADDR=la['gate_data'],
+                            OUTPUT_DRAM_ADDR=r(self.LAYER0_MLP_GATE_DRAM, mlpb),
+                            SCALE_DRAM_ADDR=la['gate_scale'], data_type=TYPE.IF4, silu_enable=True, gpr_M_reg=m) or 0
+                        acc[0] += eng.matmat_mul_core(is_B_quantized=True, M=ctx.rows, K=self.vector_length, N=self.mlp_elements,
+                            A_DRAM_ADDR=r(self.LAYER0_PRE_MLP_NORM_DRAM, vlb), B_DRAM_ADDR=la['up_data'],
+                            OUTPUT_DRAM_ADDR=r(self.LAYER0_MLP_UP_DRAM, mlpb),
+                            SCALE_DRAM_ADDR=la['up_scale'], data_type=TYPE.IF4, gpr_M_reg=m) or 0
+                        eng.eltwise_core_dram(M=ctx.rows, N=self.mlp_elements,
+                            dram_a=r(self.LAYER0_MLP_GATE_DRAM, mlpb), dram_b=r(self.LAYER0_MLP_UP_DRAM, mlpb),
+                            dram_out=r(self.LAYER0_MLP_MULT_DRAM, mlpb), mode=UE_MODE.ELTWISE_MUL, gpr_M_reg=m)
+                        acc[0] += eng.matmat_mul_core(is_B_quantized=True, M=ctx.rows, K=self.mlp_elements, N=self.vector_length,
+                            A_DRAM_ADDR=r(self.LAYER0_MLP_MULT_DRAM, mlpb), B_DRAM_ADDR=la['down_data'],
+                            OUTPUT_DRAM_ADDR=r(self.LAYER0_MLP_DOWN_DRAM, vlb),
+                            SCALE_DRAM_ADDR=la['down_scale'], data_type=TYPE.IF4, gpr_M_reg=m) or 0
                     eng.eltwise_core_dram(M=ctx.rows, N=self.vector_length,
                         dram_a=r(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, vlb), dram_b=r(self.LAYER0_MLP_DOWN_DRAM, vlb),
                         dram_out=r(self.LAYER0_OUTPUT_DRAM, vlb), mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m)
@@ -3092,40 +3211,45 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                               gpr_M_reg=self.gf_seq_len) or 0)
 
             # MLP gate (with SiLU), up, gate × up, down.
-            if 'gate_slabs' in la:
-                total_flops += self._lm_mm('gate', la, seq_len, self.vector_length, self.mlp_elements, self.LAYER0_PRE_MLP_NORM_DRAM,
-                                           self.LAYER0_MLP_GATE_DRAM, act={"silu_enable": True}, st_rows=st_rows)
+            if self._down_lanes() > 1:
+                # Reduced SRAM bank: down's K = 11008 runs as K lanes (see _down_lanes).
+                total_flops += self._mlp_k_lanes(self, la, seq_len, self.gf_seq_len,
+                                                 lambda a, rb: a)
             else:
-                total_flops += (self.matmat_mul_core(is_B_quantized=True, M=seq_len, K=self.vector_length, N=self.mlp_elements,
-                A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=la['gate_data'], OUTPUT_DRAM_ADDR=self.LAYER0_MLP_GATE_DRAM,
-                SCALE_DRAM_ADDR=la['gate_scale'], data_type=TYPE.IF4, silu_enable=True,
-                gpr_M_reg=self.gf_seq_len) or 0)
-            if 'up_slabs' in la:
-                total_flops += self._lm_mm('up', la, seq_len, self.vector_length, self.mlp_elements, self.LAYER0_PRE_MLP_NORM_DRAM,
-                                           self.LAYER0_MLP_UP_DRAM, st_rows=st_rows)
-            else:
-                total_flops += (self.matmat_mul_core(is_B_quantized=True, M=seq_len, K=self.vector_length, N=self.mlp_elements,
-                A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=la['up_data'], OUTPUT_DRAM_ADDR=self.LAYER0_MLP_UP_DRAM,
-                SCALE_DRAM_ADDR=la['up_scale'], data_type=TYPE.IF4,
-                gpr_M_reg=self.gf_seq_len) or 0)
+                if 'gate_slabs' in la:
+                    total_flops += self._lm_mm('gate', la, seq_len, self.vector_length, self.mlp_elements, self.LAYER0_PRE_MLP_NORM_DRAM,
+                                               self.LAYER0_MLP_GATE_DRAM, act={"silu_enable": True}, st_rows=st_rows)
+                else:
+                    total_flops += (self.matmat_mul_core(is_B_quantized=True, M=seq_len, K=self.vector_length, N=self.mlp_elements,
+                    A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=la['gate_data'], OUTPUT_DRAM_ADDR=self.LAYER0_MLP_GATE_DRAM,
+                    SCALE_DRAM_ADDR=la['gate_scale'], data_type=TYPE.IF4, silu_enable=True,
+                    gpr_M_reg=self.gf_seq_len) or 0)
+                if 'up_slabs' in la:
+                    total_flops += self._lm_mm('up', la, seq_len, self.vector_length, self.mlp_elements, self.LAYER0_PRE_MLP_NORM_DRAM,
+                                               self.LAYER0_MLP_UP_DRAM, st_rows=st_rows)
+                else:
+                    total_flops += (self.matmat_mul_core(is_B_quantized=True, M=seq_len, K=self.vector_length, N=self.mlp_elements,
+                    A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=la['up_data'], OUTPUT_DRAM_ADDR=self.LAYER0_MLP_UP_DRAM,
+                    SCALE_DRAM_ADDR=la['up_scale'], data_type=TYPE.IF4,
+                    gpr_M_reg=self.gf_seq_len) or 0)
 
-            self.eltwise_core_dram(
-                M=seq_len, N=self.mlp_elements,
-                dram_a=self.LAYER0_MLP_GATE_DRAM,
-                dram_b=self.LAYER0_MLP_UP_DRAM,
-                dram_out=self.LAYER0_MLP_MULT_DRAM,
-                mode=UE_MODE.ELTWISE_MUL,
-                gpr_M_reg=self.gf_seq_len,
-            )
+                self.eltwise_core_dram(
+                    M=seq_len, N=self.mlp_elements,
+                    dram_a=self.LAYER0_MLP_GATE_DRAM,
+                    dram_b=self.LAYER0_MLP_UP_DRAM,
+                    dram_out=self.LAYER0_MLP_MULT_DRAM,
+                    mode=UE_MODE.ELTWISE_MUL,
+                    gpr_M_reg=self.gf_seq_len,
+                )
 
-            if 'down_slabs' in la:
-                total_flops += self._lm_mm('down', la, seq_len, self.mlp_elements, self.vector_length, self.LAYER0_MLP_MULT_DRAM,
-                                           self.LAYER0_MLP_DOWN_DRAM, st_rows=st_rows)
-            else:
-                total_flops += (self.matmat_mul_core(is_B_quantized=True, M=seq_len, K=self.mlp_elements, N=self.vector_length,
-                A_DRAM_ADDR=self.LAYER0_MLP_MULT_DRAM, B_DRAM_ADDR=la['down_data'], OUTPUT_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM,
-                SCALE_DRAM_ADDR=la['down_scale'], data_type=TYPE.IF4,
-                gpr_M_reg=self.gf_seq_len) or 0)
+                if 'down_slabs' in la:
+                    total_flops += self._lm_mm('down', la, seq_len, self.mlp_elements, self.vector_length, self.LAYER0_MLP_MULT_DRAM,
+                                               self.LAYER0_MLP_DOWN_DRAM, st_rows=st_rows)
+                else:
+                    total_flops += (self.matmat_mul_core(is_B_quantized=True, M=seq_len, K=self.mlp_elements, N=self.vector_length,
+                    A_DRAM_ADDR=self.LAYER0_MLP_MULT_DRAM, B_DRAM_ADDR=la['down_data'], OUTPUT_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM,
+                    SCALE_DRAM_ADDR=la['down_scale'], data_type=TYPE.IF4,
+                    gpr_M_reg=self.gf_seq_len) or 0)
 
             # Post-MLP residual: layer_output = POST_ATTN_RESIDUAL + MLP_DOWN.
             self.eltwise_core_dram(
@@ -3616,8 +3740,8 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
             layer_off = layer_idx * LAYER_WEIGHT_SIZE
             la = self.lm_layer_addrs[layer_idx]
             if layer_idx != 0:
-                self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, sram_address=0x10000, element_size=self.vector_length)
-                self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_INPUT_DRAM, element_size=self.vector_length)
+                self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, sram_address=sram(0x10000), element_size=self.vector_length)
+                self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_INPUT_DRAM, element_size=self.vector_length)
 
             # Pre-norm — M=1 via gf_one
             total_flops += (self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
@@ -3688,13 +3812,13 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                                 + kv_h * self.MAX_CONTEXT_SIZE * ahd * bpe)
 
                 # K cache write: TMP_REG = k_cache_base + gf_seq_len * (ahd*bpe)
-                self.accelerator_memory_to_sram(self.LAYER0_K_DRAM + kv_h * ahd * bpe, 0x10000, ahd)
+                self.accelerator_memory_to_sram(self.LAYER0_K_DRAM + kv_h * ahd * bpe, sram(0x10000), ahd)
                 self.generate_instruction_reg_mul_imm(
                     self.TMP_REG, self.gf_seq_len, ue_35bit_addr_shifter(ahd * bpe))
                 self.generate_instruction_add_imm(
                     self.TMP_REG, ue_35bit_addr_shifter(k_cache_base), self.TMP_REG)
                 self.sram_to_accelerator_memory(
-                    sram_address=0x10000, accelerator_dram_address=0,
+                    sram_address=sram(0x10000), accelerator_dram_address=0,
                     element_size=ahd, general_reg_src=self.TMP_REG)
 
                 # Gather valid K history (incl. just-written token) from cache → FLASH_K.
@@ -3702,20 +3826,20 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     read_base=k_cache_base,
                     read_stride_bytes=ahd * bpe,
                     write_specs=[(self.LAYER0_FLASH_K_DRAM, ahd * bpe)],
-                    sram_byte_addr=0x10000,
+                    sram_byte_addr=sram(0x10000),
                     element_count=ahd,
                     gf_seq_len=self.gf_q_seq_len,
                     template_seq_len=self.MAX_CONTEXT_SIZE,
                 )
 
                 # V cache write
-                self.accelerator_memory_to_sram(self.LAYER0_V_PROJ_TEMP + kv_h * ahd * bpe, 0x20000, ahd)
+                self.accelerator_memory_to_sram(self.LAYER0_V_PROJ_TEMP + kv_h * ahd * bpe, sram(0x20000), ahd)
                 self.generate_instruction_reg_mul_imm(
                     self.TMP_REG, self.gf_seq_len, ue_35bit_addr_shifter(ahd * bpe))
                 self.generate_instruction_add_imm(
                     self.TMP_REG, ue_35bit_addr_shifter(v_cache_base), self.TMP_REG)
                 self.sram_to_accelerator_memory(
-                    sram_address=0x20000, accelerator_dram_address=0,
+                    sram_address=sram(0x20000), accelerator_dram_address=0,
                     element_size=ahd, general_reg_src=self.TMP_REG)
 
                 # Gather valid V history from cache → FLASH_V.
@@ -3723,7 +3847,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     read_base=v_cache_base,
                     read_stride_bytes=ahd * bpe,
                     write_specs=[(self.LAYER0_FLASH_V_DRAM, ahd * bpe)],
-                    sram_byte_addr=0x20000,
+                    sram_byte_addr=sram(0x20000),
                     element_count=ahd,
                     gf_seq_len=self.gf_q_seq_len,
                     template_seq_len=self.MAX_CONTEXT_SIZE,
@@ -3733,8 +3857,8 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 for q in range(qpkv):
                     q_src = self.LAYER0_Q_DRAM + (kv_h * qpkv + q) * ahd * bpe
                     flash_q_addr = self.LAYER0_FLASH_Q_DRAM + q * ahd * bpe
-                    self.accelerator_memory_to_sram(q_src, 0x30000, ahd)
-                    self.sram_to_accelerator_memory(0x30000, flash_q_addr, ahd)
+                    self.accelerator_memory_to_sram(q_src, sram(0x30000), ahd)
+                    self.sram_to_accelerator_memory(sram(0x30000), flash_q_addr, ahd)
 
                 total_flops += (self.unified_attention_core(
                     batch=qpkv,
@@ -3750,9 +3874,9 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     gpr_aligned_seq_len_reg=self.gf_aligned_seq_len) or 0)
 
                 # Copy attention output (FLASH_OUT_HEAD) → this head's slot in FLASH_OUTPUT.
-                self.accelerator_memory_to_sram(self.LAYER0_FLASH_OUT_HEAD_DRAM, 0x40000, qpkv * ahd)
+                self.accelerator_memory_to_sram(self.LAYER0_FLASH_OUT_HEAD_DRAM, sram(0x40000), qpkv * ahd)
                 self.sram_to_accelerator_memory(
-                    0x40000, self.LAYER0_FLASH_OUTPUT_DRAM + kv_h * qpkv * ahd * bpe, qpkv * ahd)
+                    sram(0x40000), self.LAYER0_FLASH_OUTPUT_DRAM + kv_h * qpkv * ahd * bpe, qpkv * ahd)
 
             # o_proj (IF4, K=hd*qpkv=2048<8192 → quantized_matmat_core M=1 GEMV)
             if sched is not None:
@@ -3767,10 +3891,10 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 SCALE_DRAM_ADDR=la['o_scale'], data_type=TYPE.IF4) or 0)
 
             # Qwen2.5-VL: no post-attention norm; residual direct on o_proj output
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_INPUT_DRAM, sram_address=0x10000, element_size=self.vector_length)
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, sram_address=0x90000, element_size=self.vector_length)
-            self.eltwise_add_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.vector_length)
-            self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, element_size=self.vector_length)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_INPUT_DRAM, sram_address=sram(0x10000), element_size=self.vector_length)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, sram_address=sram(0x90000), element_size=self.vector_length)
+            self.eltwise_add_core(vector_A_sram_start_addr=sram(0x10000), vector_B_sram_start_addr=sram(0x90000), vector_C_sram_wb_addr=sram(0x10000), element_size=self.vector_length)
+            self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, element_size=self.vector_length)
 
             # Qwen2.5-VL: post_attention_layernorm IS the pre-FFN norm
             total_flops += (self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
@@ -3801,13 +3925,34 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 SCALE_DRAM_ADDR=la['up_scale'], data_type=TYPE.IF4) or 0)
 
             # gate x up (M=1: mlp_elements fits in SRAM in one shot)
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_GATE_DRAM, sram_address=0x10000, element_size=self.mlp_elements)
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_UP_DRAM, sram_address=0x90000, element_size=self.mlp_elements)
-            self.eltwise_mul_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.mlp_elements)
-            self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_MLP_MULT_DRAM, element_size=self.mlp_elements)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_GATE_DRAM, sram_address=sram(0x10000), element_size=self.mlp_elements)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_UP_DRAM, sram_address=sram(0x90000), element_size=self.mlp_elements)
+            self.eltwise_mul_core(vector_A_sram_start_addr=sram(0x10000), vector_B_sram_start_addr=sram(0x90000), vector_C_sram_wb_addr=sram(0x10000), element_size=self.mlp_elements)
+            self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_MLP_MULT_DRAM, element_size=self.mlp_elements)
 
             # down_proj (if4-quantized)
-            if sched is not None:
+            lanes = self._down_lanes()
+            if sched is not None and lanes > 1:
+                # Reduced bank: one K lane per op, lane 0 into DOWN and the rest into
+                # PART (column blocks per engine), then the primary sums them.
+                kc = self.mlp_elements // lanes
+
+                def _down_lane(ln):
+                    def _emit(eng, sh, e):
+                        return eng.matmat_mul_core(
+                            is_B_quantized=True, M=1, K=kc, N=sh.cols,
+                            A_DRAM_ADDR=self.LAYER0_MLP_MULT_DRAM + ln * kc * bpe, B_DRAM_ADDR=sh.weight_addr,
+                            OUTPUT_DRAM_ADDR=(self.LAYER0_MLP_DOWN_DRAM if ln == 0 else self.LAYER0_MLP_DOWN_PART_DRAM)
+                            + sh.col_offset * bpe,
+                            SCALE_DRAM_ADDR=sh.scale_addr, data_type=TYPE.IF4, gpr_M_reg=ones[e])
+                    return _emit
+                for ln in range(lanes):
+                    total_flops += self._dec_round([(sd[('down', layer_idx, ln)], _down_lane(ln))])
+                    if ln:
+                        self.eltwise_core_dram(M=1, N=self.vector_length,
+                            dram_a=self.LAYER0_MLP_DOWN_DRAM, dram_b=self.LAYER0_MLP_DOWN_PART_DRAM,
+                            dram_out=self.LAYER0_MLP_DOWN_DRAM, mode=UE_MODE.ELTWISE_ADD)
+            elif sched is not None:
                 # K = 11008: same dequantizing matmat_mul_core as single-engine, per column block.
                 def _down(eng, sh, e):
                     return eng.matmat_mul_core(
@@ -3819,6 +3964,18 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
             elif 'down_slabs' in la:              # slabs of K = 2752 fit the 1-pass GEMV (K < 8192)
                 total_flops += self._lm_mv('down', la, self.mlp_elements, self.vector_length, self.LAYER0_MLP_MULT_DRAM,
                                            self.LAYER0_MLP_DOWN_DRAM)
+            elif lanes > 1:
+                kc = self.mlp_elements // lanes
+                for ln in range(lanes):
+                    dd, ds = self._down_lane(la, ln, lanes)
+                    total_flops += (self.matmat_mul_core(is_B_quantized=True, M=1, K=kc, N=self.vector_length,
+                        A_DRAM_ADDR=self.LAYER0_MLP_MULT_DRAM + ln * kc * bpe, B_DRAM_ADDR=dd,
+                        OUTPUT_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM if ln == 0 else self.LAYER0_MLP_DOWN_PART_DRAM,
+                        SCALE_DRAM_ADDR=ds, data_type=TYPE.IF4, gpr_M_reg=gf_one) or 0)
+                    if ln:
+                        self.eltwise_core_dram(M=1, N=self.vector_length,
+                            dram_a=self.LAYER0_MLP_DOWN_DRAM, dram_b=self.LAYER0_MLP_DOWN_PART_DRAM,
+                            dram_out=self.LAYER0_MLP_DOWN_DRAM, mode=UE_MODE.ELTWISE_ADD)
             else:
                 total_flops += (self.matmat_mul_core(is_B_quantized=True, M=1, K=self.mlp_elements, N=self.vector_length,
                 A_DRAM_ADDR=self.LAYER0_MLP_MULT_DRAM, B_DRAM_ADDR=la['down_data'], OUTPUT_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM,
@@ -3826,10 +3983,10 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 gpr_M_reg=gf_one) or 0)
 
             # Qwen2.5-VL: no post-FFN norm; residual direct on down_proj output
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, sram_address=0x10000, element_size=self.vector_length)
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_DOWN_DRAM, sram_address=0x90000, element_size=self.vector_length)
-            self.eltwise_add_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.vector_length)
-            self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, element_size=self.vector_length)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, sram_address=sram(0x10000), element_size=self.vector_length)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_DOWN_DRAM, sram_address=sram(0x90000), element_size=self.vector_length)
+            self.eltwise_add_core(vector_A_sram_start_addr=sram(0x10000), vector_B_sram_start_addr=sram(0x90000), vector_C_sram_wb_addr=sram(0x10000), element_size=self.vector_length)
+            self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, element_size=self.vector_length)
 
         # Final norm + LM head (only when running full model)
         if layer_size == self.LAYER_SIZE:
@@ -5544,6 +5701,13 @@ def moonvit_load_weights(ue, model, cfg, precision="if4", strassen=True, rows=No
         # Row shards (N / engines rows each) fall under ST_MIN_ROWS, and the Strassen
         # cells are one-engine programs; the sharded encoder runs the plain matmuls.
         print("  MoonViT Strassen: off with --engines > 1 (row shards below ST_MIN_ROWS)")
+        strassen = False
+    from nn_lib import strassen_piece_elements
+    if strassen and 2 * strassen_piece_elements() * 2 > user_dma_core.URAM_BANK_BYTES:
+        # nn_lib's weight-sum pieces follow the live bank depth, so this only guards a layout
+        # that cannot hold two pieces per bank.
+        print(f"  MoonViT Strassen: off on a {user_dma_core.URAM_BANK_BYTES // 1024} KiB SRAM bank "
+              f"(nn_lib sum pieces need two {strassen_piece_elements() * 2 // 1024} KiB slots per bank)")
         strassen = False
     ue.mv_st_ops = (_mv_st_ops(rows) if rows is not None else tuple(MV_ST_MIN_ROWS)) if strassen else ()
     ue.mv_strassen = bool(ue.mv_st_ops)

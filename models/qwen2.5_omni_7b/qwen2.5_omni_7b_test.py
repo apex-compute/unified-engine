@@ -988,7 +988,6 @@ class Qwen25OmniUnifiedEngine(
                 "dram_gib": REQUIRED_DRAM_GIB,
                 "axi_data_width_bits": int(user_dma_core.UE_AXI_DATA_WIDTH_BITS),
                 "reported_core_count": int(user_dma_core.ANDROMEDA_CORE_COUNT),
-                "queue_mode": bool(user_dma_core.QUEUE_MODE_ENABLED),
                 "engine_zero_base": int(user_dma_core.UE_0_BASE_ADDR),
                 "engine_base_stride": ENGINE_BASE_STRIDE,
                 "instruction_size_bytes": int(

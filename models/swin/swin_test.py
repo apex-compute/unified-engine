@@ -57,6 +57,7 @@ builtins.print = quiet_print
 import nn_lib
 from multi_engine_shard import MultiEngineScheduler, PrivateArena, model_multicore_layout
 import user_dma_core
+import ue_sram
 from user_dma_core import (
     DMA_DEVICE_H2C, DMA_DEVICE_C2H, DRAM_INSTRUCTION_ADDR, TYPE,
     UE_VECTOR_SIZE, URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS,
@@ -146,6 +147,13 @@ def bf16_patching_core(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR
 
     input_bytes_per_uram_row = UE_VECTOR_SIZE * bytes_per_element  # 128 bytes
     output_row_uram_addr = URAM_HALFWAY_ADDR
+    # Weight rows per URAM_B load: all N on a full bank; on a reduced bank a multiple of
+    # 64 rows that fits (the matvec output stays row-aligned).
+    if N * K <= ue_sram.bank_elements():
+        n_step = N
+    else:
+        n_step = ue_sram.bank_elements() // K // UE_VECTOR_SIZE * UE_VECTOR_SIZE
+        assert n_step > 0, f"patch embed: one 64-row weight slice (K={K}) does not fit URAM_B"
     r0, r1 = (0, n_patches_h) if row_range is None else row_range
     batch_output_dram_addr = (OUTPUT_DRAM_ADDR
                               + r0 * n_groups_w * patches_per_group * N * bytes_per_element)
@@ -170,26 +178,31 @@ def bf16_patching_core(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR
             # Project: for each patch in group, load weight to URAM_B, bf16 matvec
             output_sram_base = output_row_uram_addr * UE_VECTOR_SIZE * bytes_per_element
             for p in range(patches_per_group):
-                # Load weight (N, K) into URAM_B
-                ue.accelerator_memory_to_sram(
-                    accelerator_dram_address=weight_dram_addrs[p],
-                    sram_address=0x80000,  # URAM_B start
-                    element_size=N * K,
-                )
+                # Weight (N, K) is resident in URAM_B. When it does not fit the live bank
+                # (reduced SRAM depth) it is loaded and projected in N slices of whole rows;
+                # on a full bank n_step == N (one load + one matvec, as before).
+                for n0 in range(0, N, n_step):
+                    n_take = min(n_step, N - n0)
+                    # Load weight rows [n0, n0 + n_take) of (N, K) into URAM_B
+                    ue.accelerator_memory_to_sram(
+                        accelerator_dram_address=weight_dram_addrs[p] + n0 * K * bytes_per_element,
+                        sram_address=0x80000,  # URAM_B start
+                        element_size=n_take * K,
+                    )
 
-                # BF16 matvec: input vector in URAM_A (C*patch_h rows = K/64 rows),
-                # weight matrix in URAM_B (N rows of K elements each).
-                # Output N elements for this patch.
-                out_sram = output_sram_base + p * N * bytes_per_element
-                ue.start_queue_for_bf16_matvec_operation(
-                    max_clear_en=0,
-                    fmax_context_addr=0,
-                    vector_sram_start_addr=0x00000,  # URAM_A start: input
-                    matrix_sram_start_addr=0x80000,   # URAM_B start: weight
-                    output_sram_wb_addr=out_sram,
-                    K=K,
-                    N=N,
-                )
+                    # BF16 matvec: input vector in URAM_A (C*patch_h rows = K/64 rows),
+                    # weight matrix in URAM_B (n_take rows of K elements each).
+                    # Output n_take elements of this patch's N.
+                    out_sram = output_sram_base + (p * N + n0) * bytes_per_element
+                    ue.start_queue_for_bf16_matvec_operation(
+                        max_clear_en=0,
+                        fmax_context_addr=0,
+                        vector_sram_start_addr=0x00000,  # URAM_A start: input
+                        matrix_sram_start_addr=0x80000,   # URAM_B start: weight
+                        output_sram_wb_addr=out_sram,
+                        K=K,
+                        N=n_take,
+                    )
                 total_flops += 2 * N * K
 
             # Write all patches_per_group * N outputs to DRAM
@@ -201,6 +214,17 @@ def bf16_patching_core(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR
             batch_output_dram_addr += patches_per_group * N * bytes_per_element
 
     return total_flops
+
+
+def _window_rows_per_chunk(window_size: int, row_elements: int) -> int:
+    """Window rows staged in URAM_A at once: the whole window when it fits the live bank
+    (always on a full bank), else as many whole rows as fit."""
+    cap = ue_sram.near_full_elements()
+    if window_size * row_elements <= cap:
+        return window_size
+    rows = cap // row_elements
+    assert rows > 0, f"one window row ({row_elements} elements) does not fit URAM_A"
+    return rows
 
 
 def window_partition_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
@@ -223,6 +247,7 @@ def window_partition_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_A
     window_elements = window_size * window_size * C         # total elements per window
 
     row_elements = window_size * C          # elements in one window row
+    rows_per_chunk = _window_rows_per_chunk(window_size, row_elements)
     w0, w1 = (0, num_windows_h * num_windows_w) if win_range is None else win_range
     output_offset = w0 * window_elements * bytes_per_element
     for w_idx in range(w0, w1):
@@ -230,21 +255,24 @@ def window_partition_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_A
         # Top-left corner of this window in input DRAM
         window_src = INPUT_DRAM_ADDR + (wh * window_size * W + ww * window_size) * C * bytes_per_element
 
-        # Read each window row individually into contiguous SRAM slots
-        for row in range(window_size):
-            row_src = window_src + row * input_row_stride
-            row_sram = row * row_elements * bytes_per_element
-            ue.accelerator_memory_to_sram(
-                accelerator_dram_address=row_src,
-                sram_address=row_sram,
-                element_size=row_elements,
+        # Read each window row individually into contiguous SRAM slots, then write the
+        # rows out contiguously; a whole window at once unless it does not fit URAM_A.
+        for g0 in range(0, window_size, rows_per_chunk):
+            g1 = min(g0 + rows_per_chunk, window_size)
+            for row in range(g0, g1):
+                row_src = window_src + row * input_row_stride
+                row_sram = (row - g0) * row_elements * bytes_per_element
+                ue.accelerator_memory_to_sram(
+                    accelerator_dram_address=row_src,
+                    sram_address=row_sram,
+                    element_size=row_elements,
+                )
+            # Contiguous write to output
+            ue.sram_to_accelerator_memory(
+                sram_address=0x00000,
+                accelerator_dram_address=OUTPUT_DRAM_ADDR + output_offset + g0 * row_elements * bytes_per_element,
+                element_size=(g1 - g0) * row_elements,
             )
-        # Contiguous write to output
-        ue.sram_to_accelerator_memory(
-            sram_address=0x00000,
-            accelerator_dram_address=OUTPUT_DRAM_ADDR + output_offset,
-            element_size=window_elements,
-        )
         output_offset += window_elements * bytes_per_element
 
 
@@ -265,6 +293,7 @@ def window_reverse_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADD
     window_elements = window_size * window_size * C
 
     row_elements = window_size * C
+    rows_per_chunk = _window_rows_per_chunk(window_size, row_elements)
     w0, w1 = (0, num_windows_h * num_windows_w) if win_range is None else win_range
     input_offset = w0 * window_elements * bytes_per_element
     for w_idx in range(w0, w1):
@@ -272,21 +301,23 @@ def window_reverse_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADD
         # Top-left corner of this window in output DRAM
         window_dst = OUTPUT_DRAM_ADDR + (wh * window_size * W + ww * window_size) * C * bytes_per_element
 
-        # Contiguous read of full window from input
-        ue.accelerator_memory_to_sram(
-            accelerator_dram_address=INPUT_DRAM_ADDR + input_offset,
-            sram_address=0x00000,
-            element_size=window_elements,
-        )
-        # Write each window row individually to its spatial position
-        for row in range(window_size):
-            row_sram = row * row_elements * bytes_per_element
-            row_dst = window_dst + row * output_row_stride
-            ue.sram_to_accelerator_memory(
-                sram_address=row_sram,
-                accelerator_dram_address=row_dst,
-                element_size=row_elements,
+        # Contiguous read of the window from input (whole window unless it does not fit
+        # URAM_A), then write each window row individually to its spatial position
+        for g0 in range(0, window_size, rows_per_chunk):
+            g1 = min(g0 + rows_per_chunk, window_size)
+            ue.accelerator_memory_to_sram(
+                accelerator_dram_address=INPUT_DRAM_ADDR + input_offset + g0 * row_elements * bytes_per_element,
+                sram_address=0x00000,
+                element_size=(g1 - g0) * row_elements,
             )
+            for row in range(g0, g1):
+                row_sram = (row - g0) * row_elements * bytes_per_element
+                row_dst = window_dst + row * output_row_stride
+                ue.sram_to_accelerator_memory(
+                    sram_address=row_sram,
+                    accelerator_dram_address=row_dst,
+                    element_size=row_elements,
+                )
         input_offset += window_elements * bytes_per_element
 
 
@@ -449,10 +480,10 @@ def pbi_strided_copy(ue: UnifiedEngine, gpr: int,
     """
     if copy_bytes <= 0 or copy_bytes % 2 != 0:
         raise ValueError(f"pbi_strided_copy: copy_bytes must be a positive even (bf16) byte count, got {copy_bytes}")
-    if copy_bytes > URAM_NEAR_FULL_ELEMENTS * 2:
+    if copy_bytes > ue_sram.near_full_elements() * 2:
         raise ValueError(
             f"pbi_strided_copy: copy_bytes={copy_bytes} exceeds one staging row "
-            f"({URAM_NEAR_FULL_ELEMENTS * 2} bytes)")
+            f"({ue_sram.near_full_elements() * 2} bytes)")
     if count < 1:
         raise ValueError(f"pbi_strided_copy: count must be >=1, got {count}")
 
@@ -1547,7 +1578,7 @@ class Swin_UnifiedEngine(UnifiedEngine):
                 sram_address=0x80000,
                 element_size=N_pre,
             )
-            chunk_size = min(URAM_NEAR_FULL_ELEMENTS // N_pre, n)
+            chunk_size = min(ue_sram.near_full_elements() // N_pre, n)
             for i in range(t0, t0 + n, chunk_size):
                 m_take = min(chunk_size, t0 + n - i)
                 ue.accelerator_memory_to_sram(
@@ -1600,7 +1631,7 @@ class Swin_UnifiedEngine(UnifiedEngine):
 
         def _residual(ue, A, B, OUT, el0, n_el):
             """OUT = A + B over elements [el0, el0 + n_el), in URAM-sized chunks."""
-            chunk_elems = min(URAM_NEAR_FULL_ELEMENTS, n_el)
+            chunk_elems = min(ue_sram.near_full_elements(), n_el)
             for offset in range(el0, el0 + n_el, chunk_elems):
                 take = min(chunk_elems, el0 + n_el - offset)
                 ue.accelerator_memory_to_sram(
@@ -1757,7 +1788,7 @@ class Swin_UnifiedEngine(UnifiedEngine):
                     # --- 5b. Pre-scale Q ---
                     scale_correction = math.sqrt(hd_pad) / math.sqrt(head_dim)
                     q_el0 = h_off // 2
-                    chunk_size_q = URAM_NEAR_FULL_ELEMENTS
+                    chunk_size_q = ue_sram.near_full_elements()
                     for offset in range(q_el0, q_el0 + h_elems, chunk_size_q):
                         take = min(chunk_size_q, q_el0 + h_elems - offset)
                         ue.accelerator_memory_to_sram(
