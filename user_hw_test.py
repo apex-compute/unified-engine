@@ -251,17 +251,23 @@ GEMMA3_HARDWARE_PENALTY_FACTOR = 1.02
 # Refreshed 2026-08-19 for the proper-GQA prefill (per-head loop over the compact
 # K/V; the old duplicate-KV + plain-tril path under-weighted the diagonal token
 # for non-last query heads). The legacy/streaming/matmatmul labels all share it.
+# Golden refreshed 2026-12-16: the output norm now carries Gemma3RMSNorm's (1 + w)
+# offset (it was written as w), so greedy decode follows HF's reasoning.
 GEMMA3_EXPECTED_TEXT = (
-    "If you add 3 to both sides of the equation, you get:\n\n"
-    "x + 3 + 3 = 5 + 3\n\n"
-    "This simplifies to:\n\n"
-    "x + 6 = 8\n\n"
-    "Now, subtract 6 from both sides:\n\n"
-    "x = 8 - 6\n\n"
+    "Let the equation be:\n"
+    "x + 3 = 5\n\n"
+    "To find the value of x, we need to isolate it.\n"
+    "Subtract 3 from both sides of the equation:\n"
+    "x + 3 - 3 = 5 - 3\n"
+    "x = 2\n\n"
     "Therefore, x = 2\n\n"
-    "So the answer is **2**"
+    "To verify, substitute x = 2 into the equation:\n"
+    "2 + 3 = 5\n"
+    "5 = 5\n\n"
+    "So, the solution is x = 2.\n\n"
+    "Final Answer: The final answer is $\\boxed{2}$"
 )
-GEMMA3_EXPECTED_TOKENS = 76
+GEMMA3_EXPECTED_TOKENS = 115
 
 # Peak (1st-token) decode ceiling for the default kernel config, in cycles/token
 # so it is clock-independent. Multi-core limits are measured separately below.
@@ -12070,13 +12076,14 @@ def gemma3_if8_inference_test() -> None:
     from gemma3_test_IF8 import Gemma3_UnifiedEngine
     import user_dma_core
 
+    # Golden refreshed 2026-12-16 for the (1 + w) output-norm fix.
     expected_text = (
         "To find the value of x, we need to solve the equation:\n"
         "x + 3 = 5\n\n"
         "Subtract 3 from both sides of the equation:\n"
         "x + 3 - 3 = 5 - 3\n"
         "x = 2\n\n"
-        "So, x = 2.\n\n"
+        "Therefore, x = 2.\n\n"
         "Final Answer: The final answer is $\\boxed{2}$"
     )
     expected_tokens = 74
