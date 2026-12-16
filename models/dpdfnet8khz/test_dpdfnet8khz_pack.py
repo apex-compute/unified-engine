@@ -38,8 +38,8 @@ class PackEngine(MemoryEngine):
         vector, matrix, output = (call[key] for key in (
             'vector_sram_start_addr', 'matrix_sram_start_addr', 'output_sram_wb_addr'))
         assert all(address % 128 == 0 for address in (vector, matrix, output))
-        assert 0 <= vector and vector + call['K'] * 2 <= udc.URAM_NEAR_FULL_SIZE
-        assert 0x80000 <= matrix
+        assert vector >= 0 and vector + call['K'] * 2 <= udc.URAM_NEAR_FULL_SIZE
+        assert matrix >= 0x80000
         stride = call['K'] // 64 * call['stride_z']
         assert matrix - 0x80000 + ((call['N'] - 1) * stride + call['K']) * 2 <= udc.URAM_NEAR_FULL_SIZE
         assert output >= vector + call['K'] * 2

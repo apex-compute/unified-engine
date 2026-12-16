@@ -1,7 +1,7 @@
 import torch.nn as nn
 from einops import rearrange
 from . import activations
-from .alias_free_torch import *
+from .alias_free_torch import Activation1d
 from torch.nn.utils import weight_norm
 
 def WNConv1d(*args, **kwargs):

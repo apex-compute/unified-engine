@@ -19,7 +19,7 @@ _default_size = INT2_VECTOR_SIZE if _int2 == "1" else LEGACY_VECTOR_SIZE
 UE_VECTOR_SIZE = int(os.environ.get("ANDROMEDA_VECTOR_SIZE", _default_size))
 if UE_VECTOR_SIZE not in (LEGACY_VECTOR_SIZE, INT2_VECTOR_SIZE):
     raise ValueError("ANDROMEDA_VECTOR_SIZE must be 64 or 128")
-if _int2 is not None and UE_VECTOR_SIZE != _default_size:
+if _int2 is not None and _default_size != UE_VECTOR_SIZE:
     raise ValueError("ANDROMEDA_VECTOR_SIZE contradicts the explicit ANDROMEDA_INT2 setting")
 UE_VECTOR_SHIFT = UE_VECTOR_SIZE.bit_length() - 1
 UE_ROW_BYTES = UE_VECTOR_SIZE * 2

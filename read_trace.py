@@ -160,9 +160,7 @@ def _jump_triggers_icache_refill(row: dict) -> bool:
     taken = str(row.get("taken", "")).lower() == "taken"
     if mode in ("ABSOLUTE", "REG_ABS"):
         return True
-    if mode in ("JNZ", "JZ") and taken:
-        return True
-    return False
+    return bool(mode in ("JNZ", "JZ") and taken)
 
 
 def _isa_jump_perfetto_name(jump_mode: str, taken: str, nest: str = "") -> str:
@@ -592,10 +590,8 @@ def annotate_pc_map_rows(
                 try:
                     ue.parse_instruction(inst, idx, base + idx * INSTRUCTION_SIZE_BYTES)
                 except Exception:
-                    try:
+                    with contextlib.suppress(Exception):
                         ue.parse_instruction(inst, idx, 0)
-                    except Exception:
-                        pass
             for line in buf.getvalue().splitlines():
                 s = line.rstrip()
                 if not s:
@@ -913,7 +909,6 @@ def _build_linear_perfetto(trace_values: list[int], ue: UnifiedEngine, out_path:
                    instruction_labels=None):
     import io
     import contextlib
-    events = []
 
     clock_period_ns = ue._clock_period_ns
 
@@ -1021,10 +1016,8 @@ def _build_linear_perfetto(trace_values: list[int], ue: UnifiedEngine, out_path:
                 ue.parse_instruction(
                     insts[static_index], static_index, instruction_address)
             except Exception:
-                try:
+                with contextlib.suppress(Exception):
                     ue.parse_instruction(insts[static_index], static_index, 0)
-                except Exception:
-                    pass
         parsed = buf.getvalue().splitlines()
 
         hexdump = None
@@ -1089,7 +1082,7 @@ def _build_linear_perfetto(trace_values: list[int], ue: UnifiedEngine, out_path:
                 key = key.strip().replace(' ', '_')
                 val = val.strip()
                 parsed_val = val
-                if val.startswith('0x') or val.startswith('0X'):
+                if val.startswith(('0x', '0X')):
                     try:
                         parsed_val = int(val, 16)
                     except Exception:
@@ -1512,7 +1505,7 @@ def build_perfetto(
                 key = key.strip().replace(' ', '_')
                 val = val.strip()
                 parsed_val = val
-                if val.startswith('0x') or val.startswith('0X'):
+                if val.startswith(('0x', '0X')):
                     try:
                         parsed_val = int(val, 16)
                     except Exception:

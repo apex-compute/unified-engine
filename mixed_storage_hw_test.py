@@ -268,7 +268,7 @@ class MixedSuite(FP16Suite):
                           (a.double() + b.double()).to(formats.output.dtype)))
         output_address = engine.allocate_tensor_dram(len(cases) * udc.UE_ROW_BYTES)
         engine.start_capture()
-        for index, (formats, aa, bb, _) in enumerate(cases):
+        for index, (_formats, aa, bb, _) in enumerate(cases):
             engine.eltwise_core_dram(M=1, N=udc.UE_VECTOR_SIZE, dram_a=aa, dram_b=bb,
                                      dram_out=output_address + index * udc.UE_ROW_BYTES,
                                      mode=udc.UE_MODE.ELTWISE_ADD, formats=configurations[index])

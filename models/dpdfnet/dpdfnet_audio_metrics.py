@@ -109,7 +109,7 @@ def evaluate_audio(clean, estimate, sample_rate=16000):
         raise ValueError(
             f"clean and estimate must have equal lengths; got {clean.size} and {estimate.size}")
 
-    result = {metric: None for metric in METRICS}
+    result = dict.fromkeys(METRICS)
     result["reasons"] = {}
     clean_centered = _centered_unit_scale(clean)
     estimate_centered = _centered_unit_scale(estimate)
@@ -117,7 +117,7 @@ def evaluate_audio(clean, estimate, sample_rate=16000):
                          ("estimate", estimate_centered)):
         if not np.any(signal):
             reason = f"{name} has zero energy after mean removal (silent or constant audio)"
-            result["reasons"] = {metric: reason for metric in METRICS}
+            result["reasons"] = dict.fromkeys(METRICS, reason)
             return result
 
     score, reason = _si_sdr(clean_centered, estimate_centered)

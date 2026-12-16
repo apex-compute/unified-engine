@@ -94,7 +94,7 @@ class ControllerShardedDecoder:
             return None
         sw, layer, expected_scale = match
         if (M != 1 or K != sw.K or N != sw.N or data_type != sw.data_type
-                or SCALE_DRAM_ADDR != expected_scale):
+                or expected_scale != SCALE_DRAM_ADDR):
             raise ValueError(f"{sw.name}: projection shape, type, or scale differs from its shard")
         kwargs = dict(extras)
         # Model decoders know M=1 statically. A primary GPR has no meaning on

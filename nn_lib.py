@@ -32,7 +32,6 @@ import builtins
 import json
 import math
 import os
-import struct
 from typing import Callable
 
 import numpy as np
@@ -143,9 +142,8 @@ def smart_bf16_permute_core(ue, dims, permute_indices, input_dram_addr, output_d
     Subsumes the 3-D ``bf16_permute_core`` on ``UnifiedEngine`` (lands in Case 1
     fast gather) and handles non-``UE_VECTOR_SIZE``-aligned last dims.
     """
-    from user_dma_core import (UE_VECTOR_SIZE, UE_MODE, URAM_NEAR_FULL_ELEMENTS,
-                               URAM_HALF_ELEMENTS, URAM_SECTION, URAM_WRITE_SRC,
-                               URAM_START_ADDR, LALU_MODE)
+    from user_dma_core import (UE_VECTOR_SIZE, URAM_NEAR_FULL_ELEMENTS,
+                               URAM_HALF_ELEMENTS, URAM_SECTION, URAM_START_ADDR)
     bpe = 2
 
     # Peel identity prefix → outer batch loop.
@@ -246,10 +244,7 @@ def smart_bf16_permute_core(ue, dims, permute_indices, input_dram_addr, output_d
         p2_in = input_dram_addr
     else:
         p2_in = safe_temp; safe_temp += total_elements * bpe
-    if q3_is_identity:
-        p2_out = output_dram_addr
-    else:
-        p2_out = safe_temp
+    p2_out = output_dram_addr if q3_is_identity else safe_temp
 
     if not q1_is_identity:
         q1_pa = torch.arange(total_elements, dtype=torch.int32).reshape(*dims).permute(*q1).contiguous().flatten()
@@ -820,12 +815,12 @@ def decode_flash_attention_core(ue, head_dim: int, kv_len: int,
     N_chunk = min(N, (usable_uram_b_elements // K) // UE_VECTOR_SIZE * UE_VECTOR_SIZE)
     N_chunk_aligned = None
     if N_chunk < UE_VECTOR_SIZE:
-        if (K * 32) <= usable_uram_b_elements:
+        if usable_uram_b_elements >= (K * 32):
             N_chunk = 32
-        elif (K * 16) <= usable_uram_b_elements:
+        elif usable_uram_b_elements >= (K * 16):
             N_chunk = 16
         else:
-            assert False, f"K={K} too large for usable URAM={usable_uram_b_elements}"
+            raise AssertionError(f"K={K} too large for usable URAM={usable_uram_b_elements}")
         N_chunk_aligned = UE_VECTOR_SIZE
     usable_uram_a_elements = URAM_FULL_ELEMENTS - UE_VECTOR_SIZE * UE_VECTOR_SIZE
     output_N_size = N_chunk_aligned if N_chunk_aligned is not None else N_chunk
@@ -877,12 +872,12 @@ def decode_flash_attention_core(ue, head_dim: int, kv_len: int,
     N_chunk = min(N, (usable_uram_b_elements // K) // UE_VECTOR_SIZE * UE_VECTOR_SIZE)
     N_chunk_aligned = None
     if N_chunk < UE_VECTOR_SIZE:
-        if (K * 32) <= usable_uram_b_elements:
+        if usable_uram_b_elements >= (K * 32):
             N_chunk = 32
-        elif (K * 16) <= usable_uram_b_elements:
+        elif usable_uram_b_elements >= (K * 16):
             N_chunk = 16
         else:
-            assert False, f"K={K} too large for usable URAM={usable_uram_b_elements}"
+            raise AssertionError(f"K={K} too large for usable URAM={usable_uram_b_elements}")
         N_chunk_aligned = UE_VECTOR_SIZE
 
     usable_uram_a_elements = URAM_FULL_ELEMENTS
@@ -978,7 +973,7 @@ def decode_flash_attention_core(ue, head_dim: int, kv_len: int,
                 elif kv_len * 16 <= URAM_NEAR_FULL_ELEMENTS:
                     v_tr_row_chunk_size = 16
                 else:
-                    assert False, "v_tr_row_chunk_size too large for URAM"
+                    raise AssertionError("v_tr_row_chunk_size too large for URAM")
 
             v_t_sram_start_addr = URAM_B_BASE
             output_sram_wb_addr = uram_a_start_addr + m_take_chunk_size * kv_len * bytes_per_element
@@ -1051,12 +1046,12 @@ def prefill_flash_attention_core(ue, head_dim: int, seq_len: int,
     N_chunk = min(N, (usable_b_elements // K) // UE_VECTOR_SIZE * UE_VECTOR_SIZE)
     N_chunk_aligned = None
     if N_chunk < UE_VECTOR_SIZE:
-        if (K * 32) <= usable_b_elements:
+        if usable_b_elements >= (K * 32):
             N_chunk = 32
-        elif (K * 16) <= usable_b_elements:
+        elif usable_b_elements >= (K * 16):
             N_chunk = 16
         else:
-            assert False, f"V^T: K={K} too large for URAM"
+            raise AssertionError(f"V^T: K={K} too large for URAM")
         N_chunk_aligned = UE_VECTOR_SIZE
 
     usable_a_elements = URAM_FULL_ELEMENTS - UE_VECTOR_SIZE * UE_VECTOR_SIZE
@@ -1099,7 +1094,7 @@ def prefill_flash_attention_core(ue, head_dim: int, seq_len: int,
         elif (K_q * 16) <= usable_b_elements:
             N_chunk = 16
         else:
-            assert False, f"Q@K^T: K={K_q} too large"
+            raise AssertionError(f"Q@K^T: K={K_q} too large")
         N_chunk_aligned = UE_VECTOR_SIZE
 
     out_N = N_chunk_aligned if N_chunk_aligned is not None else N_chunk
@@ -1165,7 +1160,7 @@ def prefill_flash_attention_core(ue, head_dim: int, seq_len: int,
                     elif seq_len * 16 <= URAM_NEAR_FULL_ELEMENTS:
                         vt_chunk = 16
                     else:
-                        assert False, "vt_chunk too small"
+                        raise AssertionError("vt_chunk too small")
                 vt_sram = URAM_B_BASE
                 sm_out_sram = a_sram + s_take * seq_len * bpe
 
@@ -1442,7 +1437,7 @@ def strassen_matmat_mul_core(ue, M: int, K: int, N: int, A_DRAM_ADDR: int, st: d
     """Capture, every call: weight sums (items: this engine's share; make_sums=False: built earlier),
     then the matmul. Other args: strassen_matmul_core_dram."""
     L = st["levels"]
-    assert (N >> L, K >> L) == (st["n"], st["k"]), f"Strassen: a {N} x {K} call on cells of {st['n']} x {st['k']} at level {L}"
+    assert (st["n"], st["k"]) == (N >> L, K >> L), f"Strassen: a {N} x {K} call on cells of {st['n']} x {st['k']} at level {L}"
     if make_sums:                   # the sums the tree was built for
         strassen_online_sums_core(ue, st["cells"], st["n"], st["k"], st["sums"], L, items, shared,
                                   form=st["tree"].get("form", "strassen"))

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import hashlib
 import io
 import json
 import os
@@ -28,7 +27,6 @@ import yolov5_precompiled as shared
 from yolov5_common import quantize_conv_gather_if8
 from dpdfnet_precompiled import (
     DeviceEmitter, copy_patterns, padded_row_patterns, physical_indices,
-    transform_source_indices,
 )
 from dpdfnet8khz_common import DEFAULT_MODEL_PATH, download_model, validate_digest
 from dpdfnet8khz_precompiled import FORMAT

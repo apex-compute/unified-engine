@@ -19,7 +19,7 @@ Usage:
     result = handler(vec1, vec2)
 """
 
-from re import U
+import contextlib
 import struct
 import errno
 import os
@@ -49,7 +49,7 @@ if __package__:
         UE_HW_INFO_ADDR,
         decode_hardware_info,
         format_hardware_info,
-        hardware_profile_word,
+        hardware_profile_word as hardware_profile_word,
     )
 else:  # Direct execution from pcie_utils/.
     from storage_format import (
@@ -67,7 +67,7 @@ else:  # Direct execution from pcie_utils/.
         UE_HW_INFO_ADDR,
         decode_hardware_info,
         format_hardware_info,
-        hardware_profile_word,
+        hardware_profile_word as hardware_profile_word,
     )
 
 # Register address definitions (matches andromeda.c)
@@ -604,14 +604,10 @@ def release_dma_device() -> None:
     """Drop the board lock, if this process holds one."""
     global _DEVICE_LOCK_FD, _DEVICE_LOCK_NAME
     if _DEVICE_LOCK_FD is not None:
-        try:
+        with contextlib.suppress(OSError):
             fcntl.flock(_DEVICE_LOCK_FD, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        try:
+        with contextlib.suppress(OSError):
             os.close(_DEVICE_LOCK_FD)
-        except OSError:
-            pass
     if _DEVICE_LOCK_NAME is not None:
         # Only clear the marker we set ourselves: a descendant that releases
         # must not convince its siblings the board is free while the ancestor
@@ -643,7 +639,7 @@ def claim_dma_device(device_name: Optional[str] = None,
         return
     if device_name is None:
         device_name = _current_device_name()
-    if _DEVICE_LOCK_NAME == device_name and _DEVICE_LOCK_FD is not None:
+    if device_name == _DEVICE_LOCK_NAME and _DEVICE_LOCK_FD is not None:
         return
     if _DEVICE_LOCK_NAME is not None:
         release_dma_device()
@@ -754,10 +750,8 @@ def set_dma_device(device_name: str, base_addr: Optional[int] = None) -> None:
                                   ("DMA_DEVICE_C2H", old_c2h, DMA_DEVICE_C2H),
                                   ("DMA_DEVICE_USER", old_user, DMA_DEVICE_USER)):
             if _md.get(_name) == _old:
-                try:
+                with contextlib.suppress(Exception):
                     setattr(_mod, _name, _new)
-                except Exception:
-                    pass
 
 
 _DRAM_OVERRIDE_ANNOUNCED = False
@@ -1324,7 +1318,7 @@ class DeviceTensor:
     def data(self) -> torch.Tensor:
         """Get tensor data. For outputs, triggers DMA fetch if not yet fetched."""
         if self.on_host_dram:
-            print(f"Data is on host DRAM and is synced" if self.synced else "Data is on host DRAM and is not synced")
+            print("Data is on host DRAM and is synced" if self.synced else "Data is on host DRAM and is not synced")
             return self._data
         else:
             if self.on_fpga_dram:
@@ -1337,10 +1331,10 @@ class DeviceTensor:
                     self.synced = True
                     return self._data
                 else:
-                    print(f"Data is on FPGA DRAM but no DRAM address set")
+                    print("Data is on FPGA DRAM but no DRAM address set")
                     raise ValueError("Data is on FPGA DRAM but no DRAM address set")
             else:
-                print(f"Data is neither on FPGA DRAM nor on host DRAM")
+                print("Data is neither on FPGA DRAM nor on host DRAM")
                 raise ValueError("Data is neither on FPGA DRAM nor on host DRAM")
 
     @data.setter
@@ -1355,12 +1349,12 @@ class DeviceTensor:
         """Mark as synced at address (call after DMA write)."""
         if dram_addr is not None:
             if self._data is None:
-                self.data # fetch data from FPGA DRAM
+                _ = self.data  # fetch data from FPGA DRAM
             self._ue._validate_storage_tensor(self._data, storage_format=self.storage_format)
             self.dram_addr = dram_addr # new address
             self._ue.dma_write(self._ue.h2c_device, dram_addr, self._data, self.size_bytes())
         else:
-            print(f"Data is on host DRAM")
+            print("Data is on host DRAM")
             self.on_fpga_dram = False
             self.on_host_dram = True
             self.synced = True
@@ -1400,11 +1394,11 @@ class DeviceTensor:
     def where_is_data(self):
         """Check if data is on device (synced) and not yet fetched to host."""
         if not self.synced:
-            print(f"Data is not synced")
+            print("Data is not synced")
             if self.on_fpga_dram:
                 print(f"Data is on FPGA DRAM at {hex(self.dram_addr)}")
             if self.on_host_dram:
-                print(f"Data is on host DRAM")
+                print("Data is on host DRAM")
         else:
             print(f"Data is on FPGA DRAM at {hex(self.dram_addr)} and host DRAM")
 
@@ -1821,7 +1815,7 @@ class UnifiedEngine:
         print(f"{DMA_DEVICE_USER} register access...")
         hw_version = self.get_hardware_version()
         print(f"HW version via user device: 0x{hw_version & 0xFFFFFFFF:08x}")
-        assert hw_version == 0xaffbf11f, f"HW version mismatch: got 0x{hw_version & 0xFFFFFFFF:08x}, expected 0xaffbf11f. Please update FPGA with update_affbf11f.bin from the repo root using ./update_fpga.sh (released images: https://github.com/apex-compute/unified-engine/releases)"
+        assert hw_version == 0xf18a73b2, f"HW version mismatch: got 0x{hw_version & 0xFFFFFFFF:08x}, expected 0xf18a73b2. Please update FPGA with update_f18a73b2.bin from the repo root using ./update_fpga.sh (released images: https://github.com/apex-compute/unified-engine/releases)"
         if getattr(self, "conv_geometry_mode", CONV_GEOMETRY_LIVE_CSR) == CONV_GEOMETRY_QUEUE_CONFIG:
             # Convolution images have independent build stamps from the legacy
             # release. Explicit queue-CONFIG selection opts into that contract;
@@ -1892,10 +1886,8 @@ class UnifiedEngine:
     def __del__(self):
         fd = getattr(self, "_user_fd", None)
         if fd is not None:
-            try:
+            with contextlib.suppress(OSError):
                 os.close(fd)
-            except OSError:
-                pass
 
     def user_write_reg32(self, address: int, value: int):
         """
@@ -1919,7 +1911,7 @@ class UnifiedEngine:
         except FileNotFoundError as e:
             print(f"Device not found: {self.user_device}")
             print(f"  Error: {e}")
-            print(f"  Ensure XDMA driver is loaded")
+            print("  Ensure XDMA driver is loaded")
         except OSError as e:
             print(f"user_write_reg32 error: {e}")
 
@@ -1950,7 +1942,7 @@ class UnifiedEngine:
         except FileNotFoundError as e:
             print(f"Device not found: {self.user_device}")
             print(f"  Error: {e}")
-            print(f"  Ensure XDMA driver is loaded")
+            print("  Ensure XDMA driver is loaded")
             return 0
         except OSError as e:
             print(f"user_read_reg32 error: {e}")
@@ -2047,15 +2039,15 @@ class UnifiedEngine:
             except PermissionError as e:
                 print(f"Permission denied: {device}")
                 print(f"  Error: {e}")
-                print(f"  Device is owned by root. Solutions:")
-                print(f"  1. Run with sudo: sudo python script.py")
+                print("  Device is owned by root. Solutions:")
+                print("  1. Run with sudo: sudo python script.py")
                 print(f"  2. Change device permissions: sudo chmod 666 {device}")
-                print(f"  3. Create udev rule to set permissions automatically")
+                print("  3. Create udev rule to set permissions automatically")
                 return -1
             except FileNotFoundError as e:
                 print(f"Device not found: {device}")
                 print(f"  Error: {e}")
-                print(f"  Solution: Ensure the DMA device driver is loaded")
+                print("  Solution: Ensure the DMA device driver is loaded")
                 return -1
             except OSError as e:
                 print(f"Failed to open device {device}: {e}")
@@ -2109,15 +2101,15 @@ class UnifiedEngine:
             except PermissionError as e:
                 print(f"Permission denied: {device}")
                 print(f"  Error: {e}")
-                print(f"  Device is owned by root. Solutions:")
-                print(f"  1. Run with sudo: sudo python script.py")
+                print("  Device is owned by root. Solutions:")
+                print("  1. Run with sudo: sudo python script.py")
                 print(f"  2. Change device permissions: sudo chmod 666 {device}")
-                print(f"  3. Create udev rule to set permissions automatically")
+                print("  3. Create udev rule to set permissions automatically")
                 return -1
             except FileNotFoundError as e:
                 print(f"Device not found: {device}")
                 print(f"  Error: {e}")
-                print(f"  Solution: Ensure the DMA device driver is loaded")
+                print("  Solution: Ensure the DMA device driver is loaded")
                 return -1
             except OSError as e:
                 print(f"Failed to open device {device}: {e}")
@@ -2306,38 +2298,38 @@ class UnifiedEngine:
             w[2] = dma_length
             w[3] = ((uram_length & 0xFFF) |
                         ((uram_length_z & 0xFFF) << 12) |
-                        (((uram_a_start_addr & 0xFFF) << 24)))
+                        ((uram_a_start_addr & 0xFFF) << 24))
             w[4] = ((((uram_a_start_addr >> 8) & 0xF)) |
-                        (((uram_b_start_addr & 0xFFF) << 4)) |
-                        (((uram_wb_addr & 0xFFF) << 16)) |
-                        (((output_size & 0xF) << 28)))
+                        ((uram_b_start_addr & 0xFFF) << 4) |
+                        ((uram_wb_addr & 0xFFF) << 16) |
+                        ((output_size & 0xF) << 28))
             w[5] = ((((output_size >> 4) & 0xFFF)) |
-                        (((mode.value & 0xF) << 12)) |
-                        (((uram_section & 1) << 16)) |
-                        (((uram_write_src & 3) << 17)) |
-                        (((dma_start & 1) << 19)) |
-                        (((uram_start & 1) << 20)) |
-                        (((data_type & 3) << 21)) |
-                        (((lalu_mode & 7) << 23)) |
-                        (((scalar & 0x3F) << 26)))
+                        ((mode.value & 0xF) << 12) |
+                        ((uram_section & 1) << 16) |
+                        ((uram_write_src & 3) << 17) |
+                        ((dma_start & 1) << 19) |
+                        ((uram_start & 1) << 20) |
+                        ((data_type & 3) << 21) |
+                        ((lalu_mode & 7) << 23) |
+                        ((scalar & 0x3F) << 26))
             fmx = fmax_context_addr & 0x3F
             w[6] = ((((scalar >> 6) & 0x7FFF)) |
-                    (((wb_padding_control & 1) << 15)) |
-                    (((max_clear_en & 1) << 16)) |
-                    (((bias_adder_en & 1) << 17)) |
-                    (((stride_z & 0xFFF) << 18)) |
-                    (((stride_en & 1) << 30)) |
-                    (((fmx & 1) << 31)))
+                    ((wb_padding_control & 1) << 15) |
+                    ((max_clear_en & 1) << 16) |
+                    ((bias_adder_en & 1) << 17) |
+                    ((stride_z & 0xFFF) << 18) |
+                    ((stride_en & 1) << 30) |
+                    ((fmx & 1) << 31))
 
             if is_memcpy_mode:
                 w[7] = ((((dram_to_uram_cpy_start & 1) << 7)) |
-                            (((uram_bram & 3) << 8)) |
-                            (((uram_dst_addr & 0xFFF) << 10)) |
-                            (((uram_bram_wb_start & 1) << 22)))
+                            ((uram_bram & 3) << 8) |
+                            ((uram_dst_addr & 0xFFF) << 10) |
+                            ((uram_bram_wb_start & 1) << 22))
             else:
                 w[7] = ((((fmx >> 1) & 0x1F)) |
-                            (((broadcast_mode & 3) << 5)) |
-                            (((lalu_b & 0xFFFF) << 7)))
+                            ((broadcast_mode & 3) << 5) |
+                            ((lalu_b & 0xFFFF) << 7))
             # Descriptor bit 247 extends output_size without shifting the
             # legacy [246:0] layout. It is consumed as a stride chunk MSB;
             # compute operations continue to use output_size[15:0].
@@ -2606,7 +2598,7 @@ class UnifiedEngine:
             else:
                 matrix_data = matrix
                 skip_dma = False
-                print(f"Please consider using DeviceTensor for DMA cache optimization")
+                print("Please consider using DeviceTensor for DMA cache optimization")
 
             # Validate input
             if not skip_dma and not isinstance(matrix, DeviceTensor):
@@ -4955,7 +4947,7 @@ class UnifiedEngine:
         # bank, half that under half_uram_size.
         BAND_ROWS = (800 if MASK_DRAM_ADDR is not None else 1024) * URAM_ROWS // 4096
         max_N_for_bands = BAND_ROWS * UE_VECTOR_SIZE
-        if N > max_N_for_bands:
+        if max_N_for_bands < N:
             raise ValueError(f"{fn}: N={N} exceeds {max_N_for_bands} (inv_n/zeros/gamma/beta{'/mask' if MASK_DRAM_ADDR is not None else ''} URAM_B bands must fit)")
         if N > URAM_NEAR_FULL_ELEMENTS:
             raise ValueError(f"{fn}: N={N} exceeds URAM_NEAR_FULL_ELEMENTS={URAM_NEAR_FULL_ELEMENTS} (vector must fit URAM_A staging)")
@@ -6696,10 +6688,10 @@ class UnifiedEngine:
         formats = self._resolve_tensor_formats(formats)
         try:
             flag = self._ACTIVATION_FLAGS[activation]
-        except KeyError:
+        except KeyError as error:
             raise ValueError(
                 f"activation_core: unknown activation {activation!r}; "
-                f"expected one of {sorted(self._ACTIVATION_FLAGS)}")
+                f"expected one of {sorted(self._ACTIVATION_FLAGS)}") from error
         return self.matmat_mul_core(
             M=M, K=N, N=N,
             A_DRAM_ADDR=A_DRAM_ADDR, B_DRAM_ADDR=IDENTITY_DRAM_ADDR,
@@ -7058,7 +7050,7 @@ class UnifiedEngine:
         # The default N*2 byte jump must fit its 21-bit PBI field without truncation.
         max_z_rows = ue_dot_z_rows()
         # One full strip consumes lanes * (K / lanes) SRAM rows.
-        full_vector_strips = _static_k_n and N % UE_VECTOR_SIZE == 0 and K <= max_z_rows
+        full_vector_strips = _static_k_n and N % UE_VECTOR_SIZE == 0 and max_z_rows >= K
         use_strided_wb = (
             (not write_back_disable)
             and full_vector_strips
@@ -7115,7 +7107,7 @@ class UnifiedEngine:
         # Both buses support the resulting sub-beat output writes.
         min_strip = 8 if URAM_ROWS <= engine_config.URAM_HW_ROWS // 4 else 16
         max_k_rows = max_z_rows // max(min_strip, tile_cols or 0)
-        if K // UE_VECTOR_SIZE > max_k_rows:
+        if max_k_rows < K // UE_VECTOR_SIZE:
             raise ValueError(
                 "matmat_mul_core_dynamic: K is too large for a nonzero "
                 f"{min_strip}-column strip (K={K}); use quantized_matmat_core "
@@ -7299,7 +7291,7 @@ class UnifiedEngine:
         # tiles also have no row padding, preserving their original program.
         if strip_cols is not None or full_vector_strips:
             self.generate_instruction_add_reg(s2, s1, N_chunk_reg)
-        elif _static_k_n and (K > max_z_rows or N <= UE_VECTOR_SIZE):
+        elif _static_k_n and (max_z_rows < K or N <= UE_VECTOR_SIZE):
             # Every strip fits in a single padded output row.
             self.generate_instruction_add_imm(s1, UE_VECTOR_SIZE, s2)
         else:
@@ -7913,7 +7905,7 @@ class UnifiedEngine:
         num_engines = len(ues)
 
         assert num_engines >= 1, "ues must be non-empty"
-        assert M >= num_engines, \
+        assert num_engines <= M, \
             f"M must be at least num_engines for multi-core execution, got M={M}, num_engines={num_engines}"
         if m_shards is None:
             m_base, m_rem = divmod(M, num_engines)
@@ -8462,14 +8454,14 @@ class UnifiedEngine:
         # ===== Phase 4: block loop (N/lanes): gather one vector of columns -> URAM buffer, ONE strided DMA out =====
         # Block trip count is N/lanes: a register when dynamic_N, else the compile-time literal.
         if block_count is not None:
-            blk_reg = self.loop_start(gpr_loop_cnt=block_count)
+            self.loop_start(gpr_loop_cnt=block_count)
         else:
-            blk_reg = self.loop_start(loop_cnt=N_blocks)
+            self.loop_start(loop_cnt=N_blocks)
         # identity row cursor := 0 and buffer write cursor := SCRATCH_LINE at the start of each block
         self.generate_instruction_pbi_inc(general_reg_src=REGFILE_R0_ZERO, pbi_field_select=PBI_FIELD.URAM_START_ADDR_Y, inst_pointer_idx=ptr_dot)
         self.generate_instruction_add_set(wb_cursor_reg, SCRATCH_LINE)
 
-        win_reg = self.loop_start(loop_cnt=UE_VECTOR_SIZE)
+        self.loop_start(loop_cnt=UE_VECTOR_SIZE)
         # gather column (one-hot identity row) into the URAM buffer at the running cursor. The URAM-B
         # read stride is N/lanes: sourced from pointer-row field 10 (uram_row_stride_z), which was initialised
         # to stride_z_rows above and overridden with n_blocks_reg when dynamic_N.
@@ -8568,7 +8560,6 @@ class UnifiedEngine:
         permute_indices = torch.arange(0, dim_0 * dim_1, dtype=torch.int32).reshape(dim_0, dim_1, 1)
         permute_indices = permute_indices.permute(1, 0, 2).flatten()
 
-        total_elements = dim_0 * dim_1 * dim_2
         row_bytes = dim_2 * bytes_per_element
         rows_per_uram_chunk = (URAM_NEAR_FULL_ELEMENTS // dim_2)
 
@@ -8705,7 +8696,7 @@ class UnifiedEngine:
             raise ValueError("patching_core: image dimensions must be divisible by the patch size")
         input_rows = C * patch_h
         K = input_rows * UE_VECTOR_SIZE if K is None else K
-        if K != input_rows * UE_VECTOR_SIZE:
+        if input_rows * UE_VECTOR_SIZE != K:
             raise ValueError("patching_core: K must equal C * patch_h * UE_VECTOR_SIZE")
         if N % UE_VECTOR_SIZE:
             raise ValueError("patching_core: N must be a multiple of UE_VECTOR_SIZE")
@@ -8728,7 +8719,6 @@ class UnifiedEngine:
         input_bytes_per_uram_row = UE_ROW_BYTES
 
         output_row_uram_addr = URAM_HALFWAY_ADDR
-        output_sram_addr = output_row_uram_addr * UE_VECTOR_SIZE * bytes_per_element
         batch_output_dram_addr = OUTPUT_DRAM_ADDR
 
         for p_i in range(n_patches_h):
@@ -9376,7 +9366,7 @@ class UnifiedEngine:
             # lanes. At 128 lanes, the 8B MLP's K=12288 fits 64 columns of
             # group-128 scales; jumping directly to 32 doubles strip overhead.
             N_chunk = next((width for width in (64, 32, 16)
-                            if ue_axi_beat_bf16_elems() <= width < UE_VECTOR_SIZE and N >= width
+                            if ue_axi_beat_bf16_elems() <= width < UE_VECTOR_SIZE and width <= N
                             and (width * K) // UE_VECTOR_SIZE <= SCALE_BRAM_ELEMENTS), None)
             if N_chunk is None:
                 raise ValueError(
@@ -9626,7 +9616,7 @@ class UnifiedEngine:
                 # holds when runtime N == the compile-time template (the gemma constant-dim decode contract;
                 # every dim it passes is a model constant equal to the baked value).
                 ct_N_chunk = min(N, (SCALE_BRAM_ELEMENTS // K_rows_ct // UE_VECTOR_SIZE) * UE_VECTOR_SIZE)
-                single_strip = (N <= ct_N_chunk)
+                single_strip = (ct_N_chunk >= N)
 
                 # ----- Phase 1: runtime tiling. K_rows is always needed; N_chunk (3 startup divides) only
                 # for the multi-strip loop, so single_strip skips it. -----
@@ -10889,10 +10879,7 @@ class UnifiedEngine:
             for (start, stop, th, tw, _win_h, win_w,
                  act_offset, act_bytes, out_offset, out_bytes,
                  _result_lines) in groups:
-                if use_gather:
-                    scale_count = n_oc * chunks
-                else:
-                    scale_count = n_oc * taps
+                scale_count = n_oc * chunks if use_gather else n_oc * taps
                 self._capture_conv2d_tile_loop(
                     n_tiles=stop - start,
                     act_base=ACT_BASE + act_offset, act_bytes=act_bytes,
@@ -11197,7 +11184,7 @@ class UnifiedEngine:
             sub_bufs.append((a, b, ACT, WTS, SCL, OUT))
 
         self.start_capture()
-        for (a, b, ACT, WTS, SCL, OUT) in sub_bufs:
+        for (_a, _b, ACT, WTS, SCL, OUT) in sub_bufs:
             self.conv2d_core(
                 ACT, WTS, SCL, OUT,
                 c_in=C, in_h=H + 1, in_w=W + 1,
@@ -12131,10 +12118,7 @@ class UnifiedEngine:
                 cur = self.run_group_norm(cur, num_groups=num_groups, gamma=g,
                                           beta=b, eps=eps, timeout_s=timeout_s)
             elif prim == 'run_conv2d_layer':
-                if name.endswith('.conv_shortcut'):
-                    src = residual[block]
-                else:
-                    src = cur
+                src = residual[block] if name.endswith('.conv_shortcut') else cur
                 codes, bias = conv_args(name)
                 k = codes.shape[-1]
                 out = self.run_conv2d_layer(src, codes, stride_s=1,
@@ -12464,7 +12448,7 @@ class UnifiedEngine:
                     uram_section_name = URAM_SECTION(uram_select).name if uram_select in [e.value for e in URAM_SECTION] else f"UNKNOWN({uram_select})"
                     memcpy_type_str += f" ({uram_section_name})"
 
-                result = f"UE_MEMCPY_FROM_DRAM"
+                result = "UE_MEMCPY_FROM_DRAM"
                 result += f"\n    dram_src_addr: {_u32(dram_src_addr):#010X}"
                 result += f"\n    memcpy_length: {memcpy_length} bytes"
                 result += f"\n    uram_dst_addr: {uram_memcpy_dst_addr}"
@@ -12512,14 +12496,14 @@ class UnifiedEngine:
                     uram_section_name = URAM_SECTION(uram_section).name if uram_section in [e.value for e in URAM_SECTION] else f"UNKNOWN({uram_section})"
                     memcpy_type_str += f" ({uram_section_name})"
 
-                result = f"UE_MEMCPY_TO_DRAM"
+                result = "UE_MEMCPY_TO_DRAM"
                 result += f"\n    uram_src_addr: {uram_a_start_addr}"
                 result += f"\n    dram_dst_addr: {_u32(dram_addr):#010X}"
                 result += f"\n    memcpy_length: {uram_length} uram rows ({uram_length * UE_ROW_BYTES} bytes)"
                 result += f"\n    memcpy_type: {memcpy_type_str}"
                 result += f"\n    uram_bram_wb_start: {uram_bram_wb_start}"
                 if stride_en:
-                    result += f"\n    stride_en: enabled"
+                    result += "\n    stride_en: enabled"
                 result += f"\n    inst_id: {transaction_id}"
                 for line in result.split('\n'):
                     print(f"        {line}")
@@ -12550,9 +12534,9 @@ class UnifiedEngine:
                 result += f"\n    writeback: disabled ({writeback_name})"
             result += f"\n    wb_padding_select: {wb_padding_control}"
             if bias_adder_en:
-                result += f"\n    bias_adder: enabled"
+                result += "\n    bias_adder: enabled"
             if max_clear_en:
-                result += f"\n    max_clear: enabled"
+                result += "\n    max_clear: enabled"
             if lalu_mode != 0:
                 lalu_mode_name = LALU_MODE(lalu_mode).name if lalu_mode in [e.value for e in LALU_MODE] else f"UNKNOWN({lalu_mode})"
                 result += f"\n    lalu_mode: {lalu_mode_name}, scalar: {_u32(scalar):#010X}"
@@ -12573,13 +12557,13 @@ class UnifiedEngine:
         immediate_value = _inst_desc_bits(w, 54, 85)
 
         if inst_type == INSTRUCTION_SWI:
-            result = f"ISA_SWI"
+            result = "ISA_SWI"
             result += f"\n    transaction_id: {transaction_id}"
             for line in result.split('\n'):
                 print(f"        {line}")
             return
         if inst_type == INSTRUCTION_HALT:
-            result = f"ISA_HALT"
+            result = "ISA_HALT"
             result += f"\n    transaction_id: {transaction_id}"
             for line in result.split('\n'):
                 print(f"        {line}")
@@ -12664,7 +12648,7 @@ class UnifiedEngine:
                 print(f"        {line}")
             return
         if inst_type == INSTRUCTION_NOP:
-            result = f"ISA_NOP"
+            result = "ISA_NOP"
             result += f"\n    transaction_id: {transaction_id}"
             for line in result.split('\n'):
                 print(f"        {line}")
@@ -13778,11 +13762,7 @@ class UnifiedEngine:
                     distances = torch.abs(scaled.unsqueeze(-1) - fp4_values)
                     closest_indices = torch.argmin(distances, dim=1)
                     q_block = fp4_codes[closest_indices]
-                elif data_type == TYPE.IF4 and int_variant:
-                    rounded = torch.round(scaled)
-                    clamped = rounded.clamp(clamp_min, clamp_max)
-                    q_block = clamped.to(torch.int8)
-                elif data_type == TYPE.IF8 and int_variant:
+                elif data_type == TYPE.IF4 and int_variant or data_type == TYPE.IF8 and int_variant:
                     rounded = torch.round(scaled)
                     clamped = rounded.clamp(clamp_min, clamp_max)
                     q_block = clamped.to(torch.int8)
@@ -14633,7 +14613,7 @@ def conv2d_pack_activation_tiles(x: torch.Tensor, tiles, pad: int,
         xi = x0[:, None, None] + \
             torch.arange(win_w, device=device)[None, None, :]
         windows = x_padded[:, yi, xi].permute(1, 2, 3, 0)
-        if C == ct * UE_VECTOR_SIZE:
+        if ct * UE_VECTOR_SIZE == C:
             packed = windows.reshape(-1, UE_VECTOR_SIZE).contiguous()
         else:
             staged = torch.full(

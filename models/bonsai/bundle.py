@@ -90,7 +90,7 @@ def _validate_patches(program, patches, context_length):
     if not isinstance(patches, dict) or set(patches) != {'token_id', 'position', 'include_logits'}:
         raise ValueError('decoder needs token_id, position, and include_logits patches')
     offsets, registers = [], []
-    for name, offset in patches.items():
+    for _name, offset in patches.items():
         words = _set_instruction(program, offset)
         if offset >= 128:
             raise ValueError('decoder patches must fit the 128-byte request header')

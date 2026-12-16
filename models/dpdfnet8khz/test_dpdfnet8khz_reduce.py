@@ -35,9 +35,9 @@ class ReduceEngine(MemoryEngine):
         vector, matrix, output = (call[name] for name in (
             "vector_sram_start_addr", "matrix_sram_start_addr", "output_sram_wb_addr"))
         assert all(address % 128 == 0 for address in (vector, matrix, output))
-        assert 0 <= vector and vector + 128 <= output
+        assert vector >= 0 and vector + 128 <= output
         assert output + 256 <= udc.URAM_NEAR_FULL_SIZE
-        assert 0x80000 <= matrix and matrix - 0x80000 + call["N"] * 128 <= udc.URAM_NEAR_FULL_SIZE
+        assert matrix >= 0x80000 and matrix - 0x80000 + call["N"] * 128 <= udc.URAM_NEAR_FULL_SIZE
 
 
 class Baseline:

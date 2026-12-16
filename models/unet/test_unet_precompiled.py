@@ -129,7 +129,7 @@ class WholeGraphTests(unittest.TestCase):
                 torch.testing.assert_close(output,expected)
 
     def test_memory_reuse_does_not_overwrite_live_skips(self):
-        shapes = {name:(64,4,4) for name in ('input','a','b','c','d')}
+        shapes = dict.fromkeys(('input', 'a', 'b', 'c', 'd'), (64, 4, 4))
         ops = [dict(op='conv',output='a',inputs=['input']),
                dict(op='conv',output='b',inputs=['a']),
                dict(op='conv',output='c',inputs=['b']),

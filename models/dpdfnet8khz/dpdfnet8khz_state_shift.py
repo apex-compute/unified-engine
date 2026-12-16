@@ -70,7 +70,7 @@ class StateShiftOptimizationMixin:
             self._STATE_SHIFT_BATCH_ROWS,
             (self._STATE_SHIFT_OUTPUT_SRAM - self._STATE_SHIFT_INPUT_SRAM) // row_bytes - 1,
             (udc.URAM_NEAR_FULL_SIZE - self._STATE_SHIFT_OUTPUT_SRAM) // row_bytes)
-        if (available < 1 or 64 * 128 * 2 > udc.URAM_NEAR_FULL_SIZE
+        if (available < 1 or udc.URAM_NEAR_FULL_SIZE < 64 * 128 * 2
                 or self._STATE_SHIFT_INPUT_SRAM % row_bytes
                 or self._STATE_SHIFT_OUTPUT_SRAM % row_bytes):
             return super().emit_state_copy(resource)
