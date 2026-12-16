@@ -2819,7 +2819,16 @@ def _dyn_attention(ue, **kw):
 # downstream ops re-zero, exactly as with the 64-row padding elsewhere in this file.
 # ---------------------------------------------------------------------------------------------
 _SRAM_A, _SRAM_B = 0x00000, 0x80000
-_SRAM_BANK_ROWS = 4096          # URAM rows per bank (128 B each)
+
+
+def _sram_bank_rows():
+    """Usable URAM rows per bank (128 B each) on this board: 4096 full, 2048 half, 1024 quarter.
+    Read at call time (HW_INFO / ANDROMEDA_SRAM_SIZE), never cached at import."""
+    return _udc.URAM_ROWS
+
+
+class _OutOfSlots(AssertionError):
+    pass
 
 
 class _ChainOp:
@@ -2899,12 +2908,14 @@ class SramChain:
                     last_use[n] = i
         for n in self.outputs:
             last_use[n] = len(self.ops)          # live until the store
-        n_slots = _SRAM_BANK_ROWS // self.slot_rows
+        n_slots = _sram_bank_rows() // self.slot_rows       # slots of the LIVE bank depth
         free = {0: list(range(n_slots)), 1: list(range(n_slots))}
         where = {}                                          # name -> (bank, slot)
 
         def take(bank):
-            assert free[bank], f"SramChain: out of URAM slots in bank {bank} (tile {self.TE} elems)"
+            if not free[bank]:
+                raise _OutOfSlots(f"SramChain: out of URAM slots in bank {bank} "
+                                  f"(tile {self.TE} elems, {n_slots} slots per bank)")
             return (bank, free[bank].pop(0))
 
         def release(name, at):
@@ -2990,7 +3001,22 @@ class SramChain:
         # depend on whatever the previous program left in URAM.)
         if "__zero__" not in self.consts:
             self.consts["__zero__"] = _upload_const(ue, torch.zeros(TE, dtype=torch.bfloat16))
-        plan, where = self._plan()
+        # Slots are carved from the live bank depth. The full-depth plan needs at most 16 slots of
+        # the default tile per bank; a reduced bank (half/quarter) has fewer, so when a chain's
+        # peak live tiles do not fit, halve the tile height (more tile-loop trips, same math)
+        # until they do. On a full bank the first plan fits, so the program is unchanged. The
+        # __zero__ const above was uploaded at the original (largest) tile size; loading only TE
+        # elements of it is still a zero tile.
+        while True:
+            try:
+                plan, where = self._plan()
+                break
+            except _OutOfSlots:
+                if self.tile_rows <= 1:
+                    raise
+                self.tile_rows //= 2
+                TE = self.TE = self.tile_rows * self.N
+                self.slot_rows = self.TE // UE_VECTOR_SIZE
         slot_bytes = self.slot_rows * 128
 
         def sram(loc):
