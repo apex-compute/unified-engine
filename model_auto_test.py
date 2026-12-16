@@ -935,6 +935,17 @@ def _device_capacity(dev: str):
         cores = user_dma_core.ANDROMEDA_CORE_COUNT
         dram_gib = user_dma_core.AVAILABLE_DRAM_SIZE_GB
         _CI_CAPACITY = (dev, cores, dram_gib)
+        # Offline compiles (precompiled conv models, bin builders) run in model
+        # subprocesses that never read the board: give them the activation-SRAM
+        # depth the driver uses (HW_INFO, or a smaller ANDROMEDA_SRAM_SIZE limit),
+        # as andromeda's CI does (select_engine_geometry.sh). Full depth exports nothing.
+        size_code = user_dma_core.engine_config.active_sram_size_code()
+        if size_code:
+            size = user_dma_core.engine_config.SRAM_SIZES[size_code]
+            if os.environ.get("ANDROMEDA_SRAM_SIZE", "").lower() != size:
+                os.environ["ANDROMEDA_SRAM_SIZE"] = size
+                print(f"[ci] activation SRAM: {size} ({user_dma_core.URAM_ROWS} rows per bank) "
+                      f"from {dev}; ANDROMEDA_SRAM_SIZE={size} for every model")
         return cores, dram_gib
     except Exception as exc:
         print(f"[ci] could not read board capacity ({exc!r}); "
