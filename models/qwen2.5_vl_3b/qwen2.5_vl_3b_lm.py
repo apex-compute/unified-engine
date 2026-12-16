@@ -39,6 +39,7 @@ from nn_lib import (
     URAM_A_BASE, strassen_if4_slab_cells, strassen_matmul_core_dram,
     strassen_online_sum_count, strassen_online_sums_core, strassen_online_tree,
     strassen_scratch_elements)
+from ue_sram import is_reduced, scaled, sram
 
 LM_QUANT_PRECISION = "if4"
 
@@ -205,8 +206,20 @@ class Qwen25VLLMMixin:
         dimension; :meth:`_prefill_down_lane` supplies it.
 
         Returning 1 keeps the historical single full-width chain byte for byte.
+        A full-depth bank takes the intermediate in one chain (K <= 16320), so
+        full keeps 1. A half or quarter bank caps the dynamic matmul's K at
+        ``ue_dot_z_rows() // min_strip`` vectors (8192), so there the lane
+        count is the smallest whole-block split that fits that cap.
         """
-        return 1
+        if not is_reduced():
+            return 1
+        mlp = self._lm_dims()["MLP"]
+        min_strip = 8 if user_dma_core.URAM_ROWS <= user_dma_core.engine_config.URAM_HW_ROWS // 4 else 16
+        max_k = user_dma_core.ue_dot_z_rows() // min_strip * UE_VECTOR_SIZE
+        for lanes in range(1, mlp // UE_VECTOR_SIZE + 1):
+            if mlp % lanes == 0 and (mlp // lanes) % UE_VECTOR_SIZE == 0 and mlp // lanes <= max_k:
+                return lanes
+        raise ValueError(f"MLP intermediate {mlp} has no K-lane split within K <= {max_k}")
 
     def _prefill_down_lane(self, la: dict, lane: int, lanes: int) -> tuple:
         """(data, scale) DRAM addresses for one K-lane of down_proj.
@@ -464,13 +477,15 @@ class Qwen25VLLMMixin:
 
     @staticmethod
     def _st_copy_rows(ue, src: int, src_pitch: int, dst: int, dst_pitch: int,
-                      rows: int, cols: int, hop: int = 131072) -> None:
+                      rows: int, cols: int, hop: int = None) -> None:
         """`cols` lanes of each of `rows` rows from src (row pitch src_pitch) to
         dst (row pitch dst_pitch), through URAM. A strided write must cover
         whole 128-byte lines (a mid-line chunk corrupts or hangs)."""
         if dst_pitch != cols:
             assert dst % 128 == 0 and (cols * 2) % 128 == 0 and (dst_pitch * 2) % 128 == 0, \
                 f"strided write not line-aligned: 0x{dst:X}, {cols} lanes at pitch {dst_pitch}"
+        if hop is None:
+            hop = scaled(131072)   # a quarter of the live bank A
         step = max(1, hop // cols)
         for r0 in range(0, rows, step):
             take = min(step, rows - r0)
@@ -2017,9 +2032,9 @@ class Qwen25VLLMMixin:
                         gpr_M_reg=m_reg) or 0
             # One token: write at row gf_seq_len, computed at runtime.
             for h in range(KVH):
-                for src, base, sram in ((self.LM_K, k_base, 0x10000),
-                                        (self.LM_V, v_base, 0x20000)):
-                    self.accelerator_memory_to_sram(src + h * AHD * bpe, sram, AHD)
+                for src, base, sram_addr in ((self.LM_K, k_base, sram(0x10000, AHD * bpe)),
+                                             (self.LM_V, v_base, sram(0x20000, AHD * bpe))):
+                    self.accelerator_memory_to_sram(src + h * AHD * bpe, sram_addr, AHD)
                     self.generate_instruction_reg_mul_imm(
                         self.TMP_REG, self.gf_seq_len,
                         ue_35bit_addr_shifter(AHD * bpe))
@@ -2028,7 +2043,7 @@ class Qwen25VLLMMixin:
                         ue_35bit_addr_shifter(base + h * self.KV_STRIDE_HEAD),
                         self.TMP_REG)
                     self.sram_to_accelerator_memory(
-                        sram_address=sram, accelerator_dram_address=0,
+                        sram_address=sram_addr, accelerator_dram_address=0,
                         element_size=AHD, general_reg_src=self.TMP_REG)
         else:
             self.bf16_permute_dram_core(
