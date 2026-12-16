@@ -916,11 +916,7 @@ def main(argv=None) -> int:
             # Configure the SDK only in the isolated INT2 worker, before driver import.
             os.environ.update(ANDROMEDA_INT2="1", ANDROMEDA_VECTOR_SIZE="128")
             sys.path.insert(0, ROOT)
-            devices = args.bonsai_devices
-            if args.model == "bonsai25" and not devices:
-                raise ValueError("Configure three INT2 cards with --bonsai-devices")
-            if args.model != "bonsai25":
-                devices = (devices[0] if devices else args.dev,)
+            devices = args.bonsai_devices or (args.dev,)
             stop = threading.Event()
             backend = bonsai_models.Chat(args.model, devices, stop, lambda phase: emit("status", text=phase))
             try:

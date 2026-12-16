@@ -110,7 +110,7 @@ for _id, _spec in tp_models.MODELS.items():
 
 for _id, (_title, _) in bonsai_models.MODELS.items():
     CHAT_MODELS[_id] = {"title": _title, "modalities": ["text"],
-                        "blurb": "Row-parallel INT2 inference on three FPGA cards." if _id == "bonsai25"
+                        "blurb": "Tensor-parallel INT2 decoder on FPGA." if _id in bonsai_models.PARALLEL
                                  else "INT2 text chat on one FPGA card."}
 
 
@@ -423,8 +423,8 @@ class Board(threading.Thread):
             return self.bonsai_devices or (self.dev,)
         if model in tp_models.MODELS:
             return hardware.tp_devices(self.tp_devices)
-        if model == "bonsai25":
-            return self.bonsai_devices
+        if model in bonsai_models.PARALLEL:
+            return self.bonsai_devices[:bonsai_models.PARALLEL[model]]
         if model in bonsai_models.MODELS and self.bonsai_devices:
             return self.bonsai_devices[:1]
         return (self.dev,)
@@ -876,8 +876,9 @@ class Handler(BaseHTTPRequestHandler):
         if model not in bonsai_models.MODELS and sum(len(m["content"]) for m in msgs) > MAX_PROMPT_CHARS:
             return self._json({"error": f"conversation longer than {MAX_PROMPT_CHARS} characters"},
                               HTTPStatus.BAD_REQUEST)
-        if model == "bonsai25" and not self.board.bonsai_devices:
-            return self._json({"error": "Configure three INT2 cards with --bonsai-devices"}, HTTPStatus.CONFLICT)
+        required = bonsai_models.PARALLEL.get(model, 0)
+        if required and len(self.board.bonsai_devices) < required:
+            return self._json({"error": f"Configure {required} INT2 cards with --bonsai-devices"}, HTTPStatus.CONFLICT)
         if model in bonsai_models.MODELS:
             limit = bonsai_models.static(model)["max_context"]
         else:
@@ -911,7 +912,7 @@ class Handler(BaseHTTPRequestHandler):
         conversation = str(body.get("conversation") or "")[:64]
         engines = 10 if model in tp_models.MODELS else self.board.engines
         if model in bonsai_models.MODELS:
-            engines = 3 if model == "bonsai25" else 1
+            engines = bonsai_models.PARALLEL.get(model, 1)
         job = ChatJob(model, engines, msgs, image, audio, max_new, att, conversation)
         self.board.submit(job)
         self._json({"id": job.id, "position": self.board.position(job)}, HTTPStatus.ACCEPTED)
@@ -954,7 +955,7 @@ def main(argv=None) -> int:
     ap.add_argument("--tp-devices", default=os.environ.get("APEX_TP_DEVICES", ""),
                     help="five comma-separated XDMA names for the ten-shard models; default: first five in PCI order")
     ap.add_argument("--bonsai-devices", type=bonsai_models.device_group, default=os.environ.get("BONSAI_DEVICES", ""),
-                    help="three comma-separated INT2 XDMA names or PCI addresses in shard order")
+                    help="two comma-separated INT2 XDMA names or PCI addresses")
     args = ap.parse_args(argv)
 
     board = Board(args.python, args.dev, args.engines, args.tp_devices, args.bonsai_devices)
