@@ -54,6 +54,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))
 import user_dma_core
 from user_dma_core import DMA_DEVICE_H2C, TYPE, UE_MODE, UE_VECTOR_SIZE, SCALE_BRAM_ELEMENTS, INSTRUCTION_SIZE_BYTES, set_dma_device, ue_35bit_addr_shifter
 from user_dma_core import UnifiedEngine
+from ue_sram import sram
 from quant_lib import quantize
 from models.profile_report import (aggregate_checkpoints, annotate_execution,
                                    measurement, write_profile_markdown)
@@ -927,10 +928,10 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
         n = self.actual_head_dim
         half = n // 2
         bpe = self.bytes_per_element
-        sram_x = 0x00000
-        sram_a = 0x20000
-        sram_d = 0x40000
-        sram_cos = 0x80000
+        sram_x = sram(0x00000)
+        sram_a = sram(0x20000)
+        sram_d = sram(0x40000)
+        sram_cos = sram(0x80000)
         sram_sin = sram_cos + n * bpe
         sram_bc = sram_sin + n * bpe
 
@@ -1436,7 +1437,7 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
                     read_base=self.LAYER0_K_NORM_DRAM + kv_h * ahd * bpe,
                     read_stride_bytes=nkvh * ahd * bpe,
                     write_specs=k_write_specs,
-                    sram_byte_addr=0x10000,
+                    sram_byte_addr=sram(0x10000),
                     element_count=ahd,
                     gpr_seq_len=self.gpr_seq_len,
                     template_seq_len=seq_len,
@@ -1449,7 +1450,7 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
                     read_base=self.LAYER0_V_PROJ_TEMP + kv_h * ahd * bpe,
                     read_stride_bytes=nkvh * ahd * bpe,
                     write_specs=v_write_specs,
-                    sram_byte_addr=0x20000,
+                    sram_byte_addr=sram(0x20000),
                     element_count=ahd,
                     gpr_seq_len=self.gpr_seq_len,
                     template_seq_len=seq_len,
@@ -1461,7 +1462,7 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
                     read_base=self.LAYER0_Q_NORM_DRAM + kv_h * qpkv * ahd * bpe,
                     read_stride_bytes=nkvh * qpkv * ahd * bpe,
                     write_specs=[(self.LAYER0_FLASH_Q_DRAM, qpkv * ahd * bpe)],
-                    sram_byte_addr=0x30000,
+                    sram_byte_addr=sram(0x30000),
                     element_count=qpkv * ahd,
                     gpr_seq_len=self.gpr_seq_len,
                     template_seq_len=seq_len,
@@ -1491,7 +1492,7 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
                     read_stride_bytes=qpkv * ahd * bpe,
                     write_specs=[(self.LAYER0_FLASH_OUTPUT_DRAM + kv_h * qpkv * ahd * bpe,
                                   hd * qpkv * bpe)],
-                    sram_byte_addr=0x40000,
+                    sram_byte_addr=sram(0x40000),
                     element_count=qpkv * ahd,
                     gpr_seq_len=self.gpr_seq_len,
                     template_seq_len=seq_len,
@@ -1747,15 +1748,15 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
             # FLASH_Q staging copies and eight small scale operations.
             q_all_elements = nkvh * qpkv * ahd
             self.accelerator_memory_to_sram(
-                self.LAYER0_Q_NORM_DRAM, 0x30000, q_all_elements)
+                self.LAYER0_Q_NORM_DRAM, sram(0x30000), q_all_elements)
             self.broadcast_mul(
                 scalar=1.0 / math.sqrt(ahd),
-                sram_start_addr=0x30000,
-                sram_wb_addr=0x30000,
+                sram_start_addr=sram(0x30000),
+                sram_wb_addr=sram(0x30000),
                 element_size=q_all_elements,
             )
             self.sram_to_accelerator_memory(
-                0x30000, self.LAYER0_Q_NORM_DRAM, q_all_elements)
+                sram(0x30000), self.LAYER0_Q_NORM_DRAM, q_all_elements)
             total_flops += q_all_elements
             _checkpoint(f"L{layer_idx}_qk_norm_rope_scale")
 
@@ -1770,19 +1771,19 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
                                 + kv_h * self.MAX_CONTEXT_SIZE * ahd * bpe)
 
                 # K cache write
-                self.accelerator_memory_to_sram(self.LAYER0_K_NORM_DRAM + kv_h * ahd * bpe, 0x10000, ahd)
+                self.accelerator_memory_to_sram(self.LAYER0_K_NORM_DRAM + kv_h * ahd * bpe, sram(0x10000), ahd)
                 self.generate_instruction_add_imm(
                     gpr_cache_row_off, ue_35bit_addr_shifter(k_cache_base), self.TMP_REG)
                 self.sram_to_accelerator_memory(
-                    sram_address=0x10000, accelerator_dram_address=0,
+                    sram_address=sram(0x10000), accelerator_dram_address=0,
                     element_size=ahd, general_reg_src=self.TMP_REG)
 
                 # V cache write
-                self.accelerator_memory_to_sram(self.LAYER0_V_PROJ_TEMP + kv_h * ahd * bpe, 0x20000, ahd)
+                self.accelerator_memory_to_sram(self.LAYER0_V_PROJ_TEMP + kv_h * ahd * bpe, sram(0x20000), ahd)
                 self.generate_instruction_add_imm(
                     gpr_cache_row_off, ue_35bit_addr_shifter(v_cache_base), self.TMP_REG)
                 self.sram_to_accelerator_memory(
-                    sram_address=0x20000, accelerator_dram_address=0,
+                    sram_address=sram(0x20000), accelerator_dram_address=0,
                     element_size=ahd, general_reg_src=self.TMP_REG)
 
                 # The two Q heads for this KV head are contiguous and already
@@ -1813,10 +1814,10 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
                 gpr_M_reg=gpr_one)
 
             # Qwen3: no post-attention norm; residual direct on o_proj output
-            self.accelerator_memory_to_sram(accelerator_dram_address=layer_input_addr, sram_address=0x10000, element_size=self.vector_length)
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, sram_address=0x90000, element_size=self.vector_length)
-            self.eltwise_add_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.vector_length)
-            self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, element_size=self.vector_length)
+            self.accelerator_memory_to_sram(accelerator_dram_address=layer_input_addr, sram_address=sram(0x10000), element_size=self.vector_length)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, sram_address=sram(0x90000), element_size=self.vector_length)
+            self.eltwise_add_core(vector_A_sram_start_addr=sram(0x10000), vector_B_sram_start_addr=sram(0x90000), vector_C_sram_wb_addr=sram(0x10000), element_size=self.vector_length)
+            self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, element_size=self.vector_length)
             _checkpoint(f"L{layer_idx}_o_proj_residual")
 
             # Qwen3: post_attention_layernorm IS the pre-FFN norm
@@ -1836,10 +1837,10 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
                 gpr_M_reg=gpr_one)
 
             # gate x up (M=1: mlp_elements fits in SRAM in one shot)
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_GATE_DRAM, sram_address=0x10000, element_size=self.mlp_elements)
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_UP_DRAM, sram_address=0x90000, element_size=self.mlp_elements)
-            self.eltwise_mul_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.mlp_elements)
-            self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_MLP_MULT_DRAM, element_size=self.mlp_elements)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_GATE_DRAM, sram_address=sram(0x10000), element_size=self.mlp_elements)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_UP_DRAM, sram_address=sram(0x90000), element_size=self.mlp_elements)
+            self.eltwise_mul_core(vector_A_sram_start_addr=sram(0x10000), vector_B_sram_start_addr=sram(0x90000), vector_C_sram_wb_addr=sram(0x10000), element_size=self.mlp_elements)
+            self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_MLP_MULT_DRAM, element_size=self.mlp_elements)
             _checkpoint(f"L{layer_idx}_mlp_gateup_mul")
 
             # down_proj: K=3072 ≤ SCALE_BRAM_ELEMENTS=8192, single call
@@ -1849,10 +1850,10 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
                 gpr_M_reg=gpr_one)
 
             # Qwen3: no post-FFN norm; residual direct on down_proj output
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, sram_address=0x10000, element_size=self.vector_length)
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_DOWN_DRAM, sram_address=0x90000, element_size=self.vector_length)
-            self.eltwise_add_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.vector_length)
-            self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, element_size=self.vector_length)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, sram_address=sram(0x10000), element_size=self.vector_length)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_DOWN_DRAM, sram_address=sram(0x90000), element_size=self.vector_length)
+            self.eltwise_add_core(vector_A_sram_start_addr=sram(0x10000), vector_B_sram_start_addr=sram(0x90000), vector_C_sram_wb_addr=sram(0x10000), element_size=self.vector_length)
+            self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, element_size=self.vector_length)
             _checkpoint(f"L{layer_idx}_mlp_down_residual")
 
         if layer_size == self.LAYER_SIZE:
