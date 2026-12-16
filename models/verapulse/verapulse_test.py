@@ -265,9 +265,26 @@ from nn_lib import (  # noqa: E402
 )
 import user_dma_core  # noqa: E402  (module handle: DRAM_START_ADDR / UE_0_BASE_ADDR)
 import multi_engine_shard as mes  # noqa: E402
+from ue_sram import bank_rows, is_reduced, near_full_elements, sram  # noqa: E402
 from multi_engine_shard import (  # noqa: E402
     MultiEngineScheduler, capture_digest,
 )
+
+
+def _live_k_slices(K):
+    """Smallest K split whose slices fit the live dynamic/legacy matmul strip.
+
+    A full-depth bank takes K <= 16320 in one call, so full keeps 1. A half or quarter
+    bank caps one B strip at ue_dot_z_rows() // min_strip vectors of K (8192): past that
+    the projection is split into whole-vector K slices that are add-reduced."""
+    if not is_reduced():
+        return 1
+    quarter = user_dma_core.URAM_ROWS <= user_dma_core.engine_config.URAM_HW_ROWS // 4
+    max_k = user_dma_core.ue_dot_z_rows() // (8 if quarter else 16) * UE_VECTOR_SIZE
+    for n in range(1, K // UE_VECTOR_SIZE + 1):
+        if K % n == 0 and (K // n) % UE_VECTOR_SIZE == 0 and K // n <= max_k:
+            return n
+    raise ValueError(f"K={K} has no whole-vector split within K <= {max_k}")
 
 
 # ======================================================================================
@@ -2219,6 +2236,51 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
         supported, DMA-gather path), so there is nothing to fold into the weight."""
         self.conn_weight_addr = store_weight(self, sd["conn.proj.weight"])
 
+    def _conn_k_slices(self):
+        """K slices of the connector projection on the live SRAM depth (1 on full)."""
+        return _live_k_slices(self._cfg["connector"]["input_size"])
+
+    def _conn_repack_k_slices(self):
+        """Re-lay conn.proj.weight [N, K] in place as nk dense [N, K/nk] slices.
+
+        Same pattern as _lm_repack_down_weights: B[:, k0:k0+Kc] is strided, so the
+        concatenation of the slices is written back over the same blob and slice j is
+        reached at conn_weight_addr + j * N * Kc * bpe. A no-op on a full bank (nk == 1)
+        and guarded against a second permutation."""
+        nk = self._conn_k_slices()
+        if nk == 1:
+            return
+        prev = getattr(self, "_conn_repacked", None)
+        if prev is not None:
+            assert prev == nk, f"connector weight already repacked into {prev} slices, not {nk}"
+            return
+        C = self._cfg["connector"]
+        N, K = C["output_size"], C["input_size"]
+        Kc = K // nk
+        w = self._read_bf16(self.conn_weight_addr, (N, K), label="conn_weight")
+        packed = torch.cat([w[:, j * Kc:(j + 1) * Kc].contiguous().reshape(-1)
+                            for j in range(nk)])
+        self.dma_to_accelerator_memory(self.conn_weight_addr, packed.to(torch.bfloat16))
+        self._conn_repacked = nk
+        _original_print(f"    [vis] repacked the connector weight into {nk} contiguous "
+                        f"K-slices of {Kc} (reduced SRAM bank)")
+
+    def _conn_split_a(self, M, K, nk):
+        """Copy the shuffled [M, K] A into nk dense [M, K/nk] planes (primary only)."""
+        Kc, bpe = K // nk, 2
+        step = max(1, near_full_elements() // Kc)
+        for j in range(nk):
+            for r0 in range(0, M, step):
+                take = min(step, M - r0)
+                rd = (dict(stride_bytes_per_chunk=Kc * bpe, stride_jump_bytes=K * bpe)
+                      if take > 1 else {})
+                self.accelerator_memory_to_sram(
+                    self.VIS_SHUFFLED_DRAM + (r0 * K + j * Kc) * bpe, 0x00000,
+                    take * Kc, **rd)
+                self.sram_to_accelerator_memory(
+                    0x00000, self.VIS_SHUFFLED_KS_DRAM + (j * M + r0) * Kc * bpe,
+                    take * Kc)
+
     def _weight_init_lm(self, sd):
         """Prefix (VLM decoder) weights, ALL BF16 -- the multipliers are 16-bit, so unlike
         smolvlm2 (which q4_64s this stack) every projection is stored bf16 and every
@@ -3305,6 +3367,7 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
 
         ne = self._num_engines("VIS")
         self._materialize_vision_controller_weights()
+        self._conn_repack_k_slices()
         sched = self._make_stage_scheduler("VIS", ne)
         self._vis_sched = sched
         self._vis_register_per_engine(sched)
@@ -3319,6 +3382,13 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
                 "vis_conn",
                 (self.VIS_SLOTS if self._vis_batch_plan(ne) else 1) * _C["tokens_out"],
                 _C["output_size"])
+            if self._conn_k_slices() > 1:
+                # Reduced bank only: each engine's later K-slice partial before it is
+                # summed into its vis_conn lane.
+                sched.alloc_col_output(
+                    "vis_conn_part",
+                    (self.VIS_SLOTS if self._vis_batch_plan(ne) else 1) * _C["tokens_out"],
+                    _C["output_size"])
         # ---- SLOT BATCHING vs the historical two-pass path -------------------------
         # _vis_batch_plan returns None below 2*slots engines (and at ne == 1), where the
         # program stays exactly what it was and is executed once per camera.
@@ -3787,6 +3857,12 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
         M = nslots * TOUT
         ue = self if ue is None else ue
 
+        # K slices: 1 on a full bank (the historical single matmul); on a reduced bank
+        # K=12288 exceeds one B strip, so each slice multiplies its dense A plane by its
+        # repacked weight slice and the partials are summed (_conn_repack_k_slices).
+        nk = self._conn_k_slices()
+        Kc = K // nk
+
         if e == 0:
             for sl in range(nslots):
                 smart_bf16_permute_core(
@@ -3795,8 +3871,24 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
                     output_dram_addr=self.VIS_SHUFFLED_DRAM + sl * TOUT * K * bpe,
                     params_dram_addr=self.permute_params_addr,
                     temp_dram_start=self.PERMUTE_TEMP_DRAM)
+            if nk > 1:
+                self._conn_split_a(M, K, nk)
 
         if ne <= 1 or sched is None:
+            if nk > 1:
+                for j in range(nk):
+                    self.matmat_mul_core(
+                        M=M, K=Kc, N=N,
+                        A_DRAM_ADDR=self.VIS_SHUFFLED_KS_DRAM + j * M * Kc * bpe,
+                        B_DRAM_ADDR=self.conn_weight_addr + j * N * Kc * bpe,
+                        OUTPUT_DRAM_ADDR=(self.VIS_CONNECTOR_DRAM if j == 0
+                                          else self.VIS_CONNECTOR_PART_DRAM))
+                    if j:
+                        self.eltwise_core_dram(
+                            M=M, N=N, dram_a=self.VIS_CONNECTOR_DRAM,
+                            dram_b=self.VIS_CONNECTOR_PART_DRAM,
+                            dram_out=self.VIS_CONNECTOR_DRAM, mode=UE_MODE.ELTWISE_ADD)
+                return
             # M=64 only, so PBI buys nothing -- keep it static.
             self.matmat_mul_core(
                 M=M, K=K, N=N,
@@ -3811,12 +3903,25 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
         # B is [N, K] row-major, so this engine's output columns are a CONTIGUOUS row
         # block of the weight -- the same + col_offset*K*bpe that ColumnShardContext.
         # b_addr computes. A (the shuffled [64, 12288]) is read in FULL by everyone; a
-        # K-split is not available because A[:, k0:k0+Kc] is strided.
-        ue.matmat_mul_core(
-            M=M, K=K, N=cols,
-            A_DRAM_ADDR=self.VIS_SHUFFLED_DRAM,
-            B_DRAM_ADDR=self.conn_weight_addr + off * K * 2,
-            OUTPUT_DRAM_ADDR=lane)
+        # K-split is not available because A[:, k0:k0+Kc] is strided -- except on a
+        # reduced bank, where the primary has copied A into dense K-slice planes.
+        if nk > 1:
+            part = sched.col_output_addr("vis_conn_part", e)
+            for j in range(nk):
+                ue.matmat_mul_core(
+                    M=M, K=Kc, N=cols,
+                    A_DRAM_ADDR=self.VIS_SHUFFLED_KS_DRAM + j * M * Kc * bpe,
+                    B_DRAM_ADDR=self.conn_weight_addr + (j * N + off) * Kc * bpe,
+                    OUTPUT_DRAM_ADDR=lane if j == 0 else part)
+                if j:
+                    ue.eltwise_core_dram(M=M, N=cols, dram_a=lane, dram_b=part,
+                                         dram_out=lane, mode=UE_MODE.ELTWISE_ADD)
+        else:
+            ue.matmat_mul_core(
+                M=M, K=K, N=cols,
+                A_DRAM_ADDR=self.VIS_SHUFFLED_DRAM,
+                B_DRAM_ADDR=self.conn_weight_addr + off * K * 2,
+                OUTPUT_DRAM_ADDR=lane)
         # SCATTERED ONE SLOT AT A TIME. _ae_scatter_lane stages [rows, cols] through
         # SRAM 0x00000, against the 0x10000 window below the flash region; per-slot rows
         # halve it, and _ae_scatter_lane splits the columns too if the lane is still too
@@ -3899,6 +4004,15 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
         self.VIS_P_PATCH_DRAM = a(S * H)
         self.VIS_P_LN1_DRAM   = a(S * H)
         self.VIS_P_LN2_DRAM   = a(S * H)
+
+        # Reduced SRAM banks only: the connector's K=12288 exceeds one B strip, so the
+        # projection runs as K slices (see compile_connector). The shuffled A is copied
+        # into dense [M, K/nk] slice planes and each slice's partial is summed into the
+        # output. Nothing is allocated on a full bank.
+        if self._conn_k_slices() > 1:
+            _M = self.VIS_SLOTS * C["tokens_out"]
+            self.VIS_SHUFFLED_KS_DRAM = a(_M * C["input_size"])
+            self.VIS_CONNECTOR_PART_DRAM = a(_M * C["output_size"])
 
     def assert_vision_dims(self):
         """Fail loudly at build time if the config drifts from what this emitter and the
@@ -4264,10 +4378,12 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
                              cos_dram_addr=self.ROPE_PACKED_GQA_DRAM,
                              sin_dram_addr=self.ROPE_PACKED_GQA_DRAM + D * bpe,
                              gpr_M_reg=qb_reg)
-        ue.accelerator_memory_to_sram(k_src, 0x10000, PM * D)
-        self._ae_duplicate_gqa_rows(ue, PM, 0x10000, FK)
-        ue.accelerator_memory_to_sram(v_src, 0x20000, PM * D)
-        self._ae_duplicate_gqa_rows(ue, PM, 0x20000, FV)
+        k_sram = sram(0x10000, PM * D * bpe)
+        v_sram = sram(0x20000, PM * D * bpe)
+        ue.accelerator_memory_to_sram(k_src, k_sram, PM * D)
+        self._ae_duplicate_gqa_rows(ue, PM, k_sram, FK)
+        ue.accelerator_memory_to_sram(v_src, v_sram, PM * D)
+        self._ae_duplicate_gqa_rows(ue, PM, v_sram, FV)
         ue.unified_attention_core(
             batch=QB, aligned_seq_len=QB, head_dim=D,
             Q_DRAM_ADDR=FQ, K_DRAM_ADDR=FK, V_DRAM_ADDR=FV,
@@ -8251,7 +8367,7 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
         emitted between the patch matmul and the eltwise that builds `embed`, so an
         overflowing copy scrambles the real dataflow and the bisect then reports a
         divergence IT CAUSED. Instrumentation must not perturb what it measures."""
-        step = (URAM_NEAR_FULL_ELEMENTS // UE_VECTOR_SIZE) * UE_VECTOR_SIZE
+        step = (near_full_elements() // UE_VECTOR_SIZE) * UE_VECTOR_SIZE
         off = 0
         while off < elems:
             n = min(step, elems - off)
@@ -11435,18 +11551,23 @@ def main():
     ue._dummy_weights_wanted = (args.weights == "dummy")
     # Default compiles (and re-dumps); only --run-from-bin loads, and then a missing or
     # non-matching set is an error, never a silent compile.
-    _have_bins = args.from_bin and _bin_eligible and ue.bins_available(BIN_DIR)
+    # A reduced-SRAM build re-lays weights (connector K slices) and its programs are
+    # depth-specific: its bin set lives in a depth subdirectory, so it never overwrites
+    # (or replays) the full-depth set. Full depth keeps BIN_DIR.
+    _bins_dir = os.path.join(BIN_DIR, f"sram{bank_rows()}") if is_reduced() else BIN_DIR
+    ue.bin_dir = _bins_dir
+    _have_bins = args.from_bin and _bin_eligible and ue.bins_available(_bins_dir)
     if args.from_bin and not _have_bins:
         raise SystemExit(
             f"--run-from-bin: no matching bin set for this engine configuration "
-            f"({_programs_stem(ue._bin_engines())}) in {BIN_DIR} (missing, stale "
+            f"({_programs_stem(ue._bin_engines())}) in {_bins_dir} (missing, stale "
             f"rendezvous, or dummy/real weights mismatch). "
             f"Run once without --run-from-bin to compile and dump it.")
     if args.from_bin and args.dump_bins:
         raise SystemExit("--run-from-bin and --dump-bins are mutually exclusive")
     _use_bins = _have_bins
     if _use_bins:
-        print(f"[main] bins: loading {_programs_stem(ue._bin_engines())} from {BIN_DIR} "
+        print(f"[main] bins: loading {_programs_stem(ue._bin_engines())} from {_bins_dir} "
               f"(no weight unpack, no compile)")
         ue.weight_init_from_bin(dummy=(args.weights == "dummy"))
     else:
@@ -11607,9 +11728,10 @@ def main():
         # triple, so dumping at --engines 8 adds a set rather than replacing the 1-engine
         # one, and params.bin is shared by both.
         if _bin_eligible and not _use_bins:
+            os.makedirs(_bins_dir, exist_ok=True)
             print(f"\n[main] dumping bins for this engine configuration "
-                  f"({_programs_stem(ue._bin_engines())}) to {BIN_DIR} ...")
-            ue.dump_bins(BIN_DIR)
+                  f"({_programs_stem(ue._bin_engines())}) to {_bins_dir} ...")
+            ue.dump_bins(_bins_dir)
 
         PHASES.summary("hardware timing (compile is paid once, exec every inference)")
 
