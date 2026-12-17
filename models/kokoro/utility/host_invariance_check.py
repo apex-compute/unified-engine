@@ -7,7 +7,10 @@ is the case the two-prompt compare_programs run can miss.
 UnifiedEngine captures fine without hardware; only DMA is stubbed. Every differing instruction is
 traced to the kokoro_fpga.py line that emitted it.
 """
-import sys, os, traceback, functools
+import sys
+import os
+import traceback
+import functools
 say = functools.partial(print, file=sys.stderr, flush=True)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
 import torch

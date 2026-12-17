@@ -435,7 +435,7 @@ def _report_numeric(rows, per_step_rows, timing, args):
             c, cm, m, mx = agg(space, label)
             print(f"  {label:<10}{nm:<10}{c:>14.9f}{cm:>14.9f}{m:>13.3e}{mx:>13.3e}")
     if per_step_rows:
-        print(f"\n  worst per-Euler-step divergence (max over obs, of max|d| in x_t):")
+        print("\n  worst per-Euler-step divergence (max over obs, of max|d| in x_t):")
         for label in ("A", "B", "Bctl"):
             worst = {}
             for r in per_step_rows:
@@ -530,8 +530,8 @@ def run_audit(args):
     print(f"\n  CROSS-ATTN layers ({len(cross_idx)} of {len(rec)}):")
     print(f"    q_len={c0['q_len']}  k_len={c0['k_len']}  "
           f"suffix keys present ? {c0['k_len'] > prefix_len}")
-    print(f"    -> cross layers read the reprojected PREFIX K/V only; they are "
-          f"per-action-token independent and the ablation leaves them untouched.")
+    print("    -> cross layers read the reprojected PREFIX K/V only; they are "
+          "per-action-token independent and the ablation leaves them untouched.")
 
     frac = (chunk - keep) / s0["k_len"]
     print(f"\n  SCALE OF THE ABLATION: dropping suffix keys {keep}..{chunk - 1} removes "

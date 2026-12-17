@@ -579,7 +579,7 @@ def check_update_required(device_hash):
     repo_hash_int = int(repo_hash, 16)
     device_hash_short = (device_hash >> 4) & 0xFFFFFFF  # top 28 bits = first 7 hex digits
 
-    print(f"\n=== Update Check ===")
+    print("\n=== Update Check ===")
     print(f"  Device hash : 0x{device_hash_short:07x}")
     print(f"  Repo .bin   : 0x{repo_hash_int:07x} ({os.path.basename(bin_path)})")
 
@@ -587,7 +587,7 @@ def check_update_required(device_hash):
         update_date = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(bin_path)))
         print(f"  Status: UP TO DATE (updated {update_date})")
     else:
-        print(f"  Status: UPDATE REQUIRED")
+        print("  Status: UPDATE REQUIRED")
         print(f"  Run: python3 update_flash.py {bin_path}")
 
 

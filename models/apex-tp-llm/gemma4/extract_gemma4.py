@@ -144,11 +144,11 @@ for li in range(max(0, _lo), min(L, _hi)):
               "q_norm": bf("self_attn.q_norm.weight"), "k_norm": bf("self_attn.k_norm.weight"),
               "router_w": router}
 
-    def expert_block(e, b):
+    def expert_block(gate_up, down, per_expert_scale, e, b):
         n0, n1 = b * BLK, (b + 1) * BLK
-        g, u = gu[e][n0:n1], gu[e][IE + n0:IE + n1]                      # [64, H] each
+        g, u = gate_up[e][n0:n1], gate_up[e][IE + n0:IE + n1]                      # [64, H] each
         return {"gu": fp4(torch.cat([g, u], 0)),                          # [128, H]: gate rows, then up rows
-                "down": fp4((dn[e][:, n0:n1].float() * pes[e]).to(torch.bfloat16))}   # [H, 64]
+                "down": fp4((down[e][:, n0:n1].float() * per_expert_scale[e]).to(torch.bfloat16))}   # [H, 64]
 
     for k, c in enumerate(cards):
         layer = dict(common)
@@ -164,8 +164,8 @@ for li in range(max(0, _lo), min(L, _hi)):
         n0, n1 = b0 * BLK, b1 * BLK
         layer["dense"] = {"gu": fp4(torch.cat([dg[n0:n1], du[n0:n1]], 0)),    # [2n, H]: gate rows, then up rows
                           "down": fp4(dd[:, n0:n1]), "n": n1 - n0}
-        layer["experts"] = [expert_block(e, c["expert_block"]) for e in range(NE)]
-        layer["extra"] = {e: expert_block(e, NEB - 1) for e in range(NE) if extra_owner(e, li) == k}
+        layer["experts"] = [expert_block(gu, dn, pes, e, c["expert_block"]) for e in range(NE)]
+        layer["extra"] = {e: expert_block(gu, dn, pes, e, NEB - 1) for e in range(NE) if extra_owner(e, li) == k}
         dst = os.path.join(OUT, "card_%02d" % k, "layer_%02d.pt" % li)
         torch.save(layer, dst + ".tmp")
         os.replace(dst + ".tmp", dst)

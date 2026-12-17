@@ -15,7 +15,6 @@ Usage:
 """
 
 import argparse
-import atexit
 import math
 import os
 import sys
@@ -31,29 +30,17 @@ import torch
 from read_trace import generate_trace
 import user_dma_core
 from user_dma_core import (
-    DMA_DEVICE_C2H,
-    DMA_DEVICE_H2C,
-    DMA_DEVICE_USER,
     TYPE,
     UE_VECTOR_SIZE,
-    URAM_SECTION,
     calculate_snr,
     set_dma_device,
     UnifiedEngine,
-)
-from nn_lib import (
-    eltwise_add_core_dram,
-    eltwise_mul_core_dram,
-    silu_core_dram,
 )
 from user_hw_test import (
     record_test,
     write_test_summary,
     _capture_rng_state,
     _restore_rng_state,
-    _rng_aligned_randn_2d,
-    _rng_state_fingerprint,
-    precompute_freqs_cis,
 )
 
 class EngineShard:

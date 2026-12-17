@@ -629,7 +629,7 @@ class Gemma3_NumericEngine(Gemma3_UnifiedEngine):
         ]
 
         print("\n--- Torch ref vs hardware SNR check (decoder, 1 token, all tensors) ---")
-        all_pass = True        
+        all_pass = True
         for name, shape in tensor_specs:
             if name not in ref:
                 continue

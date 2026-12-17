@@ -35,16 +35,12 @@ import torch
 
 import user_dma_core
 from user_dma_core import (
-    DMA_DEVICE_H2C, DMA_DEVICE_C2H, TYPE, UE_VECTOR_SIZE, UE_ARGMAX_INDEX, UE_ARGMAX1_INDEX,
-    URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS,
-    DRAM_INSTRUCTION_ADDR, MEMCPY_TYPE, INSTRUCTION_SIZE_BYTES,
-    UnifiedEngine, ue_35bit_addr_shifter, UE_MODE,
+    DMA_DEVICE_H2C, DMA_DEVICE_C2H, TYPE, UE_VECTOR_SIZE, URAM_NEAR_FULL_ELEMENTS, DRAM_INSTRUCTION_ADDR, UnifiedEngine, UE_MODE,
 )
 from nn_lib import (
     smart_bf16_permute_core,
-    store_weight, store_quantized_weight, load_weight_cache, store_identity_matrix,
+    store_weight, store_quantized_weight, store_identity_matrix,
     eltwise_add_core_dram, eltwise_mul_core_dram, silu_core_dram,
-    rms_norm_core_dram_post_add, layer_norm_core_dram_post_add,
     strassen_if4_cells, strassen_levels, strassen_matmul_core_dram, strassen_online_sum_count,
     strassen_online_sums_core, strassen_online_tree, strassen_scratch_elements,
 )
@@ -53,7 +49,6 @@ import nn_lib
 from ue_sram import bank_bytes, bank_elements
 from quant_lib import (
     quantize_q4_64 as _mlc_quantize_q4_64,
-    quantize_fp4_64 as _mlc_quantize_fp4_64,
 )
 
 
@@ -3456,7 +3451,6 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
 
     def _vis_make_scheduler(self, num_engines):
         """Build the MultiEngineScheduler and duplicate the PER_ENGINE scratch."""
-        from multi_engine_shard import MultiEngineScheduler
         bpe = 2
         S, DP = self.VIS_S, self.VIS_DP
         H, I = self.VIS_H, self.VIS_I
@@ -7065,7 +7059,7 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
         print(f"    [raw] EXPECTED       col0 (all 10 rows): {exp_xtpad[:, 0].tolist()}")
         print(f"  action_in_proj : {_snr(fpga_in,   ref_in.squeeze(0)):7.2f}dB")
         print(f"  time_embed     : {_snr(fpga_time, time_emb):7.2f}dB")
-        print(f"  -- layer0 internals --")
+        print("  -- layer0 internals --")
         print(f"    L0 preattn_norm : {_snr(fpga_l0norm,  ref_l0norm.squeeze(0)):7.2f}dB")
         print(f"    L0 Q head0      : {_snr(fpga_l0q[0], ref_l0q[0]):7.2f}dB   (Q population)")
         print(f"    L0 Q head1      : {_snr(fpga_l0q[1], ref_l0q[1]):7.2f}dB")

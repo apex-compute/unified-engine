@@ -1,4 +1,4 @@
-﻿"""
+"""
 Hardware test runner for the Unified Engine.
 
 Runs generic_tests() (memcpy, matmat, transpose, broadcast, layer norm, RMS, RoPE, etc.)
@@ -12960,7 +12960,7 @@ if __name__ == "__main__":
         systolic_matmul_test(M=8, K=128, N=1024)
         systolic_matmul_test(M=16, K=1024, N=64)
         systolic_matmul_test(M=256, K=64, N=256)
-        
+
     activation_core_test()
     dram_to_uram_test()
     uram_to_dram_test()

@@ -10,6 +10,7 @@ Usage:
 """
 
 import json
+import math
 import os
 import re
 import shlex
@@ -75,7 +76,6 @@ def randomize_dram(seed: int = 0, dev: str = "xdma0",
         ue = user_dma_core.UnifiedEngine()           # bare engine: opens device, self-tests
         gen = torch.Generator().manual_seed(seed)
         bpe = 2
-        chunk_elements = chunk_bytes // bpe
         offset = 0
         while offset < total_bytes:
             n = min(chunk_bytes, total_bytes - offset)
@@ -665,7 +665,7 @@ def _check_act(text):
         return False, "unparseable TEST_RESULT"
     if "actions_snr_db" in r:                       # reference.npz present: gate on SNR
         snr = float(r["actions_snr_db"])
-        if not (snr == snr) or snr < 35.0:
+        if math.isnan(snr) or snr < 35.0:
             return False, f"actions SNR {snr:.1f} dB < 35 dB"
         return True, f"actions SNR {snr:.1f} dB"
     # No CPU golden (self-generated weights): finite and non-zero action chunk.
@@ -696,7 +696,7 @@ def _check_kokoro(text):
         except ValueError:
             v = float("nan")
         floor = _KOKORO_SNR_FLOORS.get(sec, 20.0)
-        if not (v == v) or v < floor:
+        if math.isnan(v) or v < floor:
             bad.append(f"S{sec}={val}dB(<{floor:.0f})")
     if bad:
         return False, "section SNR below floor: " + ", ".join(bad)

@@ -32,7 +32,6 @@ Usage:
 """
 
 import json
-import math
 import os
 import sys
 
@@ -47,7 +46,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))
 
 import user_dma_core
-from user_dma_core import DMA_DEVICE_H2C, TYPE, UE_MODE, UE_VECTOR_SIZE, SCALE_BRAM_ELEMENTS, set_dma_device, ue_35bit_addr_shifter
+from user_dma_core import DMA_DEVICE_H2C, UE_VECTOR_SIZE, set_dma_device, ue_35bit_addr_shifter
 from user_dma_core import UnifiedEngine
 
 # --- BROAD PRINT SUPPRESSION FOR LIBRARIES ---
@@ -1055,7 +1054,7 @@ def main():
             "Recompile the bin via qwen3_4b_test.py (it now folds the repetition penalty into "
             "the LM-head matmul bias).")
 
-    _original_print(f"\n--- Loading unified instruction bin ---")
+    _original_print("\n--- Loading unified instruction bin ---")
     timer = time.perf_counter()
     base_addr, total_size = ue.load_program_instructions_from_file(inst_bin_path)
     preamble_addr = ue.get_program_dram_addr()
@@ -1077,7 +1076,7 @@ def main():
     latency_prefill = time.perf_counter() - timer
     _original_print(f"  Prefill done in {latency_prefill:.2f}s")
 
-    _original_print(f"\n--- Starting decoder ---")
+    _original_print("\n--- Starting decoder ---")
     timer = time.perf_counter()
     token_cnt = ue.run_decoder(decoder_program_addr, preamble_addr,
                                token_id=prefill_seq[-1], gflops_per_token=decoder_total_flops)

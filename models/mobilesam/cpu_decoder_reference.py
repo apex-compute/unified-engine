@@ -4,8 +4,10 @@ HW's exact input (vette.jpg, /255, no mean/std) with one foreground point.
 Prints all 4 predicted IoUs (mask tokens 0..3) so HW iou_pred can be judged.
   python models/mobilesam/cpu_decoder_reference.py [--point X Y] [--bf16]
 """
-import argparse, os, sys
-import numpy as np, torch
+import argparse
+import os
+import numpy as np
+import torch
 from PIL import Image
 from mobile_sam import sam_model_registry
 

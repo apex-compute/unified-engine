@@ -446,7 +446,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
         self._rope_global_layers = set(model["rope_global_layers"])
         self._end_of_turn_token_id = model["end_of_turn_token_id"]
         self._gamma_bin_offset = self._cfg["special"]["rms_norm"]["gamma_offset"]
-        self.prefill_seq = None 
+        self.prefill_seq = None
 
         self._weights_bin_rel = "gemma3_bin/full_model_weights.bin" if local_weights else paths["weights_bin"]
         # Library callers can supply the existing packed embedding/weights without
@@ -1662,7 +1662,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
                     sin_dram_addr=ROPE_WEIGHT_ADDR + self.head_dim * self.bytes_per_element,
                     gpr_M_reg=None,
                 )
-                
+
                 # ---- Proper GQA (legacy static-unrolled path) ----
                 # Same correctness fix as the folded path: no K/V duplication.
                 # seq_len is a compile-time constant here (legacy bakes it), so
@@ -1831,7 +1831,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
             "attn_aligned_seq_len": ((self.PREFILL_MAX_SEQ_LEN + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE) * UE_VECTOR_SIZE,
             "checkpoints": checkpoints,
         }
-        
+
     def _mc_tag(self) -> str:
         """Identify every address baked into a multi-engine instruction image."""
         if self.multi_core <= 1:

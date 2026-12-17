@@ -215,7 +215,7 @@ class Phases:
         if fwd:
             _original_print("")
 
-        _original_print(f"  device counters (per stage, on-FPGA cycles only):")
+        _original_print("  device counters (per stage, on-FPGA cycles only):")
         for label, kind, sec, _d in self.rows:
             if kind == "exec":
                 _original_print(f"    {label:<{w - 2}}  {sec:8.2f}s")
@@ -235,7 +235,7 @@ class Phases:
         other = [(k, v) for k, v in sorted(tot.items(), key=lambda kv: -kv[1])
                  if k != "exec"]
         if other or wall:
-            _original_print(f"\n  not hardware execution:")
+            _original_print("\n  not hardware execution:")
             for kind, s in other:
                 note = {"compile": "  (one-time, pre-prepared)",
                         "gate": "  (cpu oracle)",
@@ -256,18 +256,17 @@ PHASES = Phases()
 import user_dma_core  # noqa: E402  (module handle: DRAM_START_ADDR / UE_0_BASE_ADDR)
 from user_dma_core import (  # noqa: E402  (off-limits to edit)
     DMA_DEVICE_C2H, DMA_DEVICE_H2C, UE_MODE, UE_VECTOR_SIZE,
-    URAM_NEAR_FULL_ELEMENTS, UnifiedEngine,
+    UnifiedEngine,
     ue_35bit_addr_shifter,
 )
 from nn_lib import (  # noqa: E402
     smart_bf16_permute_core, store_weight, eltwise_add_core_dram,
     eltwise_mul_core_dram, silu_core_dram, store_identity_matrix,
 )
-import user_dma_core  # noqa: E402  (module handle: DRAM_START_ADDR / UE_0_BASE_ADDR)
 import multi_engine_shard as mes  # noqa: E402
 from ue_sram import bank_rows, is_reduced, near_full_elements, sram  # noqa: E402
 from multi_engine_shard import (  # noqa: E402
-    MultiEngineScheduler, capture_digest,
+    capture_digest,
 )
 
 
@@ -5506,17 +5505,6 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
               f"(rope base {valid}..{valid + M - 1}, bias cutoff col {valid})")
         return valid
 
-        # x_t is host-written per inference, but an address DRAM never saw returns EIO on
-        # dma_read (it never entered the ECC-initialized set), so a probe before the first
-        # write would fail rather than read zeros. Seed it.
-        self.dma_to_accelerator_memory(
-            self.AE_XT_DRAM, torch.zeros(M * ADP, dtype=torch.bfloat16))
-        self._ae_tensors_ready = True
-        self._assert_tensor_region_fits("_ae_tensor_init (expert)")
-        print(f"  tensor DRAM after every stage: "
-              f"{self.get_tensor_dram_usage() / 1024**2:.1f} MB of "
-              f"{(self._program_dram_base - self._tensor_dram_base) / 1024**2:.0f} MB")
-
     def _ae_matmul(self, ue, M, K, N, A, W, OUT, bias=None, m_reg=None, **kw):
         """One expert/head projection. BF16 B-OPERAND ONLY: no is_B_quantized, no
         data_type, no SCALE_DRAM_ADDR -- the multipliers are 16-bit and there is no
@@ -7092,9 +7080,9 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
                 "already opens two nested hardware loops, so rolling makes it depth 3, "
                 "which hangs. Keep the static 10x unroll.")
             assert not self.EXPERT_BISECT, (
-                f"--bisect-expert is primary-only (the probe copies and any halt are "
-                f"emitted on engine 0 alone, so the workers would spin forever at the "
-                f"next rendezvous). Use --engines 1 to bisect.")
+                "--bisect-expert is primary-only (the probe copies and any halt are "
+                "emitted on engine 0 alone, so the workers would spin forever at the "
+                "next rendezvous). Use --engines 1 to bisect.")
             # TRUNCATION ALONE IS FINE SHARDED, and it used to be refused here only
             # because it arrived bundled with the probes. Nothing about a shorter expert
             # is primary-only: every engine walks the same `for layer_idx in range(n_ae)`
@@ -8041,7 +8029,7 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
                 ok = self._vision_snr_check(images_hwc, vision_tokens)
             if not ok:
                 failed_gates.append("vision/connector")
-                print(f"  [WARN] vision/connector gate below floor -- continuing; inspect cos and rms above")
+                print("  [WARN] vision/connector gate below floor -- continuing; inspect cos and rms above")
                 if strict_gates:
                     raise SystemExit("vision/connector gate FAILED and --strict-gates is set")
 
@@ -8069,7 +8057,7 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
                     ok = self._prefix_snr_check()
                 if not ok:
                     failed_gates.append("prefix")
-                    print(f"  [WARN] prefix gate below floor -- continuing; the expert reads this KV, so judge the actions too")
+                    print("  [WARN] prefix gate below floor -- continuing; the expert reads this KV, so judge the actions too")
                     if strict_gates:
                         raise SystemExit("prefix gate FAILED and --strict-gates is set")
             except NotImplementedError:
@@ -8091,7 +8079,7 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
                     ok = self._expert_step_snr_check()
                 if not ok:
                     failed_gates.append("denoise")
-                    print(f"  [WARN] denoise gate below floor -- continuing; this is the expert alone, prefix error is excluded")
+                    print("  [WARN] denoise gate below floor -- continuing; this is the expert alone, prefix error is excluded")
                     if strict_gates:
                         raise SystemExit("denoise gate FAILED and --strict-gates is set")
             except NotImplementedError:
@@ -8456,7 +8444,7 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
         # host tensors that were supposed to be written there. bf16 round-trips
         # losslessly, so anything below ~infinite SNR here is a staging/store bug, not
         # precision.
-        print(f"\n=== OPERAND CHECK (what actually landed in DRAM) ===")
+        print("\n=== OPERAND CHECK (what actually landed in DRAM) ===")
         C, P = V["num_channels"], V["patch_size"]
         hw_A = self._read_bf16(self.VIS_PIXEL_IN_DRAM, (S, C * P * P), label="A_staged")
         host_A = x0.to(torch.bfloat16).float()
@@ -8505,8 +8493,8 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
                   f"absmax={float(a.abs().max()):8.3f}/{float(b.abs().max()):8.3f}{flag}")
         if first_bad:
             print(f"\n  FIRST DIVERGENCE AT: {first_bad}")
-            print(f"  everything before it matched, so the defect is in that op's emission")
-            print(f"  (operands, addresses, or the kernel itself) -- not upstream.")
+            print("  everything before it matched, so the defect is in that op's emission")
+            print("  (operands, addresses, or the kernel itself) -- not upstream.")
         else:
             print("\n  every op within tolerance -- layer 0 is clean; re-run with a")
             print("  deeper --vis-layers to find where it starts.")
@@ -8736,8 +8724,8 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
             print(f"    ANOMALY at L{worst_i}: that layer loses far more than the others "
                   f"-- inspect it specifically, this is not uniform drift")
         else:
-            print(f"    decay is roughly uniform -- consistent with per-layer numerical "
-                  f"drift rather than one broken layer")
+            print("    decay is roughly uniform -- consistent with per-layer numerical "
+                  "drift rather than one broken layer")
         # HW rms drifts ABOVE the oracle as depth grows (L31: 2.34 vs 1.87). A one-sided
         # magnitude growth is the signature of accumulation error, not of a permutation
         # or an addressing bug, which preserve magnitude.
@@ -8809,8 +8797,8 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
             print(f"  {nm:14s} pad |max|={mx:.3e}  {tag}")
         if worst >= 1e-30:
             print(f"  PAD LANES DIRTY (max {worst:.3e}). The expert RMSNorm folds")
-            print(f"  sqrt(480/512) into gamma on the assumption these are zero; nonzero")
-            print(f"  lanes enter the mean-square and every expert norm is mis-scaled.")
+            print("  sqrt(480/512) into gamma on the assumption these are zero; nonzero")
+            print("  lanes enter the mean-square and every expert norm is mis-scaled.")
 
         # ---- host reference, layer tgt, longhand ---------------------------------
         hw_embed = self._read_bf16(self.AE_P_EMBED_DRAM, (M, HP), label="p_embed")
@@ -10208,7 +10196,6 @@ def _upstream_prefix_gate(ue, images, token_ids, text_mask, hidden, kv):
     The KV cache matters more than the hidden state: the hidden state is thrown away,
     while the cache is the action expert's ONLY view of the observation.
     """
-    import math as _m
     up = _upstream_cached()
     vwe = up.model.vlm_with_expert
     m = torch.as_tensor(text_mask).reshape(-1).bool()
@@ -11377,10 +11364,10 @@ def main():
               f"(identical rows would mean the schedule collapsed)")
         if not (padz and inrange and distinct):
             raise SystemExit("TIME TABLE INVARIANT VIOLATED -- fix before the expert")
-        print(f"  NOTE only the RAW SINUSOID is precomputable. pi05 folded the whole")
-        print(f"  sincos->MLP->silu chain into its table because its cond vector is")
-        print(f"  input-independent; ours feeds action_time_mlp_in alongside")
-        print(f"  action_in_proj(x_t), which changes every Euler step.")
+        print("  NOTE only the RAW SINUSOID is precomputable. pi05 folded the whole")
+        print("  sincos->MLP->silu chain into its table because its cond vector is")
+        print("  input-independent; ours feeds action_time_mlp_in alongside")
+        print("  action_in_proj(x_t), which changes every Euler step.")
 
         if args.stage == "prefix":
             # FORCED STOP. Everything past here -- the suffix embed, the action expert's

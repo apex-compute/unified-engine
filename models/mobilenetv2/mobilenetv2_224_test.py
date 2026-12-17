@@ -32,7 +32,6 @@ that directory is added to sys.path.
 
 import builtins
 import json
-import math
 import os
 import sys
 import warnings
@@ -47,7 +46,6 @@ import torch
 from PIL import Image
 from transformers import AutoModelForImageClassification
 from huggingface_hub import snapshot_download
-import time
 
 _original_print = builtins.print
 _SILENT_MODE = False
@@ -64,10 +62,7 @@ import ue_sram
 sys.path.insert(0, SCRIPT_DIR)
 from mbv2_multi_engine import RowShardMixin, resolve_engines
 from user_dma_core import (
-    DMA_DEVICE_H2C, DMA_DEVICE_C2H, DRAM_INSTRUCTION_ADDR, TYPE,
-    UE_VECTOR_SIZE, URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS,
-    set_dma_device, UnifiedEngine,
-    UE_MODE, URAM_SECTION, URAM_WRITE_SRC, BROADCAST_MODE, LALU_MODE,
+    DMA_DEVICE_H2C, DMA_DEVICE_C2H, DRAM_INSTRUCTION_ADDR, set_dma_device, UnifiedEngine,
 )
 
 _BPE = 2  # bf16 bytes per element
@@ -229,7 +224,6 @@ def _install_flop_meter(ue, shared: dict | None = None) -> dict:
 
 def dram_zero_fill(ue: UnifiedEngine, DRAM_ADDR: int, num_elements: int) -> None:
     """Fill a DRAM region with zeros using SRAM as staging buffer."""
-    from user_dma_core import URAM_SECTION, URAM_START_ADDR
     chunk_elems = min(ue_sram.near_full_elements(), num_elements)
     zeros = torch.zeros(chunk_elems, dtype=torch.bfloat16)
     zeros_dram = ue.get_params_dram_addr()

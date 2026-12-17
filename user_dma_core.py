@@ -8165,7 +8165,7 @@ class UnifiedEngine:
                                                         element_size=m_take)
 
         # No FLOPS for this operation
-    
+
     def bf16_transpose_core_dynamic(self, M: int, N: int,
                                     INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
                                     IDENTITY_DRAM_ADDR: int = None,
@@ -12293,7 +12293,7 @@ class UnifiedEngine:
         for ptr in reversed(ptr_ws):
             self.release_inst_ptr(ptr)
         self.release_inst_ptr(ptr_r)
-            
+
     def start_capture(self):
         """Start capturing instructions instead of executing them"""
         self._inst_id = 0

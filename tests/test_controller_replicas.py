@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import user_dma_core as core
-from models.controller_replicas import ControllerReplicas, free_controller_windows
+from models.controller_replicas import ControllerReplicas
 
 _saved_print = builtins.print
 try:

@@ -16,7 +16,6 @@ import fcntl
 import hashlib
 import importlib.util
 import json
-import math
 import os
 import sys
 import threading
@@ -157,6 +156,7 @@ _state_mod = _load_sibling(
 WindowedLayout = _layout_mod.WindowedLayout
 FlatLayout = _layout_mod.FlatLayout
 OMNI_WINDOW_BYTES = _layout_mod.OMNI_WINDOW_BYTES
+OMNI_ISA_GUARD_BYTES = _layout_mod.OMNI_ISA_GUARD_BYTES
 FPGA_SPEECH_CONTEXT_SIZE = _layout_mod.FPGA_SPEECH_CONTEXT_SIZE
 
 Qwen25OmniLMMixin = _lm_mod.Qwen25OmniLMMixin
@@ -3740,7 +3740,7 @@ def _synthesize_speech_fpga(ue, args, cfg: dict, prompt_tokens: list[int]) -> di
     lets the two stages reuse their shared tensor/weight pool safely.
     """
     import torch as _torch
-    from transformers import Qwen2_5OmniConfig, Qwen2_5OmniToken2WavModel
+    from transformers import Qwen2_5OmniConfig
 
     steps = ue._speech_steps or []
     if not steps or steps[0][0] != prompt_tokens[-1]:

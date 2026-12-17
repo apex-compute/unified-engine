@@ -81,7 +81,6 @@ import argparse
 import math
 import os
 import sys
-import time
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(SCRIPT_DIR)))
@@ -91,16 +90,8 @@ import torch
 import torch.nn.functional as F
 
 from user_dma_core import (
-    DMA_DEVICE_C2H,
-    DMA_DEVICE_H2C,
-    DRAM_ACTIVATION_ADDR,
-    DRAM_INSTRUCTION_ADDR,
-    INSTRUCTION_SIZE_BYTES,
-    LALU_MODE,
-    TYPE,
     UE_MODE,
     UE_VECTOR_SIZE,
-    URAM_SECTION,
     calculate_snr,
     set_dma_device,
     ue_35bit_addr_shifter,
@@ -113,7 +104,6 @@ from user_dma_core import (
 from user_hw_test import (
     record_test,
     write_test_summary,
-    _round_up_vec,
 )
 
 

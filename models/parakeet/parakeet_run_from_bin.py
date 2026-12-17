@@ -4,7 +4,6 @@ import json
 import math
 import os
 import builtins
-import struct
 import sys
 import time
 import threading
@@ -12,7 +11,6 @@ import threading
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))
 
-import numpy as np
 import torch
 
 # Silent mode: suppress internal prints during inference
@@ -28,9 +26,9 @@ builtins.print = quiet_print
 
 import user_dma_core
 from user_dma_core import (
-    DMA_DEVICE_H2C, DMA_DEVICE_C2H, DRAM_INSTRUCTION_ADDR, TYPE, UE_VECTOR_SIZE,
-    URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS, UnifiedEngine, set_dma_device,
-    UE_MODE, BROADCAST_MODE, LALU_MODE, MEMCPY_TYPE, URAM_SECTION, UE_ARGMAX_INDEX,
+    DMA_DEVICE_H2C, DMA_DEVICE_C2H, UE_VECTOR_SIZE,
+    UnifiedEngine, set_dma_device,
+    UE_ARGMAX_INDEX,
     ue_35bit_addr_shifter
 )
 
@@ -191,7 +189,7 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
             z = torch.zeros(chunk_elems, dtype=torch.bfloat16)
             self.dma_to_accelerator_memory(self._tensor_dram_base + offset * 2, z)
             offset += chunk_elems
-        print(f"  Tensor DRAM zeroed.")
+        print("  Tensor DRAM zeroed.")
 
         bpe = self.bytes_per_element
         D, FF, H = self.d_model, self.ff_dim, self.pred_hidden
@@ -550,7 +548,7 @@ def main():
 
     params_loaded = engine.load_params(L_pad)
     if not params_loaded:
-        _original_print(f"Missing bin file (run parakeet_test.py first to compile):")
+        _original_print("Missing bin file (run parakeet_test.py first to compile):")
         _original_print(f"  {os.path.join(BIN_DIR, 'params.bin')} (L_pad={L_pad} mismatch or missing)")
         return
 
@@ -573,7 +571,7 @@ def main():
 
     loaded = engine.load_programs(L_pad)
     if not loaded:
-        _original_print(f"Missing bin file (run parakeet_test.py first to compile):")
+        _original_print("Missing bin file (run parakeet_test.py first to compile):")
         _original_print(f"  {os.path.join(BIN_DIR, 'programs.bin')} (L_pad={L_pad} mismatch or missing)")
         return
 
@@ -640,7 +638,7 @@ def main():
     hw_text = sp.DecodeIds([t for t in hw_tokens if 0 <= t < vocab_sz])
 
     _original_print(f"\n  >>> {hw_text}")
-    _original_print(f"\n  Timing:")
+    _original_print("\n  Timing:")
     _original_print(f"    Subsampling:         {t_sub_done - t_start:.3f}s")
     _original_print(f"    Encoder (24 layers): {t_enc_done - t_sub_done:.3f}s")
     _original_print(f"    Decoder:             {t_dec_done - t_enc_done:.3f}s")

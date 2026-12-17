@@ -19,15 +19,13 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from user_dma_core import (
-    DMA_DEVICE_H2C, TYPE, UE_VECTOR_SIZE, UE_MODE,
-    URAM_NEAR_FULL_SIZE, URAM_SECTION, URAM_START_ADDR,
+    DMA_DEVICE_H2C, TYPE, UE_VECTOR_SIZE, URAM_NEAR_FULL_SIZE, URAM_SECTION, URAM_START_ADDR,
     tensor_from_le_bytes, tensor_le_bytes,
 )
 from audio_primitives import (
     silu_core_dram as _aud_silu,
     glu_core_dram as _aud_glu,
     half_step_residual_core_dram as _aud_half_step,
-    depthwise_conv1d_core_dram as _aud_depthwise_conv1d,
     copy_dram_to_dram_chunked as _aud_copy_chunked,
     eltwise_add_core_dram as _aud_eltwise_add,
 )

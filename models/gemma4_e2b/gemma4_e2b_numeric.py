@@ -32,11 +32,11 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)                                   # gemma4_e2b_test / _numeric
 sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))  # user_dma_core (repo root)
 
-import user_dma_core
 import torch
 import torch.nn as nn
 from PIL import Image
 from transformers import AutoProcessor
+import user_dma_core
 from user_dma_core import calculate_snr
 import gemma4_e2b_test as g4r
 import quant_lib

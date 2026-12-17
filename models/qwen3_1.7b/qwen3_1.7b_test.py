@@ -41,7 +41,6 @@ Usage:
 """
 
 import json
-import math
 import os
 import sys
 
@@ -56,7 +55,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))
 
 import user_dma_core
-from user_dma_core import DMA_DEVICE_H2C, TYPE, UE_FMAX_CONTEXT_SIZE, UE_MODE, UE_VECTOR_SIZE, SCALE_BRAM_ELEMENTS, INSTRUCTION_SIZE_BYTES, set_dma_device, ue_35bit_addr_shifter
+from user_dma_core import DMA_DEVICE_H2C, TYPE, UE_MODE, UE_VECTOR_SIZE, SCALE_BRAM_ELEMENTS, set_dma_device, ue_35bit_addr_shifter
 from user_dma_core import UnifiedEngine
 from ue_sram import sram
 from multi_engine_decode import reset_engine_queues
@@ -2254,7 +2253,7 @@ def main():
     else:
         print("Pure greedy (on-FPGA penalty disabled).")
 
-    print(f"\n--- Compiling unified instruction bin (1 prefill + 1 decoder, dynamic PBI) ---")
+    print("\n--- Compiling unified instruction bin (1 prefill + 1 decoder, dynamic PBI) ---")
     timer = time.perf_counter()
     inst_meta = ue.compile_instructions(run_from_bin=args.run_from_bin, seq_len=len(prefill_seq) - 1)
     print(f"  compile_instructions done in {time.perf_counter() - timer:.2f}s")
@@ -2287,7 +2286,7 @@ def main():
     latency_prefill = time.perf_counter() - timer
     print(f"Prefill execute done in {latency_prefill:.2f} seconds, start decoding...\n")
 
-    print(f"\n--- Starting decoder ---")
+    print("\n--- Starting decoder ---")
     timer = time.perf_counter()
     token_cnt_decoded = ue.run_decoder(decoder_program_addr, preamble_addr,
                                        token_id=prefill_seq[-1],

@@ -75,7 +75,6 @@ import user_dma_core
 import ue_sram
 from user_dma_core import (
     DMA_DEVICE_H2C, DMA_DEVICE_C2H, DRAM_INSTRUCTION_ADDR,
-    UE_VECTOR_SIZE, URAM_NEAR_FULL_ELEMENTS,
     set_dma_device, UnifiedEngine, UE_MODE,
 )
 

@@ -18,7 +18,6 @@ Usage (needs the pi05 env: jax 0.5.3 + CUDA, and openpi on PYTHONPATH):
 """
 
 import argparse
-import os
 import pathlib
 import sys
 

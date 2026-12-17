@@ -27,7 +27,6 @@ import time
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 _original_print = builtins.print
 builtins.print = lambda *a, **k: None  # silence all compile/init noise; use _original_print for real output
@@ -38,14 +37,12 @@ sys.path.insert(0, SCRIPT_DIR)
 
 import user_dma_core
 from user_dma_core import (
-    DMA_DEVICE_H2C, DMA_DEVICE_C2H, DRAM_INSTRUCTION_ADDR,
-    UE_VECTOR_SIZE, URAM_NEAR_FULL_ELEMENTS, UE_FMAX_CONTEXT_SIZE,
+    DMA_DEVICE_H2C, DMA_DEVICE_C2H, UE_VECTOR_SIZE, URAM_NEAR_FULL_ELEMENTS, UE_FMAX_CONTEXT_SIZE,
     set_dma_device, UnifiedEngine, calculate_snr,
     INSTRUCTION_SIZE_BYTES, ue_35bit_addr_shifter,
 )
 import warnings as _warnings
 _warnings.filterwarnings("ignore")
-import torch.nn as _nn
 
 from nn_lib import flash_attention_batched_pbi
 from multi_engine_shard import MultiEngineScheduler, PrivateArena, model_multicore_layout
@@ -2387,7 +2384,6 @@ class MobileSAM_UE(UnifiedEngine):
         self.decoder_hw_us_log = getattr(self, "decoder_hw_us_log", []) + [self.last_decoder_hw_us]
         _stop_timer = True
         _timer.join()
-        import sys as _sys
         _original_print(f"\r  Executing decoder: {time.perf_counter() - _t0:.1f}s")
         masks = self.dma_from_accelerator_memory(self.MASK_OUT, (4, 256 * 256)).float().reshape(4, 256, 256)
         iou   = self.dma_from_accelerator_memory(self.IOU_OUT, (64,)).float()[:4]
@@ -2434,7 +2430,6 @@ class MobileSAM_UE(UnifiedEngine):
         self.decoder_hw_us_log = getattr(self, "decoder_hw_us_log", []) + [self.last_decoder_hw_us]
         _stop_timer = True
         _timer.join()
-        import sys as _sys
         _original_print(f"\r  Executing decoder: {time.perf_counter() - _t0:.1f}s")
 
         # Read masks: (4, 65536) → (4, 256, 256)

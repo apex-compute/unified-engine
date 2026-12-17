@@ -367,7 +367,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
         self._rope_global_layers = set(model["rope_global_layers"])
         self._end_of_turn_token_id = model["end_of_turn_token_id"]
         self._gamma_bin_offset = self._cfg["special"]["rms_norm"]["gamma_offset"]
-        self.prefill_seq = None 
+        self.prefill_seq = None
 
         self._weights_bin_rel = "gemma3_if8_bin/full_model_weights.bin" if local_weights else paths["weights_bin"]
         self.weight_init()
@@ -1596,7 +1596,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
             "size_bytes": prefill_program_size,
             "flops": total_flops,
         }
-        
+
     def _compile_decoder_programs_folded(self, layer_size: int = 26, profile: bool = False) -> dict:
         """Dynamic decoder: compile ONE decoder layer body and hardware-loop it ``layer_size``
         times, the decode-side mirror of the folded prefill in :meth:`_compile_prefill_program`.

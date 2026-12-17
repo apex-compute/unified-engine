@@ -45,7 +45,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))
 
 import user_dma_core
 from user_dma_core import (
-    DMA_DEVICE_H2C, DMA_DEVICE_C2H, UE_FMAX_CONTEXT_SIZE, UE_VECTOR_SIZE,
+    DMA_DEVICE_H2C, UE_FMAX_CONTEXT_SIZE, UE_VECTOR_SIZE,
     set_dma_device, ue_35bit_addr_shifter,
 )
 from user_dma_core import UnifiedEngine
