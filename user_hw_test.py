@@ -12438,6 +12438,9 @@ def llama32_1b_if8_inference_test() -> None:
 
 
 if __name__ == "__main__":
+    # Model checkpoints and weight bins come from the host's ~/model_cache.
+    from model_cache import link_model_cache
+    link_model_cache(os.path.join(os.path.dirname(os.path.abspath(__file__)), "models"))
     if args.dua_list:
         _list_cases()
         sys.exit(0)

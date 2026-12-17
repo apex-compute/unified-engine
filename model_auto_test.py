@@ -1874,6 +1874,10 @@ def main():
                          "--cycle. Forwarded to model scripts that accept --device only when "
                          "explicitly provided.")
     args = ap.parse_args()
+    # Model checkpoints and weight bins come from the host's ~/model_cache
+    # (model_cache.py): symlinked into models/<m>/<X>_bin before any model runs.
+    from model_cache import link_model_cache
+    link_model_cache(os.path.join(SCRIPT_DIR, "models"))
 
     # --dev also selects the device the harness itself resets and poisons.
     DMA_DEV = args.dev
