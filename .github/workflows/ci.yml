@@ -33,11 +33,11 @@ on:
         type: string
         default: ""
       board:
-        description: "kintex7 (p620), alveo_u50 (p2 xdma0, over SSH) or both (the nightly)"
+        description: "kintex7 (p620), alveo_u50 (p2 xdma0, over SSH) or both (the default, and the nightly)"
         required: false
         type: choice
         options: [kintex7, alveo_u50, both]
-        default: kintex7
+        default: both
       engines:
         description: "Model round engine count: max (every core the board reports) or 1..8; above the board's cores is an error. user_hw_test.py is not affected"
         required: false
@@ -97,11 +97,14 @@ jobs:
           git clean -ffdx -e models
 
       - name: Resolve run config
-        # One set of run_ci.sh args for both boards. push / pull_request carry no
-        # inputs: kintex7, every core, the branch's default model subset.
+        # run_ci.sh args per board. push / pull_request carry no inputs: both boards,
+        # every core, the branch's default model subset. The Alveo U50 leg takes the
+        # same args, except for the default subset: there it runs the 8-engine models
+        # the kintex7 cannot (yolo26n, yolo26s and one Qwen2.5-Omni case), so a U50
+        # problem shows on the push instead of in the nightly.
         id: cfg
         env:
-          IN_BOARD: ${{ inputs.board || 'kintex7' }}
+          IN_BOARD: ${{ inputs.board || 'both' }}
           IN_ENGINES: ${{ inputs.engines || 'max' }}
           IN_MODELS: ${{ inputs.models }}
           IN_FULL: ${{ inputs.full_run }}
@@ -153,18 +156,30 @@ jobs:
             # run-from-bin Vette case replays the image the first case just compiled.
             ARGS+=(--only pi05 gemma4_e2b gemma4_e2b_run_from_bin)
             SCOPE="pi05 + gemma4_e2b + gemma4_e2b_run_from_bin"
+            # The U50 leg (8 engines): the models the kintex7 skips for size.
+            U50_ARGS=(--engines "$IN_ENGINES")
+            [[ "$IN_PI05_FIRST" == "true" ]] && U50_ARGS+=(--pi05-first)
+            U50_ARGS+=(--only yolo26n yolo26s qwen2.5_omni_7b)
+            U50_SCOPE="yolo26n + yolo26s + qwen2.5_omni_7b"
           fi
+          [[ -v U50_ARGS ]] || { U50_ARGS=("${ARGS[@]}"); U50_SCOPE="$SCOPE"; }
 
           KINTEX7=false; ALVEO=false
           [[ "$IN_BOARD" != alveo_u50 ]] && KINTEX7=true
           [[ "$IN_BOARD" != kintex7 ]] && ALVEO=true
           echo "[ci] board=$IN_BOARD engines=$IN_ENGINES scope: $SCOPE"
           echo "[ci] ./ci/run_ci.sh ${ARGS[*]}"
+          echo "[ci] Alveo U50 leg: ./ci/run_ci.sh ${U50_ARGS[*]}"
           {
             echo "kintex7=$KINTEX7"
             echo "alveo_u50=$ALVEO"
             echo "args=${ARGS[*]}"
-            echo "scope=$SCOPE (board $IN_BOARD, engines $IN_ENGINES)"
+            echo "args_u50=${U50_ARGS[*]}"
+            if [[ "$U50_SCOPE" == "$SCOPE" ]]; then
+              echo "scope=$SCOPE (board $IN_BOARD, engines $IN_ENGINES)"
+            else
+              echo "scope=kintex7: $SCOPE; Alveo U50: $U50_SCOPE (board $IN_BOARD, engines $IN_ENGINES)"
+            fi
           } >> "$GITHUB_OUTPUT"
 
       - name: Start the Alveo U50 leg on p2
@@ -179,7 +194,7 @@ jobs:
           # is in this repo; the UE_ALVEO_SSH variable overrides it.
           P2_SSH: ${{ vars.UE_ALVEO_SSH || 'ue-p2' }}
           # Validated tokens (Resolve run config), so the remote shell may split them.
-          RUN_ARGS: ${{ steps.cfg.outputs.args }}
+          RUN_ARGS: ${{ steps.cfg.outputs.args_u50 }}
         run: |
           mkdir -p alveo_u50
           if ! ssh -o BatchMode=yes -o ConnectTimeout=15 "$P2_SSH" true; then
