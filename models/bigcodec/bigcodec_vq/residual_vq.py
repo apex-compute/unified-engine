@@ -1,4 +1,3 @@
-import math
 import torch
 from torch import nn
 from .factorized_vector_quantize import FactorizedVectorQuantize
@@ -24,12 +23,12 @@ class ResidualVQ(nn.Module):
 
         all_losses = []
         all_indices = []
-        
-        for idx, layer in enumerate(self.layers):
+
+        for _idx, layer in enumerate(self.layers):
             quantized, indices, loss = layer(residual)
-            
+
             residual = residual - quantized
-            
+
             quantized_out = quantized_out + quantized
 
             loss = loss.mean()
@@ -47,7 +46,7 @@ class ResidualVQ(nn.Module):
             quantized_out = quantized_out + quantized
         return quantized_out
     def get_emb(self):
-        embs = [] 
-        for idx, layer in enumerate(self.layers):
+        embs = []
+        for _idx, layer in enumerate(self.layers):
             embs.append(layer.get_emb())
         return embs

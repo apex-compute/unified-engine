@@ -77,6 +77,8 @@ import user_dma_core
 from user_dma_core import DRAM_INSTRUCTION_ADDR, TYPE, UE_MODE, UE_VECTOR_SIZE, UnifiedEngine
 from multi_engine_shard import MultiEngineScheduler, PrivateArena, model_multicore_layout
 from nn_lib import eltwise_add_core_dram, layer_norm_core_dram_post_add
+import nn_lib
+from ue_sram import bank_bytes, bank_elements
 from nn_lib import (strassen_if4_slab_cells, strassen_levels, strassen_matmul_core_dram, strassen_online_items,
                     strassen_online_sum_count, strassen_online_sums_core, strassen_online_tree, strassen_scratch_elements,
                     strassen_weight_tree)
@@ -85,12 +87,17 @@ from alpamayo2_edge_cpu_reference import (  # host oracle + weight loading; no h
     AIP, EXP, LM, PROJ, STAT_KEYS, VIS, Alpamayo2EdgeRef, KVCache, cos_sim, resolve_model_dir, snr_db, synthetic_inputs,
 )
 
-with open(os.path.join(_HERE, "alpamayo2_edge_config.json")) as _f:
+# A2E_CONFIG: a variant of this model (models/apex-alpamini) runs this file's emitters on its own config.
+with open(os.environ.get("A2E_CONFIG") or os.path.join(_HERE, "alpamayo2_edge_config.json")) as _f:
     CFG = json.load(_f)
 
 V = CFG["vision"]
 VH, VN, VD, VDP = V["hidden_size"], V["num_heads"], V["head_dim"], V["head_dim_padded"]
 VI, VIP, VDEPTH, PATCH_DIM = V["intermediate_size"], V["intermediate_size_padded"], V["num_layers"], V["patch_dim"]
+# o_proj's input width: a matmul needs K in whole 64-lane blocks. 16 heads x 72 = 1152 already is;
+# a tower pruned to 12 heads (864) pads to 896 with zero weight columns over lanes nothing writes
+# (the same trick as the MLP's 4304 -> 4352).
+VOW = -(-VN * VD // 64) * 64
 C = CFG["connector"]
 PJ_IN, PJ_HID, PJ_OUT, MERGE2 = C["input_size"], C["hidden_size"], C["output_size"], C["pixel_shuffle_scale_factor"] ** 2
 T, X = CFG["lm"], CFG["action_expert"]
@@ -99,6 +106,27 @@ LH, LML, QH, KVH, HD, LI, VOCAB = (T["hidden_size"], T["num_layers"], T["num_hea
 LQW, KVW = QH * HD, KVH * HD            # 2048 query lanes, 1024 key / value lanes (LM and expert alike)
 EH, EI, NWAY = X["hidden_size"], X["intermediate_size"], X["num_action_tokens"]
 BPE = 2
+
+
+def _pj_k_parts():
+    """Input-column (K) parts of the projector fc2 (K = 11520): 1 on a full bank (the
+    kernel takes K <= 16320); on half / quarter depth the kernel takes K <= 8192, so fc2
+    runs as K-slices, each a matmat_mul_core, add-reduced (the vision MLP's `parts`).
+    The count follows the live strip capacity: K/64 <= ue_dot_z_rows() / min strip."""
+    z = user_dma_core.ue_dot_z_rows()
+    strip = 8 if user_dma_core.URAM_ROWS <= user_dma_core.engine_config.URAM_HW_ROWS // 4 else 16
+    p = 1
+    while (PJ_HID // p) // UE_VECTOR_SIZE > z // strip or PJ_HID % (p * UE_VECTOR_SIZE):
+        p += 1
+    return p
+
+
+def _fit_rows(cap, row_elems):
+    """Rows of `row_elems` elements per SRAM bounce: the full-depth `cap`, fewer when the
+    live (half / quarter) activation bank cannot hold cap rows. Read at emit time."""
+    return max(1, min(cap, bank_elements() // row_elems))
+
+
 SEQ_ALIGN = 128            # flash score rows want a 128-element pitch (LocateAnything MoonViT)
 MASK_VALUE = -1e38         # proven flash-bias mask value
 
@@ -187,7 +215,7 @@ def _pad_seq(n):
 ATTN = ("scale", "score", "pv")     # what "attn" stands for
 # The vision MLP runs as VMLP fc1 / fc2 pairs over a quarter of the hidden lanes each: a matmul
 # with a wide input loses throughput (--probe, one fc2 of 720 rows: K 4352 88% of peak, 4 x 1088 95%).
-VMLP = 4
+VMLP = next(p for p in (4, 5, 6, 3, 2, 1) if VIP % (p * 64) == 0)       # 4352 -> 4 x 1088; 3200 -> 5 x 640
 
 
 class Eng:
@@ -442,8 +470,8 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
 
         # Strassen layers: the 7 weight combinations replace the plain weight unless some image has a
         # row count the level cannot split (those rows then run the plain matmul).
-        Lv = {"o": st_level(VN * VD, VH) if "v.o" in ST_OPS else 0, "fc2": st_level(VIP, VH) if "v.fc2" in ST_OPS else 0}
-        self.v_st = [(max(gh * gw for gh, gw in shapes), K, VH, Lv[op]) for op, K in (("o", VN * VD), ("fc2", VIP)) if Lv[op]]
+        Lv = {"o": st_level(VOW, VH) if "v.o" in ST_OPS else 0, "fc2": st_level(VIP, VH) if "v.fc2" in ST_OPS else 0}
+        self.v_st = [(max(gh * gw for gh, gw in shapes), K, VH, Lv[op]) for op, K in (("o", VOW), ("fc2", VIP)) if Lv[op]]
         self.pj_level = st_level(PJ_HID, PJ_OUT) if "pj.fc2" in ST_OPS else 0
         if self.pj_level:                           # the projector shares the vision scratch (one "SV" set per engine)
             self.v_st.append((PJ_ST_ROWS, PJ_HID, PJ_OUT, self.pj_level))
@@ -460,6 +488,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
             # V has no bias on the device: softmax rows sum to 1, so P.(V + b_v) = P.V + b_v, and
             # b_v goes through o_proj as a constant -> part of the o_proj bias.
             o_b = w[a + "out_proj.bias"] + w[a + "out_proj.weight"] @ w[a + "v_proj.bias"]
+            w_o = cols(w[a + "out_proj.weight"], VOW)
             Lo, Lf = (Lv["o"], Lv["fc2"]) if st_on(li) else (0, 0)
             parts = 1 if Lf else VMLP                   # Strassen takes fc2 whole
             self.vw["layers"].append({
@@ -467,19 +496,27 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
                 "q": st(w[a + "q_proj.weight"] * q_scale), "q_b": st(w[a + "q_proj.bias"] * q_scale),
                 "k": st(w[a + "k_proj.weight"]), "k_b": st(w[a + "k_proj.bias"]),
                 "v": st(w[a + "v_proj.weight"]),
-                "o": st(w[a + "out_proj.weight"]) if plain("o") or not Lo else None, "o_b": st(o_b),
-                "st_o": self._st_node(w[a + "out_proj.weight"], o_b, Lo, "SV"),
+                "o": st(w_o) if plain("o") or not Lo else None, "o_b": st(o_b),
+                "st_o": self._st_node(w_o, o_b, Lo, "SV"),
                 "st_fc2": self._st_node(cols(w[p + "mlp.fc2.weight"], VIP), w[p + "mlp.fc2.bias"], Lf, "SV"),
                 "ln2_w": st(w[p + "layer_norm2.weight"]), "ln2_b": st(w[p + "layer_norm2.bias"]),
                 "fc1": st(rows(w[p + "mlp.fc1.weight"], VIP)), "fc1_b": st(rows(w[p + "mlp.fc1.bias"], VIP)),
                 "fc2": split(cols(w[p + "mlp.fc2.weight"], VIP), parts) if plain("fc2") or not Lf else None, "fc2_b": st(w[p + "mlp.fc2.bias"]),
                 "mlp_parts": parts,
             })
+            if p + "adapter.adapter_down.weight" in w:      # a parallel adapter on the block (alpamini): see _encoder_steps
+                d = p + "adapter.adapter_"
+                assert w[d + "down.weight"].shape[0] % UE_VECTOR_SIZE == 0, "adapter rank must be whole 64-lane blocks"
+                self.vw["layers"][-1]["ad"] = {
+                    "rank": w[d + "down.weight"].shape[0],
+                    "ln_w": st(w[d + "norm.weight"]), "ln_b": st(w[d + "norm.bias"]),
+                    "down": st(w[d + "down.weight"]), "down_b": st(w[d + "down.bias"]),
+                    "up": st(w[d + "up.weight"]), "up_b": st(w[d + "up.bias"])}
         # Learned 16x16 position grid, resized per shape on the host (a constant of the shape).
         for gh, gw in shapes:
             pos = ref.vision_pos_embed(torch.tensor([[1, gh, gw]])).float().cpu()
             self.vw["pos"][(gh, gw)] = st(rows(pos, _pad_seq(gh * gw)))
-        note = "".join(f", Strassen level {L} on {'o_proj' if K == VN * VD else 'fc2' if K == VIP else 'projector fc2'}" for _, K, _, L in self.v_st)
+        note = "".join(f", Strassen level {L} on {'o_proj' if K == VOW else 'fc2' if K == VIP else 'projector fc2'}" for _, K, _, L in self.v_st)
         print(f"vision weights stored (bf16{note}): params DRAM {self.get_params_dram_usage() / 2**20:.0f} MB")
 
     # ---------------------------------------------------------------- vision: tensors
@@ -508,7 +545,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
         for name in ("Q", "K", "Q_HM", "K_HM"):
             self._palloc(name, NM * VN * VDP)
         self._palloc("VV_T", VN * VD * NM)              # V^T of every head: [VN*72, N], head h = rows [72h, 72h + 72)
-        self._palloc("ATTN", NM * VN * VD)
+        self._palloc("ATTN", NM * VOW)                  # [N, VOW]: lanes past VN*72 stay zero
         self._palloc("ATTN_SCRATCH", NM * NM + NM * VDP)
         self._st_scratch("SV", self.v_st)
         self.mask = {}
@@ -552,13 +589,16 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
     @staticmethod
     def _transpose_10(ue, src, dst, d0, d1, last):
         """[d0, d1, last] -> [d1, d0, last] by strided gather (strided scatter is wrong on device)."""
+        step = _fit_rows(d0, last)                    # d0 (one bounce) unless the live bank is smaller
         for i1 in range(d1):
-            ue.accelerator_memory_to_sram(
-                accelerator_dram_address=src + i1 * last * BPE, sram_address=0x00000,
-                element_size=d0 * last, stride_bytes_per_chunk=last * BPE, stride_jump_bytes=d1 * last * BPE)
-            ue.sram_to_accelerator_memory(
-                sram_address=0x00000, accelerator_dram_address=dst + i1 * d0 * last * BPE,
-                element_size=d0 * last)
+            for a in range(0, d0, step):
+                t = min(step, d0 - a)
+                ue.accelerator_memory_to_sram(
+                    accelerator_dram_address=src + (a * d1 + i1) * last * BPE, sram_address=0x00000,
+                    element_size=t * last, stride_bytes_per_chunk=last * BPE, stride_jump_bytes=d1 * last * BPE)
+                ue.sram_to_accelerator_memory(
+                    sram_address=0x00000, accelerator_dram_address=dst + (i1 * d0 + a) * last * BPE,
+                    element_size=t * last)
 
     def _attention_head(self, E, n, N, q, k, v_t, bias, out, out_row_stride):
         """One head: softmax(Q K^T / sqrt(128) + bias) V, v_t = its V^T [72, N]. Q.K^T contracts over the padded 128,
@@ -630,12 +670,12 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
                 last = h == VN - 1
                 add(f"{L}.attn_h{h}", lambda h=h: self._attention_head(
                     E, n, N, b["Q_HM"] + h * head_bytes, b["K_HM"] + h * head_bytes, b["VV_T"] + h * VD * N * BPE,
-                    self.mask[key], b["ATTN"] + h * VD * BPE, out_row_stride=VN * VD),
-                    b["ATTN"] if last else None, (n, VN * VD) if last else None)
-            o_mm = lambda rows, a, o, la=la: self._mm(E, rows, VN * VD, VH, a, la["o"], o, la["o_b"])
+                    self.mask[key], b["ATTN"] + h * VD * BPE, out_row_stride=VOW),
+                    b["ATTN"] if last else None, (n, VOW) if last else None)
+            o_mm = lambda rows, a, o, la=la: self._mm(E, rows, VOW, VH, a, la["o"], o, la["o_b"])
             fc2_mm = lambda rows, a, o, la=la: self._mm(E, rows, VIP, VH, a, la["fc2"][0], o, la["fc2_b"])
             if la["st_o"]:
-                o_mm = lambda rows, a, o, la=la, f=o_mm: self._st_rows(E, rows, VN * VD, VH, a, la["st_o"], o, f)
+                o_mm = lambda rows, a, o, la=la, f=o_mm: self._st_rows(E, rows, VOW, VH, a, la["st_o"], o, f)
             if la["st_fc2"]:
                 fc2_mm = lambda rows, a, o, la=la, f=fc2_mm: self._st_rows(E, rows, VIP, VH, a, la["st_fc2"], o, f)
             add(f"{L}.o_proj", lambda f=o_mm: f(n, b["ATTN"], b["O_PROJ"]), b["O_PROJ"], (n, VH))
@@ -664,8 +704,24 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
 
             add(f"{L}.fc1", fc1, b["MLP"], (n, KP))
             add(f"{L}.fc2", fc2, b["MLP_OUT"], (n, VH))
-            add(f"{L}.out", lambda h_out=h_out: eltwise_add_core_dram(
-                ue, size=n * VH, A_DRAM_ADDR=b["RESID"], B_DRAM_ADDR=b["MLP_OUT"], OUTPUT_DRAM_ADDR=h_out),
+            ad, tail = la.get("ad"), b["MLP_OUT"]
+            if ad:
+                # Parallel adapter: block output += up(gelu(down(LayerNorm(block input)))). The buffers
+                # are the ones the block is done with: NORM (norm, then the sum), MLP (the rank-wide
+                # hidden rows), O_PROJ (the adapter's output).
+                add(f"{L}.ad_norm", lambda h_in=h_in, ad=ad: ue.layer_norm_core_dram(
+                    M=n, N=VH, A_DRAM_ADDR=h_in, OUTPUT_DRAM_ADDR=b["NORM"],
+                    GAMMA_DRAM_ADDR=ad["ln_w"], BETA_DRAM_ADDR=ad["ln_b"]), b["NORM"], (n, VH))
+                add(f"{L}.ad_down", lambda ad=ad: self._mm(E, n, VH, ad["rank"], b["NORM"], ad["down"], b["MLP"],
+                                                         ad["down_b"], gelu=True), b["MLP"], (n, ad["rank"]))
+                add(f"{L}.ad_up", lambda ad=ad: self._mm(E, n, ad["rank"], VH, b["MLP"], ad["up"], b["O_PROJ"], ad["up_b"]),
+                    b["O_PROJ"], (n, VH))
+                add(f"{L}.ad_add", lambda: eltwise_add_core_dram(
+                    ue, size=n * VH, A_DRAM_ADDR=b["MLP_OUT"], B_DRAM_ADDR=b["O_PROJ"], OUTPUT_DRAM_ADDR=b["NORM"]),
+                    b["NORM"], (n, VH))
+                tail = b["NORM"]
+            add(f"{L}.out", lambda h_out=h_out, tail=tail: eltwise_add_core_dram(
+                ue, size=n * VH, A_DRAM_ADDR=b["RESID"], B_DRAM_ADDR=tail, OUTPUT_DRAM_ADDR=h_out),
                 h_out, (n, VH))
         final = b["IO_A"] if VDEPTH % 2 == 0 else b["IO_B"]
         add("post_norm", lambda: ue.layer_norm_core_dram(
@@ -685,6 +741,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
     def _emit_post(self, E, im, rows_per_chunk=128):
         """POST[:n] -> the image's rows of VIS_OUT (whole rows; 1152 lanes = 18 SRAM rows each)."""
         src, dst = self.pbuf[E.e]["POST"], self.buf["OUT"] + im["out_off"] * VH * BPE
+        rows_per_chunk = _fit_rows(rows_per_chunk, VH)
         for r0 in range(0, im["n"], rows_per_chunk):
             take = min(rows_per_chunk, im["n"] - r0)
             E.ue.accelerator_memory_to_sram(accelerator_dram_address=src + r0 * VH * BPE,
@@ -701,7 +758,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
             return "perm"
         if tail.startswith("attn"):
             return "attn"
-        return "elt" if tail == "out" else "mm"
+        return "elt" if tail in ("out", "ad_add") else "mm"
 
     def _emit_image(self, E, i, only=None):
         """only (profiling): emit just the ops of one kind -- "io" | "norm" | "mm" | "perm" | "attn" | "elt"."""
@@ -811,6 +868,209 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
         im = self.images[i]
         return self.dma_from_accelerator_memory(self.buf["OUT"] + im["out_off"] * VH * BPE, (im["n"], VH)).float()
 
+    # ---------------------------------------------------------------- vision: sharded (every image split across engines)
+    # Whole images per engine leave engines idle when one image dominates: with the frame cache at
+    # 10 Hz a plan's new frames are 1 front tele (768 rows) + 1 front wide + 4 small ones, and the
+    # tele frame alone set the round (13.3 s while the other engines finished in 1-2 s). The
+    # sharded stream treats the set's images as ONE row space (image k at rows [off_k, off_k + N_k),
+    # pad rows included) and runs the tower the way the prefill runs the LM, two rounds a layer:
+    #   A  row shard   equal 64-row slices: the previous layer's tail (o_proj, norm2, MLP, adapter,
+    #                  residual) + this layer's norm1 and q / k (token-major, shared SQ / SK) and the
+    #                  slice's V^T COLUMNS (shared SVVT, N-shard write with the image's row pitch)
+    #   B  query shard equal-cost query-row slices (cost ~ rows x the image's key count), all heads:
+    #                  gather the head's Q rows and K, scores + P.V -> shared SATTN rows
+    # then one more A (the last tail + post-norm -> the real rows of OUT) and one projector round
+    # (tokens split evenly). An engine only ever writes whole rows (SQ / SK / SATTN / OUT rows are
+    # whole 128-byte lines) or V^T column blocks of 64 elements at 64-element offsets, so no two
+    # engines share a DRAM line inside a round, and everything read across engines was written in
+    # an earlier round. The private IO buffers keep an engine's rows from one layer to the next.
+    SH_ROWS, SH_QROWS, SH_CHUNK = 64, 32, 640       # round A slice unit, round B block, rows per op call (Strassen holds 720)
+
+    def vision_shard_init(self):
+        """Shared and private buffers of the sharded stream, sized for every image at once."""
+        if "SQ" in self.buf:
+            return
+        R = sum(im["N"] for im in self.images)
+        for name, n in (("SQ", R * VN * VDP), ("SK", R * VN * VDP), ("SATTN", R * VOW), ("SVVT", VN * VD * R)):
+            self.buf[name] = self._alloc(n, zero=True)          # zero: the 64 pad lanes of a q / k slot stay 0
+        self.sh_rows_max = -(-R // (self.SH_ROWS * self.NE)) * self.SH_ROWS
+        for name in ("SIO_A", "SIO_B"):
+            self._palloc(name, self.sh_rows_max * VH)
+        assert self.get_tensor_dram_addr() <= self.tensor_limit
+        print(f"vision shard buffers: {4 * R * VN * VDP + 2 * R * VOW + 2 * VN * VD * R >> 20} MB shared, "
+              f"{2 * self.sh_rows_max * VH * BPE >> 20} MB per engine")
+
+    def plan_vision_shards(self, image_ids):
+        """image_ids -> the plan emit_vision_sharded runs: row space, row slices, query slices, projector ranges."""
+        ims = [self.images[i] for i in image_ids]
+        offs, g = [], 0
+        for im in ims:
+            offs.append(g)
+            g += im["N"]
+        R = g
+        rows = self._split(R, self.SH_ROWS)
+        # round B: query blocks of real rows, weighted by keys (+ a fixed per-row part), cut into NE runs
+        blocks = [(k, q0, min(self.SH_QROWS, im["n"] - q0)) for k, im in enumerate(ims) for q0 in range(0, im["n"], self.SH_QROWS)]
+        w = [qn * (ims[k]["N"] + 2 * VDP) for k, _, qn in blocks]
+        total, acc, attn = sum(w), 0.0, [[] for _ in range(self.NE)]
+        for (k, q0, qn), wt in zip(blocks, w):
+            e = min(self.NE - 1, int((acc + wt / 2) * self.NE / total))
+            acc += wt
+            items = attn[e]
+            if items and items[-1][0] == k and items[-1][2] == q0:
+                items[-1][2] = q0 + qn
+            else:
+                items.append([k, q0, q0 + qn])
+        loads = [sum((q1 - q0) * (ims[k]["N"] + 2 * VDP) for k, q0, q1 in a) for a in attn]
+        # projector: every token of the set, split evenly (a call stays inside one image)
+        ranges = [self.image_tokens(i) for i in image_ids]
+        base, rem = divmod(sum(n for _, n in ranges), self.NE)
+        pj, e, room = [[] for _ in range(self.NE)], 0, base + (rem > 0)
+        for t0, n in ranges:
+            while n:
+                take = min(n, room)
+                if take:
+                    pj[e].append((t0, take))
+                t0, n, room = t0 + take, n - take, room - take
+                if room == 0 and e + 1 < self.NE:
+                    e += 1
+                    room = base + (e < rem)
+        return dict(ids=list(image_ids), ims=ims, offs=offs, R=R, rows=rows, attn=attn, pj=pj,
+                    balance=(max(c for _, c in rows) * self.NE / R, max(loads) * self.NE / total))
+
+    @staticmethod
+    def _segments(plan, g0, g1):
+        """Global rows [g0, g1) -> [(image k, first row in the image, end row, offset in the range)]."""
+        out = []
+        for k, (im, off) in enumerate(zip(plan["ims"], plan["offs"])):
+            a, b = max(g0, off), min(g1, off + im["N"])
+            if a < b:
+                out.append((k, a - off, b - off, a - g0))
+        return out
+
+    def emit_vision_sharded(self, plan):
+        assert self.sh_rows_max >= max(c for _, c in plan["rows"])
+        for li in range(VDEPTH + 1):
+            self._round(lambda E, li=li: self._shard_rows(E, plan, li))
+            if li < VDEPTH:
+                self._round(lambda E, li=li: self._shard_attn(E, plan, li))
+        self._round(lambda E: [self.emit_projector(E, t0, n) for t0, n in plan["pj"][E.e]])
+
+    def _shard_rows(self, E, plan, li):
+        """Round A of layer li (li == VDEPTH: the last tail + post-norm + copy-out) on E's row slice."""
+        g0, cnt = plan["rows"][E.e]
+        if cnt == 0:
+            return
+        b, sb, ue = self.pbuf[E.e], self.buf, E.ue
+        self._prime(E, min(cnt, self.SH_CHUNK))
+        r_vm, r_vs = ue.alloc_isa_reg(), ue.alloc_isa_reg()
+        ue.generate_instruction_add_set(r_vm, VN * VD)
+        IO = (b["SIO_A"], b["SIO_B"])
+        for c0 in range(0, cnt, self.SH_CHUNK):
+            n, G = min(self.SH_CHUNK, cnt - c0), g0 + c0
+            segs = self._segments(plan, G, G + n)
+            if li == 0:                                                     # patch embed + position table
+                for k, a, _e, c in segs:
+                    im, sn = plan["ims"][k], _e - a
+                    ue.generate_instruction_add_set(E.r_M, sn)
+                    self._mm(E, sn, PATCH_DIM, VH, sb["PIX"] + (im["pix_off"] + a) * PATCH_DIM * BPE,
+                             self.vw["patch_w"], b["EMB"] + c * VH * BPE, self.vw["patch_b"])
+                    eltwise_add_core_dram(ue, size=sn * VH, A_DRAM_ADDR=b["EMB"] + c * VH * BPE,
+                                          B_DRAM_ADDR=self.vw["pos"][im["key"]] + a * VH * BPE,
+                                          OUTPUT_DRAM_ADDR=IO[0] + (c0 + c) * VH * BPE)
+            ue.generate_instruction_add_set(E.r_M, n)
+            if li > 0:
+                self._shard_tail(E, li - 1, n, G, IO[(li - 1) % 2] + c0 * VH * BPE, IO[li % 2] + c0 * VH * BPE)
+            h = IO[li % 2] + c0 * VH * BPE
+            if li == VDEPTH:                                                # post-norm, real rows -> OUT
+                ue.layer_norm_core_dram(M=n, N=VH, A_DRAM_ADDR=h, OUTPUT_DRAM_ADDR=b["POST"],
+                                        GAMMA_DRAM_ADDR=self.vw["post_w"], BETA_DRAM_ADDR=self.vw["post_b"])
+                rpc = _fit_rows(128, VH)
+                for k, a, _e, c in segs:
+                    im = plan["ims"][k]
+                    for r0 in range(a, min(_e, im["n"]), rpc):
+                        take = min(rpc, im["n"] - r0, _e - r0)
+                        ue.accelerator_memory_to_sram(accelerator_dram_address=b["POST"] + (c + r0 - a) * VH * BPE,
+                                                      sram_address=0x00000, element_size=take * VH)
+                        ue.sram_to_accelerator_memory(sram_address=0x00000, element_size=take * VH,
+                                                      accelerator_dram_address=sb["OUT"] + (im["out_off"] + r0) * VH * BPE)
+                continue
+            la = self.vw["layers"][li]
+            ue.layer_norm_core_dram(M=n, N=VH, A_DRAM_ADDR=h, OUTPUT_DRAM_ADDR=b["NORM"],
+                                    GAMMA_DRAM_ADDR=la["ln1_w"], BETA_DRAM_ADDR=la["ln1_b"])
+            for pj in "qk":
+                self._mm(E, n, VH, VN * VD, b["NORM"], la[pj], sb["S" + pj.upper()] + G * VN * VDP * BPE, la[pj + "_b"], strip=True)
+            for k, a, _e, c in segs:                    # V^T columns [a, _e) of image k: rows of the image's pitch apart
+                im, off = plan["ims"][k], plan["offs"][k]
+                ue.generate_instruction_add_set(r_vs, im["N"])
+                self._flops_acc += 2 * VN * VD * VH * (_e - a)
+                ue.matmat_mul_core(M=VN * VD, K=VH, N=_e - a, A_DRAM_ADDR=la["v"], B_DRAM_ADDR=b["NORM"] + c * VH * BPE,
+                                   OUTPUT_DRAM_ADDR=sb["SVVT"] + (VN * VD * off + a) * BPE, C_DRAM_ADDR=None,
+                                   bias_mode="broadcast_N", gpr_M_reg=r_vm, gpr_out_row_stride_reg=r_vs)
+        ue.release_isa_reg()
+        ue.release_isa_reg()
+
+    def _shard_tail(self, E, li, n, G, h_in, h_out):
+        """Layer li after attention on n rows (global G..): o_proj, norm2 + residual, MLP, adapter, residual -> h_out.
+        The ops of _encoder_steps on a row slice; the MLP parts sit n rows apart."""
+        b, ue, la = self.pbuf[E.e], E.ue, self.vw["layers"][li]
+        o_mm = lambda rows, a, o: self._mm(E, rows, VOW, VH, a, la["o"], o, la["o_b"])
+        fc2_mm = lambda rows, a, o: self._mm(E, rows, VIP, VH, a, la["fc2"][0], o, la["fc2_b"])
+        if la["st_o"]:
+            o_mm = lambda rows, a, o, f=o_mm: self._st_rows(E, rows, VOW, VH, a, la["st_o"], o, f)
+        if la["st_fc2"]:
+            fc2_mm = lambda rows, a, o, f=fc2_mm: self._st_rows(E, rows, VIP, VH, a, la["st_fc2"], o, f)
+        o_mm(n, self.buf["SATTN"] + G * VOW * BPE, b["O_PROJ"])
+        layer_norm_core_dram_post_add(ue, M=n, N=VH, A_DRAM_ADDR=h_in, B_DRAM_ADDR=b["O_PROJ"],
+                                      ADDOUTPUT_DRAM_ADDR=b["RESID"], NORMOUTPUT_DRAM_ADDR=b["NORM"],
+                                      GAMMA_DRAM_ADDR=la["ln2_w"], BETA_DRAM_ADDR=la["ln2_b"])
+        parts = la["mlp_parts"]
+        KP = VIP // parts
+        for j in range(parts):
+            self._mm(E, n, VH, KP, b["NORM"], la["fc1"] + j * KP * VH * BPE, b["MLP"] + j * n * KP * BPE,
+                     la["fc1_b"] + j * KP * BPE, gelu=True)
+        if parts == 1:
+            fc2_mm(n, b["MLP"], b["MLP_OUT"])
+        else:
+            acc = b["MLP_OUT"] if parts % 2 else b["NORM"]
+            self._mm(E, n, KP, VH, b["MLP"], la["fc2"][0], acc, la["fc2_b"])
+            for j in range(1, parts):
+                nxt = b["NORM"] if acc == b["MLP_OUT"] else b["MLP_OUT"]
+                self._mm(E, n, KP, VH, b["MLP"] + j * n * KP * BPE, la["fc2"][j], b["O_PROJ"], None)
+                eltwise_add_core_dram(ue, size=n * VH, A_DRAM_ADDR=acc, B_DRAM_ADDR=b["O_PROJ"], OUTPUT_DRAM_ADDR=nxt)
+                acc = nxt
+        tail = b["MLP_OUT"]
+        ad = la.get("ad")
+        if ad:
+            ue.layer_norm_core_dram(M=n, N=VH, A_DRAM_ADDR=h_in, OUTPUT_DRAM_ADDR=b["NORM"],
+                                    GAMMA_DRAM_ADDR=ad["ln_w"], BETA_DRAM_ADDR=ad["ln_b"])
+            self._mm(E, n, VH, ad["rank"], b["NORM"], ad["down"], b["MLP"], ad["down_b"], gelu=True)
+            self._mm(E, n, ad["rank"], VH, b["MLP"], ad["up"], b["O_PROJ"], ad["up_b"])
+            eltwise_add_core_dram(ue, size=n * VH, A_DRAM_ADDR=b["MLP_OUT"], B_DRAM_ADDR=b["O_PROJ"], OUTPUT_DRAM_ADDR=b["NORM"])
+            tail = b["NORM"]
+        eltwise_add_core_dram(ue, size=n * VH, A_DRAM_ADDR=b["RESID"], B_DRAM_ADDR=tail, OUTPUT_DRAM_ADDR=h_out)
+
+    def _shard_attn(self, E, plan, li):
+        """Round B of layer li: E's query slices, every head: gather Q rows / K, scores + P.V -> SATTN rows."""
+        b, sb, ue = self.pbuf[E.e], self.buf, E.ue
+        ue.reset_isa_reg_counter()
+        row = VN * VDP * BPE                            # bytes between two tokens in SQ / SK
+        for k, q0, q1 in plan["attn"][E.e]:
+            im, off = plan["ims"][k], plan["offs"][k]
+            N, m = im["N"], q1 - q0
+            for h in range(VN):
+                for src, dst, rows in ((sb["SQ"] + (off + q0) * row, b["Q_HM"], m), (sb["SK"] + off * row, b["K_HM"], N)):
+                    step = _fit_rows(rows, VDP)       # all rows in one bounce unless the live bank is smaller
+                    for r0 in range(0, rows, step):
+                        t = min(step, rows - r0)
+                        ue.accelerator_memory_to_sram(accelerator_dram_address=src + r0 * row + h * VDP * BPE,
+                                                      sram_address=0x00000, element_size=t * VDP,
+                                                      stride_bytes_per_chunk=VDP * BPE, stride_jump_bytes=row)
+                        ue.sram_to_accelerator_memory(sram_address=0x00000, accelerator_dram_address=dst + r0 * VDP * BPE,
+                                                      element_size=t * VDP)
+                self._attention_head(E, m, N, b["Q_HM"], b["K_HM"], sb["SVVT"] + (VN * VD * off + h * VD * N) * BPE,
+                                     self.mask[im["key"]], sb["SATTN"] + ((off + q0) * VOW + h * VD) * BPE, out_row_stride=VOW)
+
     # ---------------------------------------------------------------- projector
 
     def projector_init(self, ref):
@@ -821,6 +1081,11 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
         # fc2 (11520 -> 2048, no activation) on Strassen; the plain weight stays for odd rows and short calls.
         # fc1 carries the fused GELU, which the Strassen routine cannot apply.
         self.pw["st_fc2"] = self._st_node(w[PROJ + "linear_fc2.weight"], w[PROJ + "linear_fc2.bias"], getattr(self, "pj_level", 0), "SV")
+        # Reduced-depth SRAM: fc2's K-slices as their own contiguous weights (see _pj_k_parts).
+        parts = _pj_k_parts()
+        self.pw["k_parts"] = parts
+        if parts > 1:
+            self.pw["fc2_k"] = [st(c.contiguous()) for c in w[PROJ + "linear_fc2.weight"].split(PJ_HID // parts, dim=1)]
         tokens = self.total_real // MERGE2
         self.buf["PJ_LN"] = self._alloc(self.total_real * VH)
         self.buf["PJ_HID"] = self._alloc(tokens * PJ_HID)
@@ -845,6 +1110,29 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
         ue.layer_norm_core_dram(M=n * MERGE2, N=VH, A_DRAM_ADDR=b["OUT"] + t0 * PJ_IN * BPE,
                                 OUTPUT_DRAM_ADDR=b["PJ_LN"] + t0 * PJ_IN * BPE,
                                 GAMMA_DRAM_ADDR=pw["ln_w"], BETA_DRAM_ADDR=pw["ln_b"])
+        parts = pw["k_parts"]
+        if parts > 1:
+            # Reduced-depth SRAM: fc1 in `parts` output-column planes [n, KP] (n rows apart in
+            # PJ_HID, as the vision MLP lays them), then fc2 as KP-wide K-slices, add-reduced.
+            # This call's PJ_LN rows (n x 4608, dead after fc1) are the two [n, 2048] partials.
+            KP = PJ_HID // parts
+            a_ln, a_hid = b["PJ_LN"] + t0 * PJ_IN * BPE, b["PJ_HID"] + t0 * PJ_HID * BPE
+            a_img = b["IMG"] + t0 * PJ_OUT * BPE
+            for j in range(parts):
+                ue.matmat_mul_core(M=n, K=PJ_IN, N=KP, A_DRAM_ADDR=a_ln, B_DRAM_ADDR=pw["fc1"] + j * KP * PJ_IN * BPE,
+                                   OUTPUT_DRAM_ADDR=a_hid + j * n * KP * BPE, C_DRAM_ADDR=pw["fc1_b"] + j * KP * BPE,
+                                   bias_mode="broadcast_N", gelu_enable=True, gpr_M_reg=r_tok)
+            alt, part = a_ln, a_ln + n * PJ_OUT * BPE
+            acc = a_img if parts % 2 else alt
+            ue.matmat_mul_core(M=n, K=KP, N=PJ_OUT, A_DRAM_ADDR=a_hid, B_DRAM_ADDR=pw["fc2_k"][0],
+                               OUTPUT_DRAM_ADDR=acc, C_DRAM_ADDR=pw["fc2_b"], bias_mode="broadcast_N", gpr_M_reg=r_tok)
+            for j in range(1, parts):
+                nxt = alt if acc == a_img else a_img
+                ue.matmat_mul_core(M=n, K=KP, N=PJ_OUT, A_DRAM_ADDR=a_hid + j * n * KP * BPE, B_DRAM_ADDR=pw["fc2_k"][j],
+                                   OUTPUT_DRAM_ADDR=part, gpr_M_reg=r_tok)
+                eltwise_add_core_dram(ue, size=n * PJ_OUT, A_DRAM_ADDR=acc, B_DRAM_ADDR=part, OUTPUT_DRAM_ADDR=nxt)
+                acc = nxt
+            return
         ue.matmat_mul_core(M=n, K=PJ_IN, N=PJ_HID, A_DRAM_ADDR=b["PJ_LN"] + t0 * PJ_IN * BPE, B_DRAM_ADDR=pw["fc1"],
                            OUTPUT_DRAM_ADDR=b["PJ_HID"] + t0 * PJ_HID * BPE, C_DRAM_ADDR=pw["fc1_b"],
                            bias_mode="broadcast_N", gelu_enable=True, gpr_M_reg=r_tok)
@@ -1165,6 +1453,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
     def _gather(ue, src, col, ncols, rows, dst, rows_per_chunk=1024):
         """Column `col` (128 lanes) of a token-major [rows, ncols*128] buffer -> contiguous [rows, 128]."""
         row_bytes = HD * BPE
+        rows_per_chunk = _fit_rows(rows_per_chunk, HD)
         for r0 in range(0, rows, rows_per_chunk):
             take = min(rows_per_chunk, rows - r0)
             stride = dict(stride_bytes_per_chunk=row_bytes, stride_jump_bytes=ncols * row_bytes) if take > 1 else {}
@@ -1412,15 +1701,17 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
 
     # ---------------------------------------------------------------- LM: compile
 
-    def lm_compile(self, image_runs, max_new):
-        """image_runs: [(prompt row, first image-embed row, count)] of the image placeholders."""
+    def lm_compile(self, image_runs, max_new, decode=True):
+        """image_runs: [(prompt row, first image-embed row, count)] of the image placeholders.
+        decode=False: no token-by-token decode programs (alpamini's one-shot reasoning pass)."""
         b, S, CAP = self.buf, self.S, self.KV_CAP
         t0 = time.time()
 
         def scatter():        # projector output -> the image rows of the prompt embedding
+            rpc = _fit_rows(64, LH)
             for row, src, n in image_runs:
-                for r0 in range(0, n, 64):
-                    take = min(64, n - r0)
+                for r0 in range(0, n, rpc):
+                    take = min(rpc, n - r0)
                     self.accelerator_memory_to_sram(accelerator_dram_address=b["IMG"] + (src + r0) * LH * BPE,
                                                     sram_address=0x00000, element_size=take * LH)
                     self.sram_to_accelerator_memory(sram_address=0x00000,
@@ -1449,16 +1740,18 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
             self._round(body)
         self._compile("build_vt", build_vt, parallel=True)
 
-        ops, x = self._stack_ops("D", 1, LH, self.lw["layers"], b["ROPE_CUR"], self.CUR, CAP, b["MASK_DEC"])
-        ops.append(("D.norm", ("row",), lambda E, r0, n, c0, cn, x=x: E.ue.rms_norm_core_dram(
-            M=1, N=LH, A_DRAM_ADDR=x, OUTPUT_DRAM_ADDR=b["HID"], GAMMA_DRAM_ADDR=self.lw["norm"], gpr_M_reg=E.r_M),
-            b["HID"], (1, LH)))
-        ops.append(("D.head", ("mm", VOCAB), lambda E, r0, n, c0, cn: self._mmw(
-            E, 1, LH, cn, b["HID"], self._wshard(self.lw["head"], LH, c0), b["LOGITS"] + c0 * BPE), b["LOGITS"], (1, VOCAB)))
-        self._compile("decode", lambda ops=ops: self._emit_ops(ops, 1, "cols"), parallel=True)
-        self.stage_ops = {"decode": (ops, 1)}
+        self.stage_ops = {}
+        if decode:
+            ops, x = self._stack_ops("D", 1, LH, self.lw["layers"], b["ROPE_CUR"], self.CUR, CAP, b["MASK_DEC"])
+            ops.append(("D.norm", ("row",), lambda E, r0, n, c0, cn, x=x: E.ue.rms_norm_core_dram(
+                M=1, N=LH, A_DRAM_ADDR=x, OUTPUT_DRAM_ADDR=b["HID"], GAMMA_DRAM_ADDR=self.lw["norm"], gpr_M_reg=E.r_M),
+                b["HID"], (1, LH)))
+            ops.append(("D.head", ("mm", VOCAB), lambda E, r0, n, c0, cn: self._mmw(
+                E, 1, LH, cn, b["HID"], self._wshard(self.lw["head"], LH, c0), b["LOGITS"] + c0 * BPE), b["LOGITS"], (1, VOCAB)))
+            self._compile("decode", lambda ops=ops: self._emit_ops(ops, 1, "cols"), parallel=True)
+            self.stage_ops["decode"] = (ops, 1)
 
-        for slot in range(self.P, self.P + 1 + max_new):      # CUR slot -> the token's real slot, by KV head
+        for slot in range(self.P, self.P + 1 + max_new) if decode else ():      # CUR slot -> the token's real slot, by KV head
             def append(slot=slot):
                 def body(E):
                     self._prime_rows(E, 1)
@@ -1634,7 +1927,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
         # of those round trips costs. (No plain, softmax-free version of this matmul here: with
         # K = 128 it takes the board down -- every register reads 0xffffffff -- twice on 2026-11-18.)
         print("\nprobe: attention scores against one DRAM read + write of the score matrix (all heads of one layer / step)")
-        CH = 1 << 17                                    # elements per DRAM <-> SRAM transfer
+        CH = min(1 << 17, bank_elements())              # elements per DRAM <-> SRAM transfer
 
         def copy(ue, addr, elements):
             for e0 in range(0, elements, CH):
@@ -1854,6 +2147,13 @@ def main():
 
     user_dma_core.set_dma_device(args.dev)
     user_dma_core.configure_clock_from_hardware()
+    # lm.* Strassen makes its weight sums online (nn_lib): three pieces in URAM_A, sized to the
+    # live bank by strassen_piece_elements(), so every depth keeps Strassen (guard only).
+    if any(o.startswith("lm.") for o in ST_OPS) and 3 * 2 * nn_lib.strassen_piece_elements() > bank_bytes():
+        ST_OPS = tuple(o for o in ST_OPS if not o.startswith("lm."))
+        print(f"reduced-depth SRAM: lm.* Strassen off (online sums do not fit the bank); Strassen on {', '.join(ST_OPS) or 'nothing'}")
+    if "pj.fc2" in ST_OPS and _pj_k_parts() > 1:   # the projector fc2 runs as K-slices instead (emit_projector)
+        ST_OPS = tuple(o for o in ST_OPS if o != "pj.fc2")
     cores = getattr(user_dma_core, "ANDROMEDA_CORE_COUNT", None) or 1
     engines = 1 if args.staged else (cores if args.engines == "max" else int(args.engines))
     assert 1 <= engines <= cores, f"--engines {engines} but the bitstream reports {cores} core(s)"

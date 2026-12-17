@@ -12,10 +12,9 @@ from dataclasses import dataclass
 import hashlib
 import math
 from pathlib import Path
-import struct
 import sys
 import time
-from typing import Iterable, Sequence
+from typing import Sequence
 
 import numpy as np
 import torch
@@ -29,6 +28,7 @@ for search_path in (ROOT, YOLO_HELPERS):
         sys.path.insert(0, str(search_path))
 
 import user_dma_core as udc
+from models.engine_geometry import validate_64_lane_artifact, validate_activation_bank_rows
 import yolov5_precompiled as shared
 
 
@@ -316,8 +316,6 @@ class DeviceEmitter:
         self.image.write(MODEL_BASE, pack_tensor(initial_state, state_layout))
         self.image.align(64)
         largest = max(layout.size_bytes for layout in layouts.values())
-        if largest > udc.URAM_NEAR_FULL_SIZE:
-            raise RuntimeError("largest DPDFNet value exceeds one-URAM DMA staging")
         self.zero_address = self.image.allocate(
             torch.zeros(largest // 2, dtype=torch.bfloat16))
         self.engine = None
@@ -372,37 +370,31 @@ class DeviceEmitter:
         return program
 
     def emit_zero(self, destination: TensorLayout) -> None:
-        self.engine.accelerator_memory_to_sram(
-            self.zero_address, 0, 0,
-            memcpy_length_bytes=destination.size_bytes)
-        self.engine.sram_to_accelerator_memory(
-            0, destination.address, 0,
-            memcpy_length_bytes=destination.size_bytes)
+        step = udc.URAM_NEAR_FULL_SIZE
+        for offset in range(0, destination.size_bytes, step):
+            size = min(step, destination.size_bytes - offset)
+            self.engine.accelerator_memory_to_sram(self.zero_address, 0, 0, memcpy_length_bytes=size)
+            self.engine.sram_to_accelerator_memory(0, destination.address + offset, 0, memcpy_length_bytes=size)
 
     def emit_clear_padding(self, destination: TensorLayout) -> None:
         padding = destination.padded_last - destination.logical_last
         if not padding:
             return
         padding_bytes = padding * 2
-        total_bytes = destination.rows * padding_bytes
-        self.engine.accelerator_memory_to_sram(
-            self.zero_address, 0, 0, memcpy_length_bytes=total_bytes)
+        rows_per_batch = max(1, udc.URAM_NEAR_FULL_SIZE // padding_bytes)
         if padding_bytes % udc.ue_axi_beat_bytes() == 0:
-            self.engine.sram_to_accelerator_memory(
-                0,
-                destination.address + destination.logical_last * 2,
-                0,
-                memcpy_length_bytes=total_bytes,
-                stride_bytes_per_chunk=padding_bytes,
-                stride_jump_bytes=destination.padded_last * 2,
-            )
+            for row in range(0, destination.rows, rows_per_batch):
+                size = min(rows_per_batch, destination.rows - row) * padding_bytes
+                self.engine.accelerator_memory_to_sram(self.zero_address, 0, 0, memcpy_length_bytes=size)
+                self.engine.sram_to_accelerator_memory(
+                    0, destination.address + (row * destination.padded_last + destination.logical_last) * 2,
+                    0, memcpy_length_bytes=size, stride_bytes_per_chunk=padding_bytes,
+                    stride_jump_bytes=destination.padded_last * 2)
         else:
+            self.engine.accelerator_memory_to_sram(self.zero_address, 0, 0, memcpy_length_bytes=padding_bytes)
             for row in range(destination.rows):
                 self.engine.sram_to_accelerator_memory(
-                    0,
-                    destination.address
-                    + (row * destination.padded_last
-                       + destination.logical_last) * 2,
+                    0, destination.address + (row * destination.padded_last + destination.logical_last) * 2,
                     0, memcpy_length_bytes=padding_bytes)
         self.mark_padding_zero(destination)
 
@@ -484,27 +476,23 @@ class DeviceEmitter:
                     return
         for source_start, destination_start, count, stride in copy_patterns(
                 source_physical, destination_physical):
-            total = count * 2
-            if stride == 1:
-                self.engine.accelerator_memory_to_sram(
-                    source.address + source_start * 2, 0, 0,
-                    memcpy_length_bytes=total)
-            else:
-                jump = stride * 2
-                if jump <= udc.UE_STRIDE_JUMP_MAX_BYTES:
+            max_elements = udc.URAM_NEAR_FULL_ELEMENTS
+            for offset in range(0, count, max_elements):
+                take = min(count - offset, max_elements)
+                read_address = source.address + (source_start + offset * stride) * 2
+                if stride * 2 <= udc.UE_STRIDE_JUMP_MAX_BYTES:
                     self.engine.accelerator_memory_to_sram(
-                        source.address + source_start * 2, 0, 0,
-                        memcpy_length_bytes=total,
-                        stride_bytes_per_chunk=2,
-                        stride_jump_bytes=jump)
+                        read_address, 0, 0, memcpy_length_bytes=take * 2,
+                        stride_bytes_per_chunk=2 if stride != 1 else 0,
+                        stride_jump_bytes=stride * 2 if stride != 1 else 0)
                 else:
-                    for offset in range(count):
+                    for index in range(take):
                         self.engine.accelerator_memory_to_sram(
-                            source.address + (source_start + offset * stride) * 2,
-                            offset * 2, 0, memcpy_length_bytes=2)
-            self.engine.sram_to_accelerator_memory(
-                0, destination.address + destination_start * 2, 0,
-                memcpy_length_bytes=total)
+                            read_address + index * stride * 2, index * 2, 0,
+                            memcpy_length_bytes=2)
+                self.engine.sram_to_accelerator_memory(
+                    0, destination.address + (destination_start + offset) * 2,
+                    0, memcpy_length_bytes=take * 2)
 
     def emit_identity_copy(self, source: TensorLayout,
                            destination: TensorLayout) -> None:
@@ -522,6 +510,7 @@ def validate_hardware(payload: dict) -> None:
     hardware = payload.get("hardware")
     if not isinstance(hardware, dict):
         raise RuntimeError("DPDFNet artifact has no hardware image")
+    validate_64_lane_artifact(hardware, model="DPDFNet")
     if not hardware.get("full_graph") or not hardware.get("one_halt") \
             or not hardware.get("stateful"):
         raise RuntimeError("DPDFNet artifact is not a stateful whole graph")
@@ -614,6 +603,7 @@ class WholeGraphBackend:
                  axi_data_width_bits: int, timeout_s: float = 300.0,
                  trace_tail_path: str | Path | None = None):
         validate_hardware(payload)
+        validate_activation_bank_rows(payload["hardware"], udc.URAM_ROWS, model="DPDFNet")
         if int(axi_data_width_bits) not in (256, 512):
             raise RuntimeError(
                 "DPDFNet runtime supports AXI-256 or AXI-512, live hardware "

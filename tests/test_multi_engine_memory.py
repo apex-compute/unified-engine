@@ -183,7 +183,7 @@ class HaltAndTiming(unittest.TestCase):
 
 class TransferFailures(unittest.TestCase):
     def test_default_kintex_cases_include_both_controllers_and_legacy_spacing(self):
-        with patch.multiple(benchmark.core, HW_INFO_RAW=1, QUEUE_MODE_ENABLED=True,
+        with patch.multiple(benchmark.core, HW_INFO_RAW=1,
                             ANDROMEDA_CORE_COUNT=2, AVAILABLE_DRAM_SIZE_GB=4), \
                 patch.object(benchmark, "_run_case", return_value=[]) as run_case:
             benchmark.run_memory_comparison(sizes_kib=(64,), samples=1)
@@ -238,7 +238,7 @@ class TransferFailures(unittest.TestCase):
                         benchmark._run_case(windows, [0], "private", 1, 1, 1)
 
     def test_all_sizes_are_validated_before_running_any_case(self):
-        with patch.multiple(benchmark.core, HW_INFO_RAW=1, QUEUE_MODE_ENABLED=True,
+        with patch.multiple(benchmark.core, HW_INFO_RAW=1,
                             ANDROMEDA_CORE_COUNT=2, AVAILABLE_DRAM_SIZE_GB=4), \
                 patch.object(benchmark, "_run_case") as run_case:
             with self.assertRaises(ValueError):
@@ -246,7 +246,7 @@ class TransferFailures(unittest.TestCase):
             run_case.assert_not_called()
 
     def test_unbounded_or_empty_runs_are_rejected_before_running_any_case(self):
-        with patch.multiple(benchmark.core, HW_INFO_RAW=1, QUEUE_MODE_ENABLED=True,
+        with patch.multiple(benchmark.core, HW_INFO_RAW=1,
                             ANDROMEDA_CORE_COUNT=2, AVAILABLE_DRAM_SIZE_GB=4), \
                 patch.object(benchmark, "_run_case") as run_case:
             for options in ({"iterations": 0}, {"iterations": 1025},
@@ -256,7 +256,7 @@ class TransferFailures(unittest.TestCase):
             run_case.assert_not_called()
 
     def test_custom_spacing_validated_before_any_hardware_case(self):
-        with patch.multiple(benchmark.core, HW_INFO_RAW=1, QUEUE_MODE_ENABLED=True,
+        with patch.multiple(benchmark.core, HW_INFO_RAW=1,
                             ANDROMEDA_CORE_COUNT=2, AVAILABLE_DRAM_SIZE_GB=4), \
                 patch.object(benchmark, "_run_case") as run_case:
             with self.assertRaisesRegex(ValueError, "capacity"):

@@ -12,6 +12,7 @@ from pathlib import Path
 
 import torch
 from unet_common import ROOT, udc
+from models.engine_geometry import validate_64_lane_artifact, validate_activation_bank_rows
 
 sys.path.insert(0, str(ROOT/'models/yolov5s'))
 import yolov5_precompiled as shared
@@ -149,23 +150,24 @@ def memory_plan(shapes, ops):
     return layouts, scratch
 
 
-def _write_oc32_pixels(engine, *, scratch, source_sram, th, tw,
+def _write_subvector_pixels(engine, *, channels, scratch, source_sram, th, tw,
                        destination, destination_pixel_bytes,
                        destination_row_pixels, row_step=1, col_step=1,
                        channel_offset=0):
-    """AXI512-safe dense OC32 scatter using only contiguous 64-byte writes."""
-    row_bytes = tw * 64
+    """Stage each partial-vector pixel at an aligned SRAM address for writeback."""
+    pixel_bytes = channels * 2
+    row_bytes = tw * pixel_bytes
     engine.sram_to_accelerator_memory(source_sram,scratch,0,
                                       memcpy_length_bytes=th*row_bytes)
     for row in range(th):
         for col in range(tw):
             engine.accelerator_memory_to_sram(
-                scratch+row*row_bytes+col*64,0,0,memcpy_length_bytes=64)
+                scratch+row*row_bytes+col*pixel_bytes,0,0,memcpy_length_bytes=pixel_bytes)
             address = destination + (
                 row*row_step*destination_row_pixels
                 + col*col_step) * destination_pixel_bytes + channel_offset
             engine.sram_to_accelerator_memory(
-                0,address,0,memcpy_length_bytes=64)
+                0,address,0,memcpy_length_bytes=pixel_bytes)
 
 
 def _scatter_phase_tile(engine, destination, tile, oc0, oc_chunk,
@@ -175,8 +177,8 @@ def _scatter_phase_tile(engine, destination, tile, oc0, oc_chunk,
     source_row_bytes = tw*oc_chunk*2
     base = destination.address + (
         ((2*oy+phase//2)*destination.width+2*ox+phase%2)*pixel_bytes)
-    if oc_chunk == 32:
-        _write_oc32_pixels(engine,scratch=scratch,
+    if oc_chunk < udc.UE_VECTOR_SIZE:
+        _write_subvector_pixels(engine,channels=oc_chunk,scratch=scratch,
             source_sram=shared._WB_SRAM_ADDRESS,th=th,tw=tw,
             destination=base,destination_pixel_bytes=pixel_bytes,
             destination_row_pixels=destination.width,row_step=2,col_step=2,
@@ -190,16 +192,22 @@ def _scatter_phase_tile(engine, destination, tile, oc0, oc_chunk,
             total=source_row_bytes,chunk=oc_chunk*2,jump=2*pixel_bytes)
 
 
-def emit_conv(engine, plan, zero, scratch, relu, phase_target=None):
+def emit_conv(engine, plan, zero, scratch, relu, phase_target=None, select=None):
+    """``scratch`` is the partial-vector spill buffer of the emitting engine (per engine);
+    ``select(chunk_index, tile_index)`` keeps one engine's share (None = all)."""
     mode,a,b = udc._conv_fused_lalu(relu,False,False)
     src,dst = plan['source'],plan['destination']
     ct = (plan['convolution_c']+63)//64
-    for chunk in plan['chunks']:
+    for chunk_index,chunk in enumerate(plan['chunks']):
         for start,stop,th,tw,_,win_w in plan['groups']:
+            tiles = [plan['tiles'][t] for t in range(start,stop)
+                     if select is None or select(chunk_index,t)]
+            if not tiles:
+                continue
             blocks = plan['gather_chunks'] if plan['use_gather'] else plan['kernel_h']*plan['kernel_w']*ct
             engine.accelerator_memory_to_scale_sram(chunk['scale_address'],plan['oc_chunk']*blocks)
             engine.accelerator_memory_to_bias_sram(chunk['bias_address'],plan['oc_chunk'])
-            for tile in plan['tiles'][start:stop]:
+            for tile in tiles:
                 shared._stage_conv_window(engine,src,tile,plan['operation']['pad'],zero)
                 engine.start_queue_for_conv2d_operation(
                     act_sram_start_addr=0, output_sram_wb_addr=shared._WB_SRAM_ADDRESS,
@@ -213,15 +221,13 @@ def emit_conv(engine, plan, zero, scratch, relu, phase_target=None):
                     destination,phase,channel_offset = phase_target
                     _scatter_phase_tile(engine,destination,tile,chunk['oc0'],
                                         plan['oc_chunk'],phase,channel_offset,scratch)
-                elif plan['oc_chunk'] != 32:
+                elif plan['oc_chunk'] >= udc.UE_VECTOR_SIZE:
                     shared._scatter_conv_tile(engine,dst,tile,chunk['oc0'],plan['oc_chunk'])
                 else:
-                    # Dense OC32 pixels occupy half a 128-byte SRAM line.
-                    # A multi-chunk 64-byte strided write was incorrect on
-                    # AXI512 hardware. Spill once, then stage each 64-byte
-                    # pixel at SRAM line 0 and use a contiguous write instead.
+                    # Strided output cannot start on an interior SRAM lane.
+                    # Stage each packed pixel at row zero before writing it.
                     oy,ox = tile[:2]
-                    _write_oc32_pixels(engine,scratch=scratch,
+                    _write_subvector_pixels(engine,channels=plan['oc_chunk'],scratch=scratch,
                         source_sram=shared._WB_SRAM_ADDRESS,th=th,tw=tw,
                         destination=dst.address+(oy*dst.width+ox)*dst.physical_channels*2,
                         destination_pixel_bytes=dst.physical_channels*2,
@@ -229,15 +235,32 @@ def emit_conv(engine, plan, zero, scratch, relu, phase_target=None):
                         channel_offset=chunk['oc0']*2)
 
 
-def emit_merge(engine, sources, dst):
+def _merge_step(skip, dst, engines=1):
+    """Rows (halo destination) or pixels per DMA round of the skip copy."""
+    pixel = skip.physical_channels*2
+    if dst.width != skip.width:
+        step,count = max(1,udc.URAM_NEAR_FULL_SIZE//(skip.width*pixel)),skip.height
+    else:
+        step,count = max(1,udc.URAM_NEAR_FULL_SIZE//pixel),skip.height*skip.width
+    if engines > 1:
+        step = max(1,min(step,-(-count//engines)))
+    return step,count
+
+
+def emit_merge(engine, sources, dst, select=None, step=None):
+    """``select`` (a range over DMA rounds) keeps one engine's rounds."""
     skip,*_phases = sources
     pixel = skip.physical_channels*2
     out_pixel = dst.physical_channels*2
+    if step is None:
+        step,_ = _merge_step(skip,dst)
     # Skip channels occupy the first half; transpose phases the second half.
     if dst.width != skip.width:
         row = skip.width*pixel
-        rows = max(1,udc.URAM_NEAR_FULL_SIZE//row)
-        for y0 in range(0,skip.height,rows):
+        rows = step
+        for index,y0 in enumerate(range(0,skip.height,rows)):
+            if select is not None and index not in select:
+                continue
             n = min(rows,skip.height-y0)
             engine.accelerator_memory_to_sram(skip.address+y0*row,0,0,memcpy_length_bytes=n*row)
             for r in range(n):
@@ -245,8 +268,10 @@ def emit_merge(engine, sources, dst):
                     destination=dst.address+(y0+r)*dst.width*out_pixel,
                     total=row,chunk=pixel,jump=out_pixel)
         return
-    take_pixels = max(1,udc.URAM_NEAR_FULL_SIZE//pixel)
-    for start in range(0,skip.height*skip.width,take_pixels):
+    take_pixels = step
+    for index,start in enumerate(range(0,skip.height*skip.width,take_pixels)):
+        if select is not None and index not in select:
+            continue
         n = min(take_pixels,skip.height*skip.width-start)
         engine.accelerator_memory_to_sram(skip.address+start*pixel,0,0,memcpy_length_bytes=n*pixel)
         shared._copy_contiguous_or_strided_write(engine,sram=0,
@@ -269,11 +294,22 @@ def _zero_halo(engine, m, zero):
             destination=m.address+(r+1)*pitch-pixel,total=n*2*pixel,chunk=2*pixel,jump=pitch)
 
 
-def emit_pad(engine, src, dst):
-    """Dense map -> interior of a halo map (row copies; halo zeroed separately)."""
+def _pad_rows(src, engines=1):
+    rows = max(1,udc.URAM_NEAR_FULL_SIZE//(src.width*src.physical_channels*2))
+    if engines > 1:
+        rows = max(1,min(rows,-(-src.height//engines)))
+    return rows
+
+
+def emit_pad(engine, src, dst, select=None, rows=None):
+    """Dense map -> interior of a halo map (row copies; halo zeroed separately).
+    ``select`` (a range over row rounds) keeps one engine's rounds."""
     row = src.width*src.physical_channels*2
-    rows = max(1,udc.URAM_NEAR_FULL_SIZE//row)
-    for y0 in range(0,src.height,rows):
+    if rows is None:
+        rows = _pad_rows(src)
+    for index,y0 in enumerate(range(0,src.height,rows)):
+        if select is not None and index not in select:
+            continue
         n = min(rows,src.height-y0)
         engine.accelerator_memory_to_sram(src.address+y0*row,0,0,memcpy_length_bytes=n*row)
         shared._copy_contiguous_or_strided_write(engine,sram=0,
@@ -305,7 +341,7 @@ def _router_kwargs(layer, shapes, op, layouts, scratch, params, cache):
         scratch_addr=scratch,scratch_bytes=ROUTER_SCRATCH,params_ue=params,cache=cache)
 
 
-def compile_hardware(layers, height, width, router=False):
+def compile_hardware(layers, height, width, router=False, engines=1):
     if router:
         for layer in layers.values():
             if router_wino(layer):
@@ -313,12 +349,46 @@ def compile_hardware(layers, height, width, router=False):
     previous = udc.UE_AXI_DATA_WIDTH_BITS
     udc.UE_AXI_DATA_WIDTH_BITS = 256
     try:
-        return _compile(layers,height,width)
+        return _compile(layers,height,width,engines)
     finally:
         udc.UE_AXI_DATA_WIDTH_BITS = previous
 
 
-def _compile(layers,height,width):
+# Per-worker partial-vector spill buffer (the primary keeps the plan's own scratch).
+WORKER_SPILL = 1 << 20
+
+
+def _shard_conv(group, plan, zero, scratch, relu, phase_target):
+    if group.single:
+        emit_conv(group.primary,plan,zero,scratch,relu,phase_target)
+        return
+    if plan['oc_chunk'] % 64:
+        spill = max(int(t[2])*int(t[3]) for t in plan['tiles'])*plan['oc_chunk']*2
+        if spill > WORKER_SPILL:
+            raise RuntimeError('U-Net partial-vector tile spill exceeds the worker spill buffer')
+    shared.shard_conv(group,plan,lambda engine,index,select: emit_conv(
+        engine,plan,zero,group.scratch(index,scratch),relu,phase_target,select))
+
+
+def _shard_pad(group, src, dst):
+    if group.single:
+        emit_pad(group.primary,src,dst)
+        return
+    rows = _pad_rows(src,group.num_engines)
+    group.parallel(-(-src.height//rows),
+                   lambda engine,_index,items: emit_pad(engine,src,dst,items,rows))
+
+
+def _shard_merge(group, sources, dst):
+    if group.single:
+        emit_merge(group.primary,sources,dst)
+        return
+    step,count = _merge_step(sources[0],dst,group.num_engines)
+    group.parallel(-(-count//step),
+                   lambda engine,_index,items: emit_merge(engine,sources,dst,items,step))
+
+
+def _compile(layers,height,width,engines=1):
     shapes,ops = graph(layers,height,width)
     layouts,scratch = memory_plan(shapes,ops)
     image = shared._ImageBuilder(shared.MODEL_BASE,shared.MODEL_LIMIT)
@@ -357,12 +427,16 @@ def _compile(layers,height,width):
         # IF8 stores one [oc][tap] pattern; hardware replays it from bank Z.
         plans[op['name']] = shared._prepare_conv_plan(op,weight,layouts[op['inputs'][0]],
             shared._layout_for_conv(shapes[op['output']]) if op['output'] in padded else layouts[op['output']],
-            image,allow_half_vector_output=True)
+            image,min_oc_chunk=8)
         if op['output'] in padded:
             plans[op['name']]['destination'] = view(op['output'])
     base = image.align(64)
     engine = shared._WholeGraphEngine(base)
+    # engines == 1: no scheduler, every op emitted exactly as before.
+    group = shared.wge.EngineGroup(engine,engines,make_engine=shared._WorkerEmitter,
+                                   worker_scratch_bytes=WORKER_SPILL)
     engine.start_capture()
+    group.begin()
     entries = []
     zeroed = set()
     for op in ops:
@@ -371,36 +445,44 @@ def _compile(layers,height,width):
         dst = layouts[op['output']]
         target = storage.get(op['output'],op['output'])
         if target in padded and target not in zeroed:
+            # Halo border only; a few row-edge DMAs on the primary.
             _zero_halo(engine,layouts[target],zero)
             zeroed.add(target)
         if op['op'] == 'conv' and op['wino']:
-            engine.conv2d_auto(**_router_kwargs(layers[op['name']],shapes,op,layouts,scratch,params,cache))
+            # conv2d_auto owns its own scratch/registers: primary only.
+            group.on_primary(lambda primary,op=op: primary.conv2d_auto(
+                **_router_kwargs(layers[op['name']],shapes,op,layouts,scratch,params,cache)))
         elif op['op'] == 'conv':
-            emit_conv(engine,plans[op['name']],zero,scratch,
-                      layers[op['name']]['relu'],phase_targets.get(op['name']))
+            _shard_conv(group,plans[op['name']],zero,scratch,
+                        layers[op['name']]['relu'],phase_targets.get(op['name']))
         elif op['op'] == 'maxpool':
-            shared._emit_maxpool(engine,op,sources[0],dst,neg)
+            shared._shard_maxpool(group,op,sources[0],dst,neg)
         elif op['op'] == 'pad':
-            emit_pad(engine,sources[0],view(op['output']))
+            _shard_pad(group,sources[0],view(op['output']))
         else:
-            emit_merge(engine,sources,view(op['output']))
+            _shard_merge(group,sources,view(op['output']))
         entries.append(dict(name=op['name'],start=start,stop=engine.capture_count))
+    group.finish()
     engine.generate_instruction_halt()
     engine.stop_capture()
     program = b''.join(inst.get_bytes() for inst in engine.capture_buffer)
     image.write(base,program)
-    hardware = dict(resolution=[width,height],model_base=shared.MODEL_BASE,
+    hardware = dict(activation_bank_rows=udc.URAM_ROWS, resolution=[width,height],model_base=shared.MODEL_BASE,
         model_image=shared._bytes_tensor(image.data),program_address=base,
         program_offset=base-shared.MODEL_BASE,program_size=len(program),
         model_sha256=hashlib.sha256(image.data).hexdigest(),
         program_sha256=hashlib.sha256(program).hexdigest(),
         tensors={name:layout.manifest() for name,layout in layouts.items()},
         scratch=scratch,operations=entries)
+    multi = group.manifest(base,len(program))
+    if multi is not None:
+        hardware['multi_engine'] = multi
     validate(layers,hardware)
     return hardware
 
 
 def validate(layers, hardware):
+    validate_64_lane_artifact(hardware, model='U-Net')
     width,height = hardware['resolution']
     shapes,ops = graph(layers,height,width)
     layouts,scratch = memory_plan(shapes,ops)
@@ -437,10 +519,15 @@ def validate(layers, hardware):
     issues = udc.check_isa_jumps(shared.decode_precompiled_program(hardware),hardware['program_address'])
     if issues:
         raise RuntimeError(str(issues))
+    # One engine: no rendezvous flags. N engines: every worker image + round count.
+    shared.validate_engine_programs(hardware.get('multi_engine'),program,
+                                    hardware['program_address'],model='U-Net')
 
 
 class WholeGraphBackend:
     def __init__(self,engine,hardware,timeout=300,trace_directory=None):
+        validate_64_lane_artifact(hardware, model='U-Net')
+        validate_activation_bank_rows(hardware, udc.URAM_ROWS, model="U-Net")
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError('timeout must be finite and positive')
         self.ue,self.hw,self.timeout = engine,hardware,timeout
@@ -448,12 +535,20 @@ class WholeGraphBackend:
         self.cycles = self.kicks = 0
         self.trace_result = None
         self.trace_export_s = 0.0
+        # Worker handles before any upload; inert for a one-engine image.
+        self.workers = shared.wge.WorkerRuntime(engine,hardware.get('multi_engine'),timeout_s=timeout)
+        self.engines = self.workers.engines
         self.model_upload_bytes = hardware['model_image'].numel()
         start = time.perf_counter()
         written = engine.dma_write(engine.h2c_device,hardware['model_base'],hardware['model_image'],self.model_upload_bytes)
         if written != self.model_upload_bytes:
             raise RuntimeError('short U-Net model upload')
         self.model_upload_s = time.perf_counter()-start
+        self.workers.load()
+
+    @property
+    def worker_starts(self):
+        return self.workers.worker_starts
 
     def execute(self,x):
         width,height = self.hw['resolution']
@@ -466,6 +561,10 @@ class WholeGraphBackend:
             raise RuntimeError('U-Net engine is busy')
         if ue.dma_write(ue.h2c_device,shared.INPUT_BASE,packed,nbytes) != nbytes:
             raise RuntimeError('short U-Net input upload')
+        starts_before = self.workers.worker_starts
+        # Workers first (a first-run flag pre-clear also runs a stub on the
+        # primary, so its HALT cause is cleared only afterwards).
+        self.workers.start()
         ue.write_reg32(udc.UE_INT_REG,1)
         ue.start_execute_from_dram(self.hw['program_address'])
         self.kicks += 1
@@ -474,6 +573,9 @@ class WholeGraphBackend:
             if time.monotonic() >= deadline:
                 raise TimeoutError('U-Net whole graph did not reach HALT')
             time.sleep(0.0001)
+        self.workers.wait(deadline)
+        if self.workers.worker_starts-starts_before != self.engines-1:
+            raise RuntimeError('U-Net worker-start contract was violated')
         self.cycles = ue.read_latency_cycles()
         if self.trace_directory is not None:
             from read_trace import generate_circular_tail_trace

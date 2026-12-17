@@ -16,7 +16,6 @@ import fcntl
 import hashlib
 import importlib.util
 import json
-import math
 import os
 import sys
 import threading
@@ -100,7 +99,7 @@ def _silence_talker_token_id_warnings() -> None:
 _silence_talker_token_id_warnings()
 
 import user_dma_core
-from program_heartbeat import board_precheck
+from models.program_heartbeat import board_precheck
 from multi_engine_shard import (MultiEngineScheduler, dram_interleaved,
                                 require_multicore_dram, tiled_window_bases)
 from user_dma_core import UnifiedEngine, set_dma_device
@@ -157,6 +156,7 @@ _state_mod = _load_sibling(
 WindowedLayout = _layout_mod.WindowedLayout
 FlatLayout = _layout_mod.FlatLayout
 OMNI_WINDOW_BYTES = _layout_mod.OMNI_WINDOW_BYTES
+OMNI_ISA_GUARD_BYTES = _layout_mod.OMNI_ISA_GUARD_BYTES
 FPGA_SPEECH_CONTEXT_SIZE = _layout_mod.FPGA_SPEECH_CONTEXT_SIZE
 
 Qwen25OmniLMMixin = _lm_mod.Qwen25OmniLMMixin
@@ -988,7 +988,6 @@ class Qwen25OmniUnifiedEngine(
                 "dram_gib": REQUIRED_DRAM_GIB,
                 "axi_data_width_bits": int(user_dma_core.UE_AXI_DATA_WIDTH_BITS),
                 "reported_core_count": int(user_dma_core.ANDROMEDA_CORE_COUNT),
-                "queue_mode": bool(user_dma_core.QUEUE_MODE_ENABLED),
                 "engine_zero_base": int(user_dma_core.UE_0_BASE_ADDR),
                 "engine_base_stride": ENGINE_BASE_STRIDE,
                 "instruction_size_bytes": int(
@@ -3741,7 +3740,7 @@ def _synthesize_speech_fpga(ue, args, cfg: dict, prompt_tokens: list[int]) -> di
     lets the two stages reuse their shared tensor/weight pool safely.
     """
     import torch as _torch
-    from transformers import Qwen2_5OmniConfig, Qwen2_5OmniToken2WavModel
+    from transformers import Qwen2_5OmniConfig
 
     steps = ue._speech_steps or []
     if not steps or steps[0][0] != prompt_tokens[-1]:

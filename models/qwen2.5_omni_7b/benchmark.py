@@ -1090,8 +1090,8 @@ def run_chained_layer0(args, tier: str) -> dict:
         f"- **Input:** random N(0, 1) bf16 hidden rows; positions 0..{seq - 1}",
         f"- **Iterations:** {len(rows)} of {args.iters} completed, "
         f"{hw_total:.1f} s engine time in total",
-        f"- **Reference:** fp32 host layer on the dequantized weights; SNR = "
-        f"10 log10(sum ref^2 / sum (hw - ref)^2)",
+        "- **Reference:** fp32 host layer on the dequantized weights; SNR = "
+        "10 log10(sum ref^2 / sum (hw - ref)^2)",
         "",
         "| Iter | HW ms | Wall s | SNR dB | max abs err | Elements != iter 1 | Non-finite |",
         "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |",

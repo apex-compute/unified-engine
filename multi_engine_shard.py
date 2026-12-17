@@ -452,13 +452,17 @@ KU5P_MODEL_WINDOW_BYTES = 320 << 20  # 288 MiB for weights, 16 MiB each for ISA 
 KINTEX7_BOARD_CORES = 2                     # HW_INFO signature of the kintex7 images
 ALVEO_BOARD_CORES = 8                       # HW_INFO signature of the U50 image
 ALVEO_U55C_BOARD_CORES = 12                 # HW_INFO signature of the U55C image
+# (cores, GiB) of the reduced-engine U50 images (alveo_dual_core,
+# alveo_quad_core): same interleaved 8 GiB HBM as the 8-engine image.
+ALVEO_U50_REDUCED_PROFILES = {(2, 8), (4, 8)}
 
 
 def dram_interleaved() -> bool:
     """True when the board interleaves DRAM over all its memory controllers.
 
-    The U50, U55C and Kintex-7 (4 GiB) images interleave every address over
-    all controllers in hardware (#1441), so any contiguous range of a few
+    The U50 (8, 4 or 2 engines), U55C and Kintex-7 (4 GiB) images interleave
+    every address over all controllers in hardware (#1441), so any contiguous
+    range of a few
     granules already uses all of them and where an engine's data sits does not
     change its bandwidth. Their multi-core maps are therefore plain sequential
     windows. Only older Kintex-7 images reporting less than 4 GiB are not.
@@ -468,6 +472,8 @@ def dram_interleaved() -> bool:
         user_dma_core.configure_clock_from_hardware()
     cores = user_dma_core.ANDROMEDA_CORE_COUNT
     if cores in (ALVEO_BOARD_CORES, ALVEO_U55C_BOARD_CORES):
+        return True
+    if (cores, user_dma_core.AVAILABLE_DRAM_SIZE_GB) in ALVEO_U50_REDUCED_PROFILES:
         return True
     if cores == KINTEX7_BOARD_CORES:
         return user_dma_core.AVAILABLE_DRAM_SIZE_GB >= 4
@@ -556,6 +562,8 @@ def board_private_windows(num_engines: int,
                              images retain 256 MiB from DRAM_START_ADDR.
       8 cores   alveo U50    interleaved HBM: 512 MiB per core, one after
       12 cores  alveo U55C   another from 0.
+      4 / 2 cores + 8 GiB    alveo_quad_core / alveo_dual_core U50: same
+                             interleaved HBM map as the 8-core U50.
 
     Any other core count raises: a window map guessed for hardware nobody has
     measured is worse than no map at all.
@@ -599,7 +607,8 @@ def board_private_windows(num_engines: int,
             f"no multi-core DRAM map for a {cores}-core board (HW_INFO reports "
             f"{gib} GB). The maps here are per board: "
             f"{KINTEX7_BOARD_CORES} cores = kintex7, {ALVEO_BOARD_CORES} = "
-            f"Alveo U50, {ALVEO_U55C_BOARD_CORES} = Alveo U55C.")
+            f"Alveo U50, {ALVEO_U55C_BOARD_CORES} = Alveo U55C, 2 or 4 cores "
+            f"with 8 GB = reduced-engine Alveo U50.")
 
     _validate_windows(windows, gib, is_hbm=gib >= 4)
     _require_reserve_clear(windows, reserve, f"{cores}-core board")
@@ -687,11 +696,11 @@ def model_multicore_layout(num_engines: int, model_bytes: int = 2 << 30,
     gib = user_dma_core.AVAILABLE_DRAM_SIZE_GB
     dram_base = 0
     window_bytes = MULTICORE_WINDOW_BYTES
-    if user_dma_core.HW_INFO_RAW in KU5P_TWO_ENGINE_HW_INFO:
+    if user_dma_core.hardware_profile_word(user_dma_core.HW_INFO_RAW) in KU5P_TWO_ENGINE_HW_INFO:
         dram_base = user_dma_core.DRAM_START_ADDR
         window_bytes = KU5P_MODEL_WINDOW_BYTES
     elif (cores, gib) not in {(KINTEX7_BOARD_CORES, 4), (ALVEO_BOARD_CORES, 8),
-                              (ALVEO_U55C_BOARD_CORES, 16)}:
+                              (ALVEO_U55C_BOARD_CORES, 16)} | ALVEO_U50_REDUCED_PROFILES:
         raise ValueError(f"no multi-core model map for {cores} cores / {gib} GiB")
     if not 1 <= num_engines <= cores:
         raise ValueError(f"num_engines must be 1..{cores}, got {num_engines}")
@@ -981,7 +990,7 @@ class PrivateArena:
                     raise ValueError(
                         f"private windows overlap at 0x{b1:X} "
                         f"(0x{b0:X}..0x{b0 + n0:X} already claimed)")
-            for base, nbytes in windows:
+            for base, _nbytes in windows:
                 if base % PRIVATE_ALIGN:
                     raise ValueError(
                         f"window base 0x{base:X} must be "
@@ -1585,7 +1594,7 @@ def can_split(N: int, num_engines: int) -> bool:
     K/V projections are N=256, i.e. 4 blocks, so they cap out at 4 engines however many
     the board has, while the rest of the decoder shards to 8.
     """
-    return num_engines == 1 or (N % COL_ALIGN == 0 and N // COL_ALIGN >= num_engines)
+    return num_engines == 1 or (N % COL_ALIGN == 0 and num_engines <= N // COL_ALIGN)
 
 
 def max_shards(N: int) -> int:
@@ -2702,7 +2711,7 @@ class MultiEngineScheduler:
             return split + [(H, 0)] * (n_all - len(split))
 
         if mode == "qheads":
-            assert H >= n, (
+            assert n <= H, (
                 f"split_heads(mode='qheads'): H={H} head(s) is fewer than "
                 f"{n} engine(s); pass max_engines<={H} to run the region on a "
                 f"subset and leave the rest idle at the barrier.")
@@ -2996,7 +3005,7 @@ class MultiEngineScheduler:
             return
         # Row pitch must be AXI-beat aligned or a row offset lands mid-beat.
         row_bytes = N * 2
-        split_ok = (parallel and M >= self.num_engines
+        split_ok = (parallel and self.num_engines <= M
                     and row_bytes % AXI_BEAT_BYTES == 0)
 
         self.barrier()
@@ -3230,7 +3239,7 @@ class MultiEngineScheduler:
             for wi, (w, addr, blob) in enumerate(prepared, start=1):
                 written = w.write_captured_instructions_to_dram(addr)
                 if written != len(blob):
-                    raise IOError(
+                    raise OSError(
                         f"worker {wi} ISA write returned {written} of {len(blob)} bytes")
             for w, _addr, blob in prepared:
                 w.allocate_program_dram(len(blob))
@@ -3298,7 +3307,7 @@ class MultiEngineScheduler:
                         self._persistent_preamble[idx])
                     expected = ue.get_capture_instruction_size_bytes()
                     if written != expected:
-                        raise IOError(
+                        raise OSError(
                             f"engine {idx} runtime preamble write returned "
                             f"{written} of {expected} bytes")
                 finally:
@@ -3356,7 +3365,7 @@ class MultiEngineScheduler:
                 written = w.write_captured_instructions_to_dram(preamble_addr)
                 expected = w.get_capture_instruction_size_bytes()
                 if written != expected:
-                    raise IOError(
+                    raise OSError(
                         f"worker {wi + 1} runtime preamble write returned "
                         f"{written} of {expected} bytes")
             finally:
@@ -3697,7 +3706,7 @@ class MultiEngineScheduler:
                     self._check_isa_fits(engine_idx, addr, size)
                 written = ue.write_captured_instructions_to_dram(addr)
                 if written != size:
-                    raise IOError(
+                    raise OSError(
                         f"engine {engine_idx} reusable flag-clear write returned "
                         f"{written} of {size} bytes")
                 if cached is None:
@@ -3848,7 +3857,7 @@ class MultiEngineScheduler:
                     self._check_isa_fits(engine_idx, addr, size)
                 written = ue.write_captured_instructions_to_dram(addr)
                 if written != size:
-                    raise IOError(
+                    raise OSError(
                         f"engine {engine_idx} flag-preclear write returned "
                         f"{written} of {size} bytes")
                 ue.allocate_program_dram(size)
@@ -3948,7 +3957,7 @@ class MultiEngineScheduler:
         # this the first engines get written and the failure lands mid-scatter, leaving
         # some arenas holding this weight and others not -- a state that reads as
         # garbage rather than as an error.
-        for engine_idx, (col_offset, cols) in enumerate(splits):
+        for engine_idx, (_col_offset, cols) in enumerate(splits):
             need = int(cols * K * eb) * layers
             if has_scale:
                 need += (cols * K // COL_ALIGN) * 2 * layers
@@ -4037,7 +4046,7 @@ class MultiEngineScheduler:
         splits = self.split_cols(N, remainder=remainder, max_engines=max_engines)
         sw = ShardedWeight(name=name, K=K, N=N, layers=layers, data_type=data_type)
 
-        for engine_idx, (col_offset, cols) in enumerate(splits):
+        for engine_idx, (_col_offset, cols) in enumerate(splits):
             need = int(cols * K * eb) * layers
             if has_scale:
                 need += (cols * K // COL_ALIGN) * 2 * layers
@@ -4077,7 +4086,7 @@ class MultiEngineScheduler:
                 put = self.primary.dma_write(
                     user_dma_core.DMA_DEVICE_H2C, dst, w_slice, shard.layer_stride)
                 if put != shard.layer_stride:
-                    raise IOError(f"{name}: shard write to 0x{dst:X} wrote {put} of "
+                    raise OSError(f"{name}: shard write to 0x{dst:X} wrote {put} of "
                                  f"{shard.layer_stride} B")
                 if not has_scale:
                     continue
@@ -4091,7 +4100,7 @@ class MultiEngineScheduler:
                 put = self.primary.dma_write(
                     user_dma_core.DMA_DEVICE_H2C, dst, s_slice, shard.scale_layer_stride)
                 if put != shard.scale_layer_stride:
-                    raise IOError(f"{name}: scale write to 0x{dst:X} wrote {put} of "
+                    raise OSError(f"{name}: scale write to 0x{dst:X} wrote {put} of "
                                  f"{shard.scale_layer_stride} B")
 
         self._weights[name] = sw
@@ -4129,10 +4138,10 @@ class MultiEngineScheduler:
         buf = bytearray(size_bytes)
         got = self.primary.dma_read(user_dma_core.DMA_DEVICE_C2H, src_addr, buf, size_bytes)
         if got != size_bytes:
-            raise IOError(f"shard copy: read 0x{src_addr:X} returned {got} of {size_bytes} B")
+            raise OSError(f"shard copy: read 0x{src_addr:X} returned {got} of {size_bytes} B")
         put = self.primary.dma_write(user_dma_core.DMA_DEVICE_H2C, dst_addr, buf, size_bytes)
         if put != size_bytes:
-            raise IOError(f"shard copy: write 0x{dst_addr:X} returned {put} of {size_bytes} B")
+            raise OSError(f"shard copy: write 0x{dst_addr:X} returned {put} of {size_bytes} B")
 
     def worker_flops(self, sw: ShardedWeight, M: int = 1) -> int:
         """FLOPs contributed by engines 1..N-1 for one invocation of ``sw``.
@@ -4391,7 +4400,7 @@ class MultiEngineScheduler:
         """
         out = {}
         for idx, ops in self._persistent_colmatmat_regs.items():
-            for op_id, (n_off, cols, r) in ops.items():
+            for op_id, (n_off, _cols, r) in ops.items():
                 op = self._colmatmat_ops[op_id]
                 out.setdefault(idx, []).append(
                     (r["b"], user_dma_core.ue_35bit_addr_shifter(
@@ -4663,7 +4672,7 @@ class MultiEngineScheduler:
             try:
                 written = ue.write_captured_instructions_to_dram(addr)
                 if written != size:
-                    raise IOError(
+                    raise OSError(
                         f"engine {idx} persistent program upload wrote "
                         f"{written} of {size} bytes")
             finally:
@@ -4862,7 +4871,7 @@ class MultiEngineScheduler:
             try:
                 written = ue.write_captured_instructions_to_dram(addr)
                 if written != size:
-                    raise IOError(f"engine {idx} rows program upload wrote "
+                    raise OSError(f"engine {idx} rows program upload wrote "
                                   f"{written} of {size} bytes")
             finally:
                 ue.clear_capture_buffer()
@@ -4897,7 +4906,7 @@ class MultiEngineScheduler:
                     self._check_isa_fits(idx, addr, size)
                 written = ue.write_captured_instructions_to_dram(addr)
                 if written != size:
-                    raise IOError(
+                    raise OSError(
                         f"engine {idx} reset write returned {written} of {size} bytes")
             finally:
                 ue.clear_capture_buffer()
@@ -4947,7 +4956,7 @@ class MultiEngineScheduler:
         buf = bytearray(64)
         got = self.primary.dma_read(user_dma_core.DMA_DEVICE_C2H, base, buf, 64)
         if got != 64:
-            raise IOError(f"bf16 read at 0x{base:X} returned {got} of 64 bytes")
+            raise OSError(f"bf16 read at 0x{base:X} returned {got} of 64 bytes")
         # bf16 is the high 16 bits of an fp32, so widening is exact: append 16 zero bits.
         bits = int.from_bytes(buf[off:off + 2], "little") << 16
         return struct.unpack("<f", bits.to_bytes(4, "little"))[0]

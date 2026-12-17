@@ -101,7 +101,7 @@ def assert_card_alive(engines):
         if v == 0xFFFFFFFF:
             raise SystemExit(
                 f"CARD WEDGED: engine {i} hw register reads 0xFFFFFFFF. "
-                f"Stop and run `bash rescan_xilinx.sh` (needs sudo).")
+                f"Stop and run `bash fpga/rescan_xilinx.sh` (needs sudo).")
 
 
 def _alloc_params(ue, nbytes):

@@ -65,7 +65,7 @@ def fixture_payload(layout=LEGACY_LAYOUT):
                     program_address=layout.model_base + offset, program_offset=offset,
                     program_size=len(program), program_sha256=hashlib.sha256(program).hexdigest(),
                     parameter_bytes=parameters, instructions=len(engine.capture_buffer), halt_index=3,
-                    axi_data_width_bits=256, compiled_samples=samples, code_frames=frames,
+                    axi_data_width_bits=256, activation_bank_rows=udc.URAM_ROWS, compiled_samples=samples, code_frames=frames,
                     input_address=layout.input_base, input_bytes=wave_bytes,
                     output_address=layout.tensor_base, output_bytes=output_bytes,
                     tokens_address=layout.tensor_base + wave_bytes, tokens_offset=wave_bytes,

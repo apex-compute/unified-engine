@@ -1,0 +1,282 @@
+{
+  "fixed_isa_regs": {
+    "V_CACHE_SIZE_REG": 1,
+    "ROPE_SIZE_REG": 2,
+    "TMP_REG": 3,
+    "GPR_SEQ_LEN_REG": 4,
+    "GPR_Q_SEQ_LEN_REG": 5,
+    "GPR_BUCKET_IDX_REG": 6
+  },
+  "lm": {
+    "hidden_size": 2048,
+    "num_layers": 28,
+    "num_heads": 16,
+    "num_kv_heads": 8,
+    "group_size": 2,
+    "head_dim": 128,
+    "intermediate_size": 6144,
+    "vocab_size": 135168,
+    "rope_theta": 100000000.0,
+    "mrope_section": [
+      24,
+      20,
+      20
+    ],
+    "mrope_interleaved": true,
+    "rms_norm_eps": 1e-05,
+    "max_position_embeddings": 4096
+  },
+  "vision": {
+    "hidden_size": 1152,
+    "num_layers": 27,
+    "num_heads": 12,
+    "head_dim": 64,
+    "head_dim_padded": 128,
+    "intermediate_size": 3200,
+    "intermediate_size_padded": 3200,
+    "patch_size": 16,
+    "patch_dim": 768,
+    "pos_embed_grid": 16,
+    "layer_norm_eps": 1e-06,
+    "image_groups": [
+      {
+        "cameras": [
+          6
+        ],
+        "count": 5,
+        "resize_hw": [
+          21,
+          36
+        ],
+        "patches_hw": [
+          20,
+          36
+        ],
+        "merge": 2,
+        "num_patches": 720,
+        "num_patches_padded": 768,
+        "tokens": 180
+      },
+      {
+        "cameras": [
+          1
+        ],
+        "count": 5,
+        "resize_hw": [
+          15,
+          24
+        ],
+        "patches_hw": [
+          14,
+          24
+        ],
+        "merge": 2,
+        "num_patches": 336,
+        "num_patches_padded": 384,
+        "tokens": 84
+      },
+      {
+        "cameras": [
+          0,
+          2,
+          3,
+          5
+        ],
+        "count": 12,
+        "resize_hw": [
+          6,
+          12
+        ],
+        "patches_hw": [
+          6,
+          12
+        ],
+        "merge": 3,
+        "num_patches": 72,
+        "num_patches_padded": 128,
+        "tokens": 8
+      }
+    ],
+    "num_patches_total": 6144,
+    "o_proj_in": 768,
+    "adapter_rank": 64
+  },
+  "connector": {
+    "note": "front cameras (1, 6): the projector the base emitters and the Strassen fc2 are sized for",
+    "pixel_shuffle_scale_factor": 2,
+    "input_size": 4608,
+    "hidden_size": 11520,
+    "output_size": 2048,
+    "num_tokens": 1416,
+    "pre_norm": "layer_norm"
+  },
+  "model": {
+    "max_context_size": 1920,
+    "prefill_max_seq_len": 1792,
+    "max_new_tokens": 0,
+    "stop_token_ids": [
+      135084
+    ],
+    "traj_token_range": [
+      131072,
+      135071
+    ],
+    "eos_token_id": 11
+  },
+  "ops": {
+    "norm": "rms",
+    "rope": "hf_core",
+    "mlp": "relu2",
+    "attn": "prefill_flash",
+    "causal": true,
+    "mlp_bias": false,
+    "lm_quant": "q4_64",
+    "vision_quant": "4-bit in the file, run as its bf16 dequantized weights",
+    "expert_quant": "bf16"
+  },
+  "quantization": {
+    "q4_64": {
+      "block_size": 64,
+      "bits": 4,
+      "scale_divisor": 7.0,
+      "range": [
+        -8,
+        7
+      ]
+    },
+    "fp4_e2m1": {
+      "block_size": 64,
+      "max_value": 6.0,
+      "table": [
+        0.0,
+        0.5,
+        1.0,
+        1.5,
+        2.0,
+        3.0,
+        4.0,
+        6.0,
+        0.0,
+        -0.5,
+        -1.0,
+        -1.5,
+        -2.0,
+        -3.0,
+        -4.0,
+        -6.0
+      ]
+    }
+  },
+  "dram_layout": {
+    "convention": "offsets from DRAM_START_ADDR 0x80000000; usable 0x0..0x100000000",
+    "selected": "apex-alpamini",
+    "params_dram_base": "0x00000000",
+    "tensor_dram_base": "0xB4000000",
+    "program_dram_base": "0xE8000000",
+    "budget_mb": {
+      "note": "estimates from the weight shapes; the run prints the measured totals",
+      "vision_bf16": 597,
+      "projector_front_bf16": 153,
+      "projector_side_bf16": 203,
+      "projector_strassen_leaves": 83,
+      "lm_if4": 562,
+      "lm_head_if4": 147,
+      "lm_strassen_sums": 190,
+      "expert_bf16": 396,
+      "slot_lora_bf16": 220,
+      "params_total": 2551,
+      "tensor_region": 832,
+      "program_region": 384
+    }
+  },
+  "paths": {
+    "hf_model_repo": "nvidia/Alpamayo2-Edge",
+    "variant_weights": "~/apex-alpamini-release/apex-alpamini.safetensors"
+  },
+  "defaults": {
+    "dev": "xdma0",
+    "cycle_ns": 5.63,
+    "max_seq": 1920
+  },
+  "hw_notes": [
+    "apex-alpamini = alpamini refit for this accelerator: 64-lane vision heads, hardware GELU, 4-bit vision / projectors / LM, LM MLP 6144, 3x3 merge on the side and rear cameras",
+    "vision q/k/v 768 = 12 heads x 64: o_proj reads 768 lanes (whole blocks, no pad). q/k still go through the strip write-back into 128-lane slots (64 real + 64 zero), the path proven with 72-lane heads; --head-lanes 64 drops the pad lanes",
+    "vision mlp 3200 = 50 x 64: no pad; runs as 5 fc1 / fc2 pairs of 640 lanes",
+    "vision adapter per block: LayerNorm -> 1152 -> 64 (GELU) -> 1152, added to the block output",
+    "vision seq 720 -> 768, 336 -> 384, 72 -> 128 with -inf softmax mask on pad keys; attention is per image (22 runs, 3 shapes)",
+    "front cameras are resized to 21x36 / 15x24 patches and lose their top patch row (20x36, 14x24) so the 2x2 merge divides",
+    "two projectors: 2x2 merge (4608 -> 11520 -> 2048) for cameras 1 and 6, 3x3 merge (10368 -> 8192 -> 2048) for cameras 0, 2, 3, 5; image tokens are no longer patch rows / 4, so every image carries its own token offset",
+    "the tower and both projectors are stored 4-bit in the weights file; this port uploads their dequantized bf16 weights (bit-identical to what the model was evaluated with) and runs the proven bf16 emitters",
+    "LM linears: the file's 4-bit codes are re-packed to the device's IF4 bytes without re-quantizing (int blocks: negative scale; FP4 blocks: positive); only the lm_head is quantized here",
+    "LM MLP 6144 runs as two 3072 halves like the native 9216 (two 4608 halves): the proven op table, and a narrower K per matmul",
+    "past-frame image tokens: 25% kept, a fixed draw (seed 1000, as the model was evaluated); front tele and the t0 frames keep all",
+    "reasoning: 40 learned slots in ONE non-causal pass over [prompt KV ; slots], rank-128 LoRA on the six LM linears for that pass only (bf16 low-rank side path feeding the 4-bit matmul as its bias)",
+    "expert attends [prompt KV ; first n slot KV ; 64 self], n = first slot that predicts <|traj_future_start|> (+1)"
+  ],
+  "action_expert": {
+    "hidden_size": 512,
+    "num_layers": 28,
+    "q_dim": 2048,
+    "kv_dim": 1024,
+    "intermediate_size": 3840,
+    "num_action_tokens": 64,
+    "action_dim": 2,
+    "flow_steps": 10,
+    "fourier_feats": 60
+  },
+  "alpamini": {
+    "variant": "apex",
+    "weights_dir": "~/apex-alpamini-release",
+    "weights_file": "apex-alpamini.safetensors",
+    "format": "apex-alpamini-1",
+    "grids": {
+      "0": [
+        6,
+        12
+      ],
+      "1": [
+        15,
+        24
+      ],
+      "2": [
+        6,
+        12
+      ],
+      "3": [
+        6,
+        12
+      ],
+      "5": [
+        6,
+        12
+      ],
+      "6": [
+        21,
+        36
+      ]
+    },
+    "merge": 3,
+    "front_merge": 2,
+    "front_cams": [
+      1,
+      6
+    ],
+    "vis_head_dim": 64,
+    "keep_frac": 0.25,
+    "thin_exempt": [
+      6
+    ],
+    "thin_seed": 1000,
+    "num_slots": 40,
+    "lora_rank": 128,
+    "lora_alpha": 128.0
+  },
+  "connector_side": {
+    "note": "side / rear cameras (0, 2, 3, 5)",
+    "pixel_shuffle_scale_factor": 3,
+    "input_size": 10368,
+    "hidden_size": 8192,
+    "output_size": 2048,
+    "pre_norm": "layer_norm"
+  }
+}

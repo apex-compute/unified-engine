@@ -3,7 +3,7 @@ import torch
 import torch.nn as nn
 from .residual_vq import ResidualVQ
 from .module import WNConv1d, DecoderBlock, ResLSTM
-from .alias_free_torch import *
+from .alias_free_torch import Activation1d
 from . import activations
 
 def init_weights(m):
@@ -117,7 +117,7 @@ class CodecDecoder(nn.Module):
         """Apply weight normalization module from all of the layers."""
 
         def _apply_weight_norm(m):
-            if isinstance(m, nn.Conv1d) or isinstance(m, nn.ConvTranspose1d):
+            if isinstance(m, (nn.Conv1d, nn.ConvTranspose1d)):
                 torch.nn.utils.weight_norm(m)
 
         self.apply(_apply_weight_norm)

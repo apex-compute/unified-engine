@@ -19,8 +19,6 @@ the full and the sliding (128) window are kept in the bias rows and updated each
 compiled, register-addressed copy of two 64-element templates the host writes.
 """
 import importlib.util
-import json
-import math
 import os
 import sys
 import time

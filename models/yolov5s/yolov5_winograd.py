@@ -81,30 +81,81 @@ def _conv_wino_chunk(tw, ci, co):
                  and 12 * _up((t + 1) * ci * 2, 128) <= _CONV_SRAM_BANK), None)
 
 
-def emit(engine, plan, scratch, zero_address, zero_bytes):
-    source, dest = plan["source"], plan["destination"]
-    ci, co = source.physical_channels, dest.physical_channels
-    size = padded_bytes(source)
+def _padded_map(source, scratch):
+    return _ConvMap(_up(source.height, 2), _up(source.width, 2),
+                    source.physical_channels, 1, 1, scratch)
+
+
+def _emit_padded_rows(engine, plan, scratch, zero_address, zero_bytes, rows=None):
+    """Zero padded-map rows ``rows`` (default: all) and copy the source rows
+    that land in them. Rows are whole 128-byte-multiple pitches, so engines
+    owning disjoint row ranges never share a line."""
+    source = plan["source"]
+    ci = source.physical_channels
+    X = _padded_map(source, scratch)
+    total_rows = _up(source.height, 2) + 2
+    first, stop = (0, total_rows) if rows is None else (rows.start, rows.stop)
+    begin, end = first * X.pitch, stop * X.pitch
     # Each invocation initializes its halo: scratch is shared with other ops.
-    for offset in range(0, size, zero_bytes):
-        take = min(zero_bytes, size - offset)
+    for offset in range(begin, end, zero_bytes):
+        take = min(zero_bytes, end - offset)
         engine.accelerator_memory_to_sram(zero_address, 0, take // 2)
         engine.sram_to_accelerator_memory(0, scratch + offset, take // 2)
-    X = _ConvMap(_up(source.height, 2), _up(source.width, 2), ci, 1, 1, scratch)
-    Y = _ConvMap(dest.height, dest.width, co, 0, 0, dest.address)
     for row in range(source.height):
-        _conv_scopy(engine, source.address + row * source.width * ci * 2,
-                    X.pix(row, 0), source.width, ci * 2)
+        if first <= row + X.hh < stop:
+            _conv_scopy(engine, source.address + row * source.width * ci * 2,
+                        X.pix(row, 0), source.width, ci * 2)
+
+
+def _emit_band(engine, plan, scratch, dm_scratch, row_begin, row_end):
+    """Winograd output rows [row_begin, row_end) with D/M planes in ``dm_scratch``."""
+    source, dest = plan["source"], plan["destination"]
+    ci, co = source.physical_channels, dest.physical_channels
+    X = _padded_map(source, scratch)
+    Y = _ConvMap(dest.height, dest.width, co, 0, 0, dest.address)
     geometry = SimpleNamespace(Ci=ci, Co=co, ph=1, pw=1,
                                Hout=dest.height, Wout=dest.width,
                                wino=dict(gs=1, dim=2, nph=1, npw=1))
     gpr = engine.alloc_isa_reg()
     try:
-        _conv_emit_wino(engine, plan, geometry, X, Y, (0, dest.height, 0, dest.width),
+        _conv_emit_wino(engine, plan, geometry, X, Y, (row_begin, row_end, 0, dest.width),
                         "silu" if plan["operation"]["activate"] else None,
-                        scratch + size, SCRATCH_BYTES, gpr)
+                        dm_scratch, SCRATCH_BYTES, gpr)
     finally:
         engine.release_isa_reg()
+
+
+def emit(engine, plan, scratch, zero_address, zero_bytes):
+    _emit_padded_rows(engine, plan, scratch, zero_address, zero_bytes)
+    _emit_band(engine, plan, scratch, scratch + padded_bytes(plan["source"]),
+               0, plan["destination"].height)
+
+
+def emit_sharded(group, plan, scratch, zero_address, zero_bytes):
+    """Winograd across engines in two rounds.
+
+    1. Padded input map (shared scratch): engines zero + fill disjoint row ranges.
+    2. Output rows in 2-row Winograd tile rows; each engine's band reads the
+       shared padded map (halo rows from round 1) and writes its D/M planes
+       to its OWN scratch: the primary keeps ``scratch + padded_bytes``,
+       workers use their private ``SCRATCH_BYTES`` region.
+    """
+    if group.single:
+        emit(group.primary, plan, scratch, zero_address, zero_bytes)
+        return
+    source, dest = plan["source"], plan["destination"]
+    group.parallel(
+        _up(source.height, 2) + 2,
+        lambda engine, _index, rows: _emit_padded_rows(
+            engine, plan, scratch, zero_address, zero_bytes, rows))
+    primary_dm = scratch + padded_bytes(source)
+
+    def band(engine, index, tile_rows):
+        if group.scratch_bytes(index) and group.scratch_bytes(index) < SCRATCH_BYTES:
+            raise RuntimeError("worker Winograd scratch is smaller than SCRATCH_BYTES")
+        _emit_band(engine, plan, scratch, group.scratch(index, primary_dm),
+                   2 * tile_rows.start, min(2 * tile_rows.stop, dest.height))
+    group.parallel(-(-dest.height // 2), band)
 
 
 def _conv_scopy(e, src, dst, count, chunk, src_jump=0, dst_jump=0):

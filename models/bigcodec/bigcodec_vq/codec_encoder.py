@@ -2,7 +2,7 @@ import torch
 from torch import nn
 import numpy as np
 from .module import WNConv1d, EncoderBlock, ResLSTM
-from .alias_free_torch import *
+from .alias_free_torch import Activation1d
 from . import activations
 
 def init_weights(m):
@@ -29,7 +29,7 @@ class CodecEncoder(nn.Module):
         self.block = [WNConv1d(1, d_model, kernel_size=7, padding=3)]
 
         # Create EncoderBlocks that double channels as they downsample by `stride`
-        for i, stride in enumerate(up_ratios):
+        for _i, stride in enumerate(up_ratios):
             d_model *= 2
             self.block += [EncoderBlock(d_model, stride=stride, dilations=dilations)]
         # RNN

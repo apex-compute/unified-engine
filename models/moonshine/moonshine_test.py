@@ -79,7 +79,6 @@ import hashlib
 import json
 import math
 import os
-import shutil
 import sys
 import time
 
@@ -105,6 +104,7 @@ builtins.print = quiet_print
 report = _original_print
 
 import user_dma_core
+import ue_sram
 from user_dma_core import (
     UE_VECTOR_SIZE, DRAM_INSTRUCTION_ADDR, UnifiedEngine, ue_35bit_addr_shifter,
 )
@@ -854,7 +854,10 @@ class MoonshineEngine(UnifiedEngine):
         (the decode step passes its per-step host-written rows)."""
         ue = ue or self
         row_b = V * BPE
-        for r0, take in self.chunk_ranges(rows, 256):            # 4 tables * 256 rows * 128B = 128KB of URAM B
+        # 4 tables * 256 rows * 128B = 128KB of URAM B, after rope_hf_core_dram's 2 scratch rows;
+        # a quarter bank (1024 rows) holds at most (1024 - 2) // 4 = 255 rows per table.
+        chunk = min(256, (ue_sram.bank_rows() - 2) // 4)
+        for r0, take in self.chunk_ranges(rows, chunk):
             t = (pos0 + r0) * row_b
             cos, slo, shi = tables if tables is not None else (
                 self.w["rope_cos"] + t, self.w["rope_sin_lo"] + t, self.w["rope_sin_hi"] + t)

@@ -1,4 +1,4 @@
-﻿"""
+"""
 Hardware test runner for the Unified Engine.
 
 Runs generic_tests() (memcpy, matmat, transpose, broadcast, layer norm, RMS, RoPE, etc.)
@@ -16,9 +16,115 @@ import os
 import sys
 import random
 from typing import Optional
-from re import S
 import time
-import threading
+
+
+from andromeda_hw_info import INT2_VECTOR_SIZE, LEGACY_VECTOR_SIZE
+
+
+def _argument_parser():
+    parser = argparse.ArgumentParser(description='User DMA Operations for Unified Engine')
+    parser.add_argument('--dev', type=str, default='xdma0',
+                        help='DMA device name or alias (e.g., xdma0, efinix_m2). Default: xdma0')
+    parser.add_argument('--base-addr', type=lambda x: int(x, 0), default=None,
+                        help='AXI-Lite register base address (default: device-specific).')
+    parser.add_argument(
+        '--ext',
+        action='store_true',
+        help='Run extended operator sweeps for the selected 64- or 128-lane geometry (slow).',
+    )
+    parser.add_argument(
+        '--multi-core', type=int, default=None,
+        help='Number of AXI cores to run the multi-engine tests (and '
+             'software_reset_test) on. Default: every engine HW_INFO reports. '
+             'Pass N to use only the first N of them -- e.g. --multi-core 8 on '
+             'the 12-core U55C build -- or to clear all engines a hung '
+             'multi-core run left spin-waiting (llama3.2_1b --multi-core 2 -> '
+             '--multi-core 2). It does NOT change the board signature: the '
+             'DRAM layout still follows the engine count HW_INFO reports.',
+    )
+    parser.add_argument(
+        '--single-core-only', action='store_true',
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        '--summary-path', default='user_hw_test_summary.md',
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        '--test-name-suffix', default='',
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        '--tests',
+        type=str,
+        default=None,
+        help=(
+            'Comma-separated subset of tests to run after software_reset '
+            '(skips the rest of the suite). Names: dram_stride_en, '
+            'dram_stride_wb, dram_unaligned_stride_en, dram_unaligned_stride_wb, '
+            'dram_unaligned_memcpy, dram_partial_length_memcpy, '
+            'dram_unaligned_read_write_speed, dram_unaligned_access, '
+            'matmat_wide_k, int2 (128-lane dot/dequantization), '
+            'fp16 (PyTorch FP16 and mixed BF16/FP16), or alias dma_unaligned '
+            'for the unaligned+partial+stride-unaligned set.'
+        ),
+    )
+    parser.add_argument('--dua-groups', default=None,
+                        help='dram_unaligned_access: comma list of groups; "group:substr" filters that group')
+    parser.add_argument('--dua-only', default=None,
+                        help='dram_unaligned_access: run only entries whose label contains this text')
+    parser.add_argument('--dua-full', action='store_true',
+                        help='dram_unaligned_access: print every entry in the final table, not just failures')
+    parser.add_argument('--dua-list', action='store_true',
+                        help='dram_unaligned_access: list groups and entry labels, then exit (no board access)')
+    return parser
+
+
+def _select_test_geometry(args):
+    """Choose the immutable host ABI before importing the driver or torch."""
+    from andromeda_hw_info import probe_hardware_info
+    int2 = os.environ.get("ANDROMEDA_INT2")
+    if int2 not in (None, "0", "1"):
+        raise RuntimeError("ANDROMEDA_INT2 must be 0 or 1")
+    selected = os.environ.get("ANDROMEDA_VECTOR_SIZE")
+    if selected is not None and selected not in (str(LEGACY_VECTOR_SIZE), str(INT2_VECTOR_SIZE)):
+        raise RuntimeError("ANDROMEDA_VECTOR_SIZE must be 64 or 128")
+    if int2 is not None:
+        int2_lanes = str(INT2_VECTOR_SIZE if int2 == "1" else LEGACY_VECTOR_SIZE)
+        if selected is not None and selected != int2_lanes:
+            raise RuntimeError(
+                f"ANDROMEDA_INT2={int2} contradicts ANDROMEDA_VECTOR_SIZE={selected}")
+    info = probe_hardware_info(args.dev, args.base_addr)
+    lanes = str(info.vector_size)
+    expected_int2 = "1" if info.vector_size == INT2_VECTOR_SIZE else "0"
+    if selected is not None and selected != lanes:
+        raise RuntimeError(
+            f"HW_INFO reports {lanes} lanes but ANDROMEDA_VECTOR_SIZE={selected}; "
+            "unset the override to select tests from the programmed device")
+    if int2 is not None and int2 != expected_int2:
+        raise RuntimeError(
+            f"HW_INFO reports {lanes} lanes but ANDROMEDA_INT2={int2}; "
+            "unset the override to select tests from the programmed device")
+    for base in ("engine_config", "user_dma_core", "quant_lib", "nn_lib"):
+        for name in (base, "pcie_utils." + base):
+            module = sys.modules.get(name)
+            if module is not None and getattr(module, "UE_VECTOR_SIZE", info.vector_size) != info.vector_size:
+                raise RuntimeError(f"{name} already uses another lane geometry; start a fresh process")
+    os.environ["ANDROMEDA_INT2"] = expected_int2
+    os.environ["ANDROMEDA_VECTOR_SIZE"] = lanes
+    return info
+
+
+if __name__ == "__main__":
+    parser = _argument_parser()
+    args = parser.parse_args()
+    if not args.dua_list:
+        try:
+            _select_test_geometry(args)
+        except (OSError, RuntimeError, ValueError) as error:
+            parser.error(str(error))
+
 from read_trace import (
     INST_LINE_WORDS,
     TRACE_QUEUE_BIT,
@@ -33,12 +139,12 @@ from attention_reference import (
     fp32_attention_reference,
     snr_db as attention_snr_db,
 )
+from engine_config import URAM_B_BASE, UE_ROW_BYTES
 
 from user_dma_core import (
     ALU_MODE_SET,
     DMA_DEVICE_C2H,
     DMA_DEVICE_H2C,
-    DMA_DEVICE_USER,
     CONV_GEOMETRY_LIVE_CSR,
     CONV_GEOMETRY_QUEUE_CONFIG,
     INSTRUCTION_CONFIG,
@@ -57,16 +163,14 @@ from user_dma_core import (
     PBI_MODE_REG,
     REGFILE_R1_LOOP,
     TYPE,
-    UE_MODE,
     UE_INT_REG,
     UE_MODE,
     URAM_FULL_ELEMENTS,
+    ue_dot_z_rows,
     URAM_NEAR_FULL_ELEMENTS,
+    URAM_HW_NEAR_FULL_ELEMENTS,
     URAM_HALF_ELEMENTS,
-    URAM_NEAR_FULL_ELEMENTS,
     URAM_SECTION,
-    URAM_WRITE_SRC,
-    WB_PADDING_ZERO,
     calculate_snr,
     conv2d_pack_activation_map,
     conv2d_pack_weight_stream,
@@ -91,6 +195,7 @@ from user_dma_core import (
     UE_STRIDE_CHUNK_MAX_BYTES,
     UE_STRIDE_JUMP_MAX_BYTES,
     URAM_NEAR_FULL_SIZE,
+    URAM_ROWS,
     set_dma_device,
     UnifiedEngine,
     UE_FMAX_CONTEXT_SIZE,
@@ -115,6 +220,8 @@ from user_dma_core import (
 # ---------------------------------------------------------------------------
 TEST_RESULTS = []
 _TEST_NAME_SUFFIX = ""
+_TEST_SUITE_LABEL = None
+_TEST_SCOPE_NOTES = ()
 
 # Incremented by _run_rng_matched_pair; stamped into each record_test call so
 # the summary can pair legacy/dynamic results without name/dims matching.
@@ -144,17 +251,23 @@ GEMMA3_HARDWARE_PENALTY_FACTOR = 1.02
 # Refreshed 2026-08-19 for the proper-GQA prefill (per-head loop over the compact
 # K/V; the old duplicate-KV + plain-tril path under-weighted the diagonal token
 # for non-last query heads). The legacy/streaming/matmatmul labels all share it.
+# Golden refreshed 2026-12-16: the output norm now carries Gemma3RMSNorm's (1 + w)
+# offset (it was written as w), so greedy decode follows HF's reasoning.
 GEMMA3_EXPECTED_TEXT = (
-    "If you add 3 to both sides of the equation, you get:\n\n"
-    "x + 3 + 3 = 5 + 3\n\n"
-    "This simplifies to:\n\n"
-    "x + 6 = 8\n\n"
-    "Now, subtract 6 from both sides:\n\n"
-    "x = 8 - 6\n\n"
+    "Let the equation be:\n"
+    "x + 3 = 5\n\n"
+    "To find the value of x, we need to isolate it.\n"
+    "Subtract 3 from both sides of the equation:\n"
+    "x + 3 - 3 = 5 - 3\n"
+    "x = 2\n\n"
     "Therefore, x = 2\n\n"
-    "So the answer is **2**"
+    "To verify, substitute x = 2 into the equation:\n"
+    "2 + 3 = 5\n"
+    "5 = 5\n\n"
+    "So, the solution is x = 2.\n\n"
+    "Final Answer: The final answer is $\\boxed{2}$"
 )
-GEMMA3_EXPECTED_TOKENS = 76
+GEMMA3_EXPECTED_TOKENS = 115
 
 # Peak (1st-token) decode ceiling for the default kernel config, in cycles/token
 # so it is clock-independent. Multi-core limits are measured separately below.
@@ -381,6 +494,9 @@ def write_test_summary(path: str = "user_hw_test_summary.md") -> None:
         *[fmt_row(cells, merge) for cells, merge in rows],
     ]
     text = "\n".join(lines) + "\n"
+    if _TEST_SUITE_LABEL:
+        scope = "\n".join(f"- {note}" for note in _TEST_SCOPE_NOTES)
+        text = f"CI_TEST_SUITE={_TEST_SUITE_LABEL}\n\n{scope}\n\n" + text
 
     # Dynamic vs legacy geomean summary
     ratios, abnormal_snr = [], []
@@ -459,7 +575,6 @@ def matmat_mul_two_engine_flag_check_test(
     Shard A along the M dimension and run the two halves on engine0/engine1
     in parallel, both multiplied by the same B.
     """
-    import user_dma_core
 
     assert M % 2 == 0, f"M must be even for two-engine sharding, got {M}"
     M_three_fourth = M * 3 // 4
@@ -561,12 +676,11 @@ def matmat_mul_multi_engine_flag_check_test(M: int, K: int, N: int, num_engines:
     shared_read=True: every engine DMA-reads the SAME DRAM buffer (engine 0's),
     stressing concurrent reads to a single memory location.
     """
-    import user_dma_core
 
     ues, _dram_bases = _make_multi_engine_ues(num_engines)
 
     a_addrs = []
-    for i, ue in enumerate(ues):
+    for _i, ue in enumerate(ues):
         # ue.software_reset()
         a_addrs.append(ue.allocate_tensor_dram(1 * 1024 * 1024))
     if shared_read:
@@ -1042,16 +1156,6 @@ def matmat_mul_multi_cores_unified_test(
             f"silu_enable={silu_enable}, sigmoid_enable={sigmoid_enable}, dynamic={dynamic}"
         )
 
-        trace_suffix = (
-            f"{K}_{N}_{'softmax_enabled' if softmax_enable else 'softmax_disabled'}_"
-            f"{'gelu_enabled' if gelu_enable else 'gelu_disabled'}_"
-            f"{'silu_enabled' if silu_enable else 'silu_disabled'}_"
-            f"{'sigmoid_enabled' if sigmoid_enable else 'sigmoid_disabled'}"
-        )
-        # for i, ue in enumerate(ues):
-        #     generate_trace(
-        #         ue, f"matmat_mul_multi_cores_trace_engine{i}_{m_shards[i]}_{trace_suffix}.csv")
-
         output = torch.cat([
             ue.dma_from_accelerator_memory(out_addr, (m_engine, N))
             for ue, out_addr, m_engine in zip(ues, out_addrs, m_shards)
@@ -1145,7 +1249,7 @@ def matmat_mul_multi_cores_unified_test(
         return latency_us, flop_rate_gflops, snr_combined
 
     for M, K, N in runtime_list:
-        assert M >= num_engines, \
+        assert num_engines <= M, \
             f"M must be at least num_engines for multi-core execution, got M={M}, num_engines={num_engines}"
         assert K % UE_VECTOR_SIZE == 0 and N % UE_VECTOR_SIZE == 0, \
             "runtime K and N must be multiples of 64"
@@ -1411,9 +1515,9 @@ def quantized_matmat_mul_multi_cores_test(runtime_list=None, num_engines: int = 
                         gflops=gflops)
             _CURRENT_PAIR_ID = None
 
-    print(f"\n=== quantized_matmat_mul_multi_cores_test summary "
-          f"(private per-core weights, N-sharded; speedup vs 1-core FPGA time; "
-          f"%peak vs each leg's own engine-count peak) ===")
+    print("\n=== quantized_matmat_mul_multi_cores_test summary "
+          "(private per-core weights, N-sharded; speedup vs 1-core FPGA time; "
+          "%peak vs each leg's own engine-count peak) ===")
     header = (f"{'shape (MxKxN)':<20}{'leg':<24}{'eng':>5}"
               f"{'latency(us)':>14}{'GFLOPS':>12}{'%peak':>9}"
               f"{'SNR(dB)':>10}{'speedup':>10}")
@@ -1670,7 +1774,7 @@ def matmat_mul_unified_test(
         if log_enable:                 flops += m * n * 2
         return flops
 
-    for (mm, kk, nn) in runtime_list:
+    for (_mm, kk, nn) in runtime_list:
         assert kk % UE_VECTOR_SIZE == 0 and nn % UE_VECTOR_SIZE == 0, "runtime K and N must be multiples of 64"
 
     M_template = UE_VECTOR_SIZE
@@ -1682,7 +1786,7 @@ def matmat_mul_unified_test(
     # =========================================================================
     print(f"\n{'#'*64}")
     print(f"# Dynamic [{tag}] template M={M_template}, K={K_template}, N={N_template}")
-    print(f"# (interleaved with legacy runs)")
+    print("# (interleaved with legacy runs)")
     print(f"{'#'*64}")
 
     def _run_dynamic(m, k, n):
@@ -2679,13 +2783,12 @@ def patching_test():
 
     C, H, W = 3, 384, 384
     patch_h, patch_w = 4, 4
-    K, N = 1024, 64
-    block_size = 64
+    K, N = C * patch_h * UE_VECTOR_SIZE, UE_VECTOR_SIZE
     data_type = TYPE.IF4
     int_variant = True  # legacy patching test used INT4 codes
-    patches_per_group = 16
+    patches_per_group = UE_VECTOR_SIZE // patch_w
 
-    # Build 16 identity-like weight matrices (same as user_dma_ops.patching)
+    # Build one identity-like projection per patch in a vector-width group.
     matrix_dram_addrs = []
     scale_dram_addrs = []
     for matrix_idx in range(patches_per_group):
@@ -2907,7 +3010,9 @@ def if4_if8_tests():
         expected = (value_table.to(torch.float32) * abs_scale).to(torch.bfloat16)
         expected = expected.repeat(reps)[:M]
 
-        snr_db = math.inf if torch.allclose(expected, output, atol=0, rtol=0, equal_nan=True) else 0
+        exact = torch.allclose(expected, output, atol=0, rtol=0, equal_nan=True)
+        assert exact, f"{type_str}: dequantization must exactly match all quantized values"
+        snr_db = math.inf
 
         record_test(f"if4_if8-{type_str}",
                     f"M={M}, scale={scale_value}, all_q_values",
@@ -3077,7 +3182,9 @@ def if4_if8_mixed_sign_test():
                                         * abs(float(scales_bf16[b].item()))
                                         ).to(torch.bfloat16)
 
-            snr_db = math.inf if torch.allclose(expected, output, atol=0, rtol=0, equal_nan=True) else 0
+            exact = torch.allclose(expected, output, atol=0, rtol=0, equal_nan=True)
+            assert exact, f"{width_str}-{pattern_name}: mixed-scale dequantization mismatch"
+            snr_db = math.inf
             record_test(f"if4_if8_mixed-{width_str}-{pattern_name}",
                         f"M={M}, num_blocks={num_blocks}",
                         snr_db=snr_db)
@@ -3213,7 +3320,7 @@ def tq4_dequantize_test():
         ue.reset_tensor_dram_addr()
 
 
-def tq4_dot_product_test(K: int = 64, N: int = 64):
+def tq4_dot_product_test(K: int = UE_VECTOR_SIZE, N: int = UE_VECTOR_SIZE):
     """
     TQ4 dot product coverage.
 
@@ -3274,12 +3381,12 @@ def tq4_dot_product_test(K: int = 64, N: int = 64):
         A_DRAM_ADDR = ue.allocate_tensor_dram(K * 2)
         OUTPUT_DRAM_ADDR = ue.allocate_tensor_dram(N * 2)
 
-        URAM_B_BASE_SRAM_ADDR = 0x80000
+        URAM_B_BASE_SRAM_ADDR = URAM_B_BASE
         # URAM line size = 128 bytes. Reserve URAM-B row 0 for the codebook
         # and write outputs starting at row 1 so subsequent ops keep finding
         # the codebook in URAM-B[0] (the auto-load FSM re-reads it on every
         # DEQUANTIZE / DOT_PRODUCT dma_start).
-        OUTPUT_SRAM_WB_ADDR = URAM_B_BASE_SRAM_ADDR + 0x80
+        OUTPUT_SRAM_WB_ADDR = URAM_B_BASE_SRAM_ADDR + UE_ROW_BYTES
 
         ue.start_capture()
         ue.load_tq4_codebook(codebook_dram_addr)
@@ -3505,8 +3612,8 @@ def tq4_dot_product_variant_tests():
         A_DRAM_ADDR = ue.allocate_tensor_dram(K * 2)
         OUTPUT_DRAM_ADDR = ue.allocate_tensor_dram(N * 2)
 
-        URAM_B_BASE_SRAM_ADDR = 0x80000
-        OUTPUT_SRAM_WB_ADDR = URAM_B_BASE_SRAM_ADDR + 0x80
+        URAM_B_BASE_SRAM_ADDR = URAM_B_BASE
+        OUTPUT_SRAM_WB_ADDR = URAM_B_BASE_SRAM_ADDR + UE_ROW_BYTES
 
         ue.start_capture()
         ue.load_tq4_codebook(codebook_dram_addr)
@@ -3573,11 +3680,12 @@ def tq4_dot_product_variant_tests():
     # Variant matrix:
     # - Shapes: asymmetric/tall/wide
     # - Inputs: deterministic A/B and non-random scales to catch packing/layout bugs
+    v = UE_VECTOR_SIZE
     variants = [
-        (64, 128, "ones", "tiled", "unit", "64x128-ones"),
-        (128, 64, "alt_sign", "tiled", "unit", "128x64-alt"),
-        (192, 64, "ones", "zeros", "pow2", "192x64-ones-zero-pow2"),
-        (64, 256, "alt_sign", "max", "pow2", "64x256-altsign-max-pow2"),
+        (v, 2 * v, "ones", "tiled", "unit", f"{v}x{2*v}-ones"),
+        (2 * v, v, "alt_sign", "tiled", "unit", f"{2*v}x{v}-alt"),
+        (3 * v, v, "ones", "zeros", "pow2", f"{3*v}x{v}-ones-zero-pow2"),
+        (v, 4 * v, "alt_sign", "max", "pow2", f"{v}x{4*v}-altsign-max-pow2"),
     ]
     for K, N, a_mode, b_mode, scale_mode, label in variants:
         _run_one(K, N, a_mode=a_mode, b_mode=b_mode, scale_mode=scale_mode, label=label)
@@ -3596,8 +3704,8 @@ def tq4_dot_product_onehot_oracle_tests():
     """
     from user_dma_core import DMA_DEVICE_H2C, LALU_MODE
 
-    K = 128
-    N = 64
+    K = 2 * UE_VECTOR_SIZE
+    N = UE_VECTOR_SIZE
     assert K % UE_VECTOR_SIZE == 0
     assert N % UE_VECTOR_SIZE == 0
 
@@ -3612,7 +3720,7 @@ def tq4_dot_product_onehot_oracle_tests():
     )
 
     # Build B indices so each lane is a unique, repeating pattern. Also make
-    # the second 64-lane block different to verify block boundary at 63/64.
+    # the second vector block different to verify the scale-block boundary.
     block0 = torch.tensor([(i * 3) % 16 for i in range(UE_VECTOR_SIZE)], dtype=torch.uint8)
     block1 = torch.tensor([(i * 5 + 7) % 16 for i in range(UE_VECTOR_SIZE)], dtype=torch.uint8)
     row = torch.cat([block0, block1], dim=0)
@@ -3623,7 +3731,7 @@ def tq4_dot_product_onehot_oracle_tests():
 
     # Per-block scales: distinct per-block magnitudes to validate block-id mapping.
     scales = []
-    for n in range(N):
+    for _n in range(N):
         for b in range(blocks_per_row):
             scales.append(0.5 if b == 0 else 2.0)
     scales_bf16 = torch.tensor(scales, dtype=torch.bfloat16)
@@ -3639,7 +3747,11 @@ def tq4_dot_product_onehot_oracle_tests():
         payload[i // 2] = ((v2 & 0xF) << 4) | v1
 
     # Probe indices around block boundary and a few interior lanes.
-    probe_positions = [0, 1, 2, 31, 62, 63, 64, 65, 95, 126, 127]
+    v = UE_VECTOR_SIZE
+    probe_positions = [0, 1, 2, v // 2 - 1, v - 2, v - 1, v, v + 1,
+                       v + v // 2 - 1, 2 * v - 2, 2 * v - 1]
+    if v == 128:
+        probe_positions = sorted(set(probe_positions + [63, 64, 191, 192]))
 
     for pos in probe_positions:
         ue = UnifiedEngine()
@@ -3657,8 +3769,8 @@ def tq4_dot_product_onehot_oracle_tests():
         A_DRAM_ADDR = ue.allocate_tensor_dram(K * 2)
         OUTPUT_DRAM_ADDR = ue.allocate_tensor_dram(N * 2)
 
-        URAM_B_BASE_SRAM_ADDR = 0x80000
-        OUTPUT_SRAM_WB_ADDR = URAM_B_BASE_SRAM_ADDR + 0x80
+        URAM_B_BASE_SRAM_ADDR = URAM_B_BASE
+        OUTPUT_SRAM_WB_ADDR = URAM_B_BASE_SRAM_ADDR + UE_ROW_BYTES
 
         ue.start_capture()
         ue.load_tq4_codebook(codebook_dram_addr)
@@ -3728,8 +3840,8 @@ def tq4_codebook_reload_tests():
     """
     from user_dma_core import DMA_DEVICE_H2C, LALU_MODE
 
-    K = 64
-    N = 64
+    K = UE_VECTOR_SIZE
+    N = UE_VECTOR_SIZE
     assert K % UE_VECTOR_SIZE == 0
     assert N % UE_VECTOR_SIZE == 0
 
@@ -3764,8 +3876,8 @@ def tq4_codebook_reload_tests():
         A_DRAM_ADDR = ue.allocate_tensor_dram(K * 2)
         OUTPUT_DRAM_ADDR = ue.allocate_tensor_dram(N * 2)
 
-        URAM_B_BASE_SRAM_ADDR = 0x80000
-        OUTPUT_SRAM_WB_ADDR = URAM_B_BASE_SRAM_ADDR + 0x80
+        URAM_B_BASE_SRAM_ADDR = URAM_B_BASE
+        OUTPUT_SRAM_WB_ADDR = URAM_B_BASE_SRAM_ADDR + UE_ROW_BYTES
 
         ue.start_capture()
         ue.load_tq4_codebook(codebook_dram_addr)
@@ -4054,7 +4166,7 @@ def if4_if8_dot_product_test(K: int = 64, N: int = 64):
         A_DRAM_ADDR = ue.allocate_tensor_dram(K * 2)
         OUTPUT_DRAM_ADDR = ue.allocate_tensor_dram(N * 2)
 
-        URAM_B_BASE_SRAM_ADDR = 0x80000
+        URAM_B_BASE_SRAM_ADDR = URAM_B_BASE
         OUTPUT_SRAM_WB_ADDR = URAM_B_BASE_SRAM_ADDR
 
         ue.start_capture()
@@ -4098,17 +4210,9 @@ def if4_if8_dot_product_test(K: int = 64, N: int = 64):
 
         output = ue.dma_from_accelerator_memory(OUTPUT_DRAM_ADDR, (N,))
 
-        # Reference: dequantize each row via lookup-table[code] * |scale|,
-        # then dot product against A in bf16 to mirror HW arithmetic.
-        abs_scale = abs(scale_value)
-        codes_2d = flat_codes.view(N, K).to(torch.long)
-        B_dequant = (value_table[codes_2d].to(torch.float32) * abs_scale).to(torch.bfloat16)
-        ref = A @ B_dequant.T
-
-        # Value-by-value check: A is all-ones and B is identity-shaped, so
-        # output[i] must equal the dequantized diagonal code
-        # value_table[diag_codes[i]] * |scale|. Compare each element against
-        # the expected codebook value directly.
+        # A is all-ones and B is identity-shaped, so output[i] must equal the
+        # dequantized diagonal code value_table[diag_codes[i]]. Every config uses
+        # |scale| = 1, so the codebook value is the direct expectation.
         expected = value_table[diag_codes.to(torch.long)]
         mismatches = 0
         snr_db = float('inf')
@@ -4141,7 +4245,7 @@ def dequantize_test(data_type=TYPE.IF4, int_variant: bool = True):
     """
     ue = UnifiedEngine()
 
-    M = 64
+    M = UE_VECTOR_SIZE
     N = 128
 
     if not int_variant:
@@ -4563,7 +4667,7 @@ def conv2d_pytorch_test(name: str, *, c_in: int, oc_count: int,
     OUTPUT_DRAM_ADDR = ue.allocate_tensor_dram(result_lines * UE_VECTOR_SIZE * 2)
 
     ue.start_capture()
-    total_flops = ue.conv2d_core(
+    ue.conv2d_core(
         ACT_DRAM_ADDR, WEIGHTS_DRAM_ADDR, SCALE_DRAM_ADDR, OUTPUT_DRAM_ADDR,
         c_in=c_in, in_h=in_h, in_w=in_w,
         kernel_h=kh, kernel_w=kw, stride_s=stride, pad=pad, pad_h=pad_h,
@@ -4639,7 +4743,7 @@ def maxpool2d_pytorch_test(name: str, *, in_hw: int, kernel: int, stride: int,
     hw = x
     total_cycles = 0
     inst_bytes = 0
-    for stage in range(chain):
+    for _stage in range(chain):
         in_h = hw.shape[1]
         h_pad = in_h + 2 * pad
         out_h = (h_pad - kernel) // stride + 1
@@ -5304,7 +5408,7 @@ def stride_field_width_test(name: str = "stride_field_widths") -> None:
                 n_unrolled += 1
                 # The unrolled path issues contiguous writes, which have no
                 # field limit — but the chunk must still fit the staging bank.
-                assert p['chunk_bytes'] <= URAM_NEAR_FULL_SIZE, (
+                assert p['chunk_bytes'] <= ue_dot_z_rows() * UE_ROW_BYTES, (
                     f"{name}: C={c} {in_h}x{in_w} {p['kind']}-pass chunk "
                     f"{p['chunk_bytes']} B exceeds the URAM staging budget")
     dims = (f"{len(shapes)} shapes, {n_unrolled} passes need the unrolled path, "
@@ -5483,7 +5587,7 @@ def silu_descriptor_contract_test(name: str = "silu_descriptor_contract") -> Non
     bcast = (w[7] >> 5) & 0x3
     rows = w[3] & 0xFFF
     assert (mode, bcast, rows) == (
-        UE_MODE.EXP.value, BROADCAST_MODE.SCALAR_IN_REG.value, 16), \
+        UE_MODE.EXP.value, BROADCAST_MODE.SCALAR_IN_REG.value, 1024 // UE_VECTOR_SIZE), \
         f"{name}: malformed EXP descriptor {(mode, bcast, rows)}"
 
     ue.capture_buffer = []
@@ -6129,7 +6233,8 @@ def queued_conv_config_contract_test(name: str = "queued_conv_config_contract") 
         row_stride=3, col_stride=1, pix_col_step=1, pix_row_step=3,
         gather=True)
     gather4 = udc.pack_conv2d_geometry_words(
-        **gather_geom, c_in=27, blocks_per_pixel=64 * 4, chunks=4)
+        **gather_geom, c_in=(3 * UE_VECTOR_SIZE) // 9 + 1,
+        blocks_per_pixel=64 * 4, chunks=4)
     assert (gather4[1] >> 8) & 0xFFFF == 64, f"{name}: gather OC encoding changed"
     assert (gather4[3] >> 24) & 0x7 == 4, f"{name}: gather chunk encoding changed"
     try:
@@ -6186,7 +6291,7 @@ def queued_conv_config_contract_test(name: str = "queued_conv_config_contract") 
         assert win_h * win_w <= 0x300, (
             f"{name}: YOLO stem activation tile exceeds its URAM allocation")
         output_elements = th * tw * oc_chunk
-        output_lines = (output_elements + 63) // 64
+        output_lines = (output_elements + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE
         assert output_elements <= 0xFFFF and 0x300 + output_lines <= 4096, (
             f"{name}: YOLO stem output tile exceeds capture/URAM capacity")
         coverage[oy0:oy0 + th, ox0:ox0 + tw] += 1
@@ -6205,7 +6310,7 @@ def queued_conv_config_contract_test(name: str = "queued_conv_config_contract") 
     _, _, oc_chunk, tiles = udc.plan_conv2d_layer_tiles(
         c_in=64, oc_count=64, in_h=80, in_w=80,
         kernel_h=3, kernel_w=3, stride_s=1, pad=1,
-        gather=False, wb_uram_addr=2032)
+        gather=False, wb_uram_addr=min(2032, udc.URAM_ROWS // 2))
     tile_h, tile_w = tiles[0][2:4]
     assert oc_chunk * 9 <= udc.SCALE_BRAM_ELEMENTS, (
         f"{name}: channel scale pattern exceeds BRAM capacity")
@@ -6228,7 +6333,7 @@ def queued_conv_config_hardware_test() -> None:
     import torch.nn.functional as F
 
     x = torch.arange(1, 17, dtype=torch.float32).reshape(1, 4, 4)
-    x = x.expand(64, -1, -1).to(torch.bfloat16).contiguous()
+    x = x.expand(UE_VECTOR_SIZE, -1, -1).to(torch.bfloat16).contiguous()
     ref_a = F.max_pool2d(x.float().unsqueeze(0), 3, stride=1)[0].to(torch.bfloat16)
     ref_b = F.max_pool2d(x.float().unsqueeze(0), 2, stride=2)[0].to(torch.bfloat16)
 
@@ -6238,7 +6343,7 @@ def queued_conv_config_hardware_test() -> None:
     out_addr = ue.allocate_tensor_dram(2 * 4 * UE_VECTOR_SIZE * 2, label="queue_cfg_out")
     ue.dma_to_accelerator_memory(act_addr, packed)
 
-    pool_wb_sram = 0x300 << 7
+    pool_wb_sram = 0x300 * UE_ROW_BYTES
     ue.start_capture()
     ue.accelerator_memory_to_sram(
         accelerator_dram_address=act_addr,
@@ -6358,11 +6463,13 @@ def conv_maxpool_pytorch_tests() -> None:
     conv2d_pytorch_test("yolo_ct2_1x1", c_in=128, oc_count=16, kernel=1,
                         stride=1, pad=0, in_hw=8, act_max=3, w_max=5)
     # Swin/SwinV2 patch embed: Conv2d(3, 96/128, 4, stride=4) (oc tile of 8).
-    # 32x32 input tile = 1024 map lines (writeback moved to 0x400) and the
-    # launch sits exactly at the 8192-block scale-BRAM cap.
-    conv2d_pytorch_test("swin_patch_4x4s4", c_in=3, oc_count=8, kernel=4,
-                        stride=4, pad=0, in_hw=32, act_max=3, w_max=7,
-                        wb_uram_addr=0x400)
+    # The input map alone fills a quarter bank. Use spatial tiling there.
+    swin = dict(c_in=3, oc_count=8, kernel=4, stride=4, pad=0,
+                in_h=32, in_w=32, act_max=3, w_max=7)
+    if URAM_ROWS <= 32 * 32:
+        conv2d_layer_pytorch_test("swin_patch_4x4s4", **swin)
+    else:
+        conv2d_pytorch_test("swin_patch_4x4s4", **swin, wb_uram_addr=0x400)
     # ViT-H/14 & SmolVLM/SmolVLM2 (SigLIP-style, patch_size=14) patch embed:
     # Conv2d(3, hidden, 14, stride=14) tile; taps = 196 per window.
     conv2d_pytorch_test("vit_patch_14x14s14", c_in=3, oc_count=8, kernel=14,
@@ -6500,33 +6607,33 @@ def conv_regression_tests() -> None:
 
 
 def matmat_wide_k_test() -> None:
-    """matmat_mul_core at K in [8192, 16320], both kernels (#1185).
+    """Check the 32-to-16-column boundary for the active SRAM geometry (#1185).
 
-    At K >= 8192 a 32-column strip needs 4096 URAM_B rows, past the 12-bit
-    Z-row field (max 4095), so both kernels fall back to 16-column strips:
-    one 32-byte output row per DMA, at byte offset j*32. That is a whole beat
-    on a 256-bit master but half a beat on a 512-bit one, and every odd strip
-    starts mid-beat. Legacy writes it with a per-row ue_memcpy_to_dram, dynamic
-    with its sub-64 per-row writeback, so the two are covered independently
-    (matmat_mul_unified_test's default paired mode). Before the master learned
-    non-aligned writes both returned SNR ~ -1.8 dB at K=8192 on 512-bit boards.
+    At the boundary a 32-column strip exceeds the SRAM/Z-row budget, so
+    both kernels use 16 columns: one 32-byte output row per DMA. That is
+    half an AXI512 beat and every odd strip starts mid-beat. Paired mode
+    covers legacy and dynamic writeback independently.
 
-      8128  : last K before the 16-column fallback (control)
-      8192  : first K that forces it
-      16320 : last K the 12-bit Z-row field allows
-
-    Its own RNG seed, restored afterwards, so the legacy suite's inputs and end
-    fingerprint do not move.
+    The 64-lane, 4096-row cases remain K=8128/8192/16320. With 128 lanes
+    they become K=16256/16384/32640. Derive them from physical capacity
+    so the smaller Efinix SRAM uses the corresponding legal boundaries.
+    Restore both RNG streams afterwards to preserve later test inputs.
     """
+    import user_dma_core
+    lanes = user_dma_core.UE_VECTOR_SIZE
+    rows = user_dma_core.ue_dot_z_rows()
+    first_16_column_k = (rows // 32 + 1) * lanes
+    last_16_column_k = (rows // 16) * lanes
     rng_state = _capture_rng_state()
     try:
         random.seed(0)
         torch.manual_seed(0)
-        matmat_mul_unified_test(runtime_list=[(33, 8128, 512),
-                                              (33, 8192, 512),
-                                              (33, 16320, 512)])
+        matmat_mul_unified_test(runtime_list=[
+            (33, first_16_column_k - lanes, 512),
+            (33, first_16_column_k, 512),
+            (33, last_16_column_k, 512)])
         for bias_mode in ("broadcast_N", "full_matrix"):
-            matmat_mul_unified_test(runtime_list=[(33, 8192, 512)], bias_enable=True,
+            matmat_mul_unified_test(runtime_list=[(33, first_16_column_k, 512)], bias_enable=True,
                                     bias_mode=bias_mode, softmax_enable=True,
                                     debug_fmax=True)
     finally:
@@ -6563,7 +6670,10 @@ def _conv_model_run(args: list, label: str) -> dict:
     cmd = [sys.executable, *[str(a) for a in args]]
     print(f"[{label}] {' '.join(cmd)}", flush=True)
     try:
-        proc = subprocess.run(cmd, cwd=os.path.dirname(_CONV_MODEL_DIR),
+        import engine_config
+        size_code = engine_config.active_sram_size_code()
+        env = dict(os.environ, ANDROMEDA_SRAM_SIZE=engine_config.SRAM_SIZES[size_code])
+        proc = subprocess.run(cmd, cwd=os.path.dirname(_CONV_MODEL_DIR), env=env,
                               capture_output=True, text=True,
                               timeout=_CONV_MODEL_TIMEOUT_S)
     except subprocess.TimeoutExpired as exc:
@@ -6634,7 +6744,8 @@ def conv_model_tests() -> None:
     """Run the six convolution models end to end and check them against CPU."""
     import tempfile
     import numpy as np
-    import user_dma_core
+    from models.engine_geometry import fixed_64_lane_driver
+    user_dma_core = fixed_64_lane_driver(model="Convolution model tests")
     dev = user_dma_core._current_device_name()
     model_dev = "efinix" if dev == "pcie_dma1" else dev
     hw = ["--device", "rk", "--dev", model_dev]
@@ -6642,6 +6753,8 @@ def conv_model_tests() -> None:
     # Absolute: the model scripts run with cwd=pcie_utils (_conv_model_run), but
     # _conv_model_bin checks the bin from this process, whose cwd is the caller's.
     md = _CONV_MODEL_DIR
+    size_suffix = (f"-sram{user_dma_core.URAM_ROWS}"
+                   if user_dma_core.URAM_ROWS < user_dma_core.engine_config.URAM_HW_ROWS else "")
     failures = []
     rng_state = _capture_rng_state()
     try:
@@ -6664,7 +6777,7 @@ def conv_model_tests() -> None:
                                             ("yolov5n", "people.jpg", "256x256")):
                 # Check the same optimized artifact that both runners consume.
                 # A cached native bin must not suppress its initial compilation.
-                bin_path = f"{md}/{name}/{name}_bin/{name}-andromeda_winograd.bin"
+                bin_path = f"{md}/{name}/{name}_bin/{name}-andromeda_winograd{size_suffix}.bin"
                 _conv_model_bin(bin_path,
                                 [[f"{md}/{name}/{name}_compile.py", "--optimize",
                                   "--output", bin_path]], name)
@@ -6678,10 +6791,11 @@ def conv_model_tests() -> None:
                 check(name, f"{image} {resolution}", ok, detail, cycles=fpga.get("fpga_cycles"))
 
             # U-Net: --compare runs the quantized CPU reference in the same process.
-            _conv_model_bin(f"{md}/unet/unet_bin/unet-andromeda.bin",
-                            [[f"{md}/unet/unet_compile.py", "--download", "--resolution", "256x256"]],
+            unet_bin = f"{md}/unet/unet_bin/unet-andromeda{size_suffix}.bin"
+            _conv_model_bin(unet_bin,
+                            [[f"{md}/unet/unet_compile.py", "--download", "--resolution", "256x256", "--output", unet_bin]],
                             "unet")
-            unet = _conv_model_run([f"{md}/unet/unet_run_from_bin.py", "--image",
+            unet = _conv_model_run([f"{md}/unet/unet_run_from_bin.py", "--bin", unet_bin, "--image",
                                     f"{md}/test_samples/vette.jpg", "--backend", "hardware", *hw,
                                     "--resolution", "256x256", "--compare",
                                     "--output", out("unet_mask.png")], "unet")
@@ -6705,8 +6819,8 @@ def conv_model_tests() -> None:
                                            _CONV_DPDFNET8K_MIN_SNR_DB)):
                 if name not in audio:
                     continue
-                bin_path = f"{md}/{name}/{name}_bin/{bin_name}"
-                _conv_model_bin(bin_path, [[f"{md}/{name}/{name}_compile.py", "--download"]], name)
+                bin_path = f"{md}/{name}/{name}_bin/{bin_name[:-4]}{size_suffix}.bin"
+                _conv_model_bin(bin_path, [[f"{md}/{name}/{name}_compile.py", "--download", "--output", bin_path]], name)
                 fpga = _conv_model_run([f"{md}/{name}/{name}_run_from_bin.py", "--bin", bin_path, *hw,
                                         "--output", out(f"{name}.wav")], name)
                 _conv_model_run([f"{md}/{name}/{name}_run_cpu.py", "--download",
@@ -6716,17 +6830,18 @@ def conv_model_tests() -> None:
                       snr_db=snr, cycles=fpga.get("fpga_cycles_sum"))
 
             if "bigcodec" in audio:
+                bin_path = f"{md}/bigcodec/bigcodec_bin/bigcodec-andromeda{size_suffix}.bin"
                 # BigCodec: tokens vs CPU, and the decoder alone (CPU decode of the FPGA tokens).
                 _conv_model_bin(
-                    f"{md}/bigcodec/bigcodec_bin/bigcodec-andromeda.bin",
+                    bin_path,
                     [[f"{md}/bigcodec/bigcodec_fetch.py"],
                      [f"{md}/bigcodec/bigcodec_compile.py", "--input", _CONV_MODEL_SAMPLE_WAV,
                       "--conv-precision", "bf16", "--lstm-cell-precision", "compensated",
                       "--lstm-tanh-precision", "compensated", "--lstm-fused-gates",
                       "--lstm-math-scope", "decoder", "--center-quantizer-scores",
                       "--compensated-codebook",
-                      "--output", f"{md}/bigcodec/bigcodec_bin/bigcodec-andromeda.bin"]], "bigcodec")
-                fpga = _conv_model_run([f"{md}/bigcodec/bigcodec_run_from_bin.py", *hw,
+                      "--output", bin_path]], "bigcodec")
+                fpga = _conv_model_run([f"{md}/bigcodec/bigcodec_run_from_bin.py", "--bin", bin_path, *hw,
                                         "--output", out("bigcodec.wav")], "bigcodec")
                 _conv_model_run([f"{md}/bigcodec/bigcodec_run_cpu.py", "--input", _CONV_MODEL_SAMPLE_WAV,
                                  "--output", out("bigcodec_cpu.wav"),
@@ -6791,7 +6906,7 @@ def matmat_mul_quantized_weights_unified_test(
                 bias = torch.randn(M, N, dtype=torch.bfloat16)
                 ue.dma_to_accelerator_memory(BIAS_DRAM_ADDR, bias)
             else:
-                assert False, f"bias_mode={bias_mode} is not supported"
+                raise AssertionError(f"bias_mode={bias_mode} is not supported")
 
         # Dynamic path primes three GPRs with M, K, N; allocate them before capture starts.
         dynamic = dynamic or dynamic_addr
@@ -7123,6 +7238,7 @@ def matmat_mul_non_aligned_writeback_test():
     """
     Tests matmat mul non aligned writeback core.
     """
+    import user_dma_core
     ue = UnifiedEngine()
 
     M = 2
@@ -7139,7 +7255,7 @@ def matmat_mul_non_aligned_writeback_test():
                                   sram_address=0x00000,
                                   element_size=M * K)
     ue.accelerator_memory_to_sram(accelerator_dram_address=B_DRAM_ADDR,
-                                  sram_address=0x80000,
+                                  sram_address=URAM_B_BASE,
                                   element_size=N * K)
 
     # bf16 dot product
@@ -7151,12 +7267,12 @@ def matmat_mul_non_aligned_writeback_test():
         ue.start_queue_for_bf16_matvec_operation(max_clear_en=0,
                                             fmax_context_addr=0,
                                             vector_sram_start_addr=0x00000 + i * K * 2,
-                                            matrix_sram_start_addr=0x80000,
-                                            output_sram_wb_addr=0xC0000 + i * N_aligned * 2,
+                                            matrix_sram_start_addr=URAM_B_BASE,
+                                            output_sram_wb_addr=(URAM_B_BASE + user_dma_core.URAM_BANK_BYTES // 2) + i * N_aligned * 2,
                                             K=K,
                                             N=N)
 
-        ue.sram_to_accelerator_memory(sram_address=0xC0000 + i * N_aligned * 2,
+        ue.sram_to_accelerator_memory(sram_address=(URAM_B_BASE + user_dma_core.URAM_BANK_BYTES // 2) + i * N_aligned * 2,
                                     accelerator_dram_address=OUTPUT_DRAM_ADDR + i * N * 2,
                                     element_size=N)
 
@@ -7195,6 +7311,7 @@ def mix_of_broadcast_eltwise_add_eltwise_mul_core_test():
     ue = UnifiedEngine()
 
     dim = 8192
+    input_sram, sum_sram, output_sram = 0, dim * 2, dim * 4
     A_DRAM_ADDR = ue.allocate_tensor_dram(dim * 2)
     OUTPUT_DRAM_ADDR = ue.allocate_tensor_dram(dim * 2)
 
@@ -7204,41 +7321,41 @@ def mix_of_broadcast_eltwise_add_eltwise_mul_core_test():
     ue.start_capture()
 
     ue.accelerator_memory_to_sram(accelerator_dram_address=A_DRAM_ADDR,
-                                  sram_address=0x10000,
+                                  sram_address=input_sram,
                                   element_size=dim)
     # x + a
     ue.broadcast_add(
         scalar=scalar_a,
-        sram_start_addr=0x10000,
-        sram_wb_addr=0x20000,
+        sram_start_addr=input_sram,
+        sram_wb_addr=sum_sram,
         element_size=dim
     )
 
     # x * b
     ue.broadcast_mul(
         scalar=scalar_b,
-        sram_start_addr=0x10000,
-        sram_wb_addr=0x80000,
+        sram_start_addr=input_sram,
+        sram_wb_addr=URAM_B_BASE,
         element_size=dim
     )
 
     # (x + a) + (x * b)
     ue.eltwise_add_core(
-        vector_A_sram_start_addr=0x20000,
-        vector_B_sram_start_addr=0x80000,
-        vector_C_sram_wb_addr=0x30000,
+        vector_A_sram_start_addr=sum_sram,
+        vector_B_sram_start_addr=URAM_B_BASE,
+        vector_C_sram_wb_addr=output_sram,
         element_size=dim
     )
 
     # ((x + a) + (x * b)) * (x * b)
     ue.eltwise_mul_core(
-        vector_A_sram_start_addr=0x30000,
-        vector_B_sram_start_addr=0x80000,
-        vector_C_sram_wb_addr=0x10000,
+        vector_A_sram_start_addr=output_sram,
+        vector_B_sram_start_addr=URAM_B_BASE,
+        vector_C_sram_wb_addr=input_sram,
         element_size=dim
     )
 
-    ue.sram_to_accelerator_memory(sram_address=0x10000,
+    ue.sram_to_accelerator_memory(sram_address=input_sram,
                                 accelerator_dram_address=OUTPUT_DRAM_ADDR,
                                 element_size=dim)
 
@@ -7451,7 +7568,9 @@ def dram_read_write_speed_test():
     ue.write_captured_instructions_to_dram(program_dram_addr)
     ue.allocate_program_dram(ue.get_capture_instruction_size_bytes())
 
-    x = torch.randn(URAM_NEAR_FULL_ELEMENTS, dtype=torch.bfloat16)
+    # Draw at the physical size and slice, so half_uram_size consumes the same
+    # RNG stream as a full run (see URAM_HW_NEAR_FULL_ELEMENTS).
+    x = torch.randn(URAM_HW_NEAR_FULL_ELEMENTS, dtype=torch.bfloat16)[:URAM_NEAR_FULL_ELEMENTS].contiguous()
     ue.dma_to_accelerator_memory(A_DRAM_ADDR, x)
 
     ue.start_execute_from_dram(program_dram_addr)
@@ -7549,7 +7668,7 @@ def dram_read_write_speed_test_8GB():
     def _speed_once(base_addr, label):
         a_addr = base_addr
         out_addr = base_addr + URAM_NEAR_FULL_ELEMENTS * 2
-        x = torch.randn(URAM_NEAR_FULL_ELEMENTS, dtype=torch.bfloat16)
+        x = torch.randn(URAM_HW_NEAR_FULL_ELEMENTS, dtype=torch.bfloat16)[:URAM_NEAR_FULL_ELEMENTS].contiguous()
 
         # Read: DRAM -> URAM
         ue.start_capture()
@@ -7668,7 +7787,7 @@ def _run_if4_dot_product(
         max_clear_en=1,
         fmax_context_addr=0,
         vector_sram_start_addr=0x00000,
-        output_sram_wb_addr=0x80000,
+        output_sram_wb_addr=URAM_B_BASE,
         K=K,
         N=N,
         dma_start_addr=B_DRAM_ADDR,
@@ -7677,7 +7796,7 @@ def _run_if4_dot_product(
         lalu_mode=LALU_MODE.BYPASS,
     )
     ue.sram_to_accelerator_memory(
-        sram_address=0x80000,
+        sram_address=URAM_B_BASE,
         accelerator_dram_address=OUTPUT_DRAM_ADDR,
         element_size=N,
     )
@@ -7747,11 +7866,11 @@ def uram_to_dram_test():
     ue.start_capture()
     ue.accelerator_memory_to_sram(
         accelerator_dram_address=INPUT_DRAM_ADDR,
-        sram_address=0x80000,  # URAM_B window
+        sram_address=URAM_B_BASE,  # URAM_B window
         element_size=elements,
     )
     ue.sram_to_accelerator_memory(
-        sram_address=0x80000,
+        sram_address=URAM_B_BASE,
         accelerator_dram_address=OUTPUT_DRAM_ADDR,
         element_size=elements,
     )
@@ -8859,9 +8978,10 @@ def _print_case(label: str, dims: str, regions) -> None:
 def _quantize_if4_int(w: torch.Tensor):
     """Vectorised twin of ``UnifiedEngine.quantize_weight`` (IF4, INT variant).
 
-    Needed because the stock helper rejects N % 64 != 0 (4304, 3420, 72) even
-    though only K blocks matter: rows are contiguous and every 64-element scale
-    block lies inside one row. Returns (packed_bytes, scale_bytes, dequantized).
+    Needed because the stock helper rejects N not aligned to UE_VECTOR_SIZE
+    (4304, 3420, 72), though only K blocks matter: rows are contiguous and
+    every scale block lies inside one row. Returns (packed_bytes, scale_bytes,
+    dequantized).
     """
     n, k = w.shape
     assert k % UE_VECTOR_SIZE == 0, f"K={k} must be a multiple of {UE_VECTOR_SIZE}"
@@ -8882,9 +9002,9 @@ def _check_quantizer(ue) -> None:
     global _QUANTIZER_CHECKED
     if _QUANTIZER_CHECKED:
         return
-    w = (torch.randn(64, 128) * 0.3).to(torch.bfloat16)
+    w = (torch.randn(UE_VECTOR_SIZE, 128) * 0.3).to(torch.bfloat16)
     packed, scale_bytes, eff = _quantize_if4_int(w)
-    d_addr, s_addr = ue.quantize_weight(w, 64, 128, TYPE.IF4, int_variant=True)
+    d_addr, s_addr = ue.quantize_weight(w, UE_VECTOR_SIZE, 128, TYPE.IF4, int_variant=True)
     got_d = _read_bytes(ue, d_addr, packed.numel())
     got_s = _read_bytes(ue, s_addr, scale_bytes.numel())
     assert torch.equal(got_d, packed), "pad_free quantizer: packed IF4 bytes differ from stock"
@@ -9172,7 +9292,7 @@ def _single_shot_case(ue, case):
     print(f"[dua]   per-strip: {n_strips - n_bad}/{n_strips} strips >= 40 dB"
           + ("" if not n_bad else "; failing strips: "
              + ", ".join(f"#{r[0]}({r[4]:.1f} dB)" for r in slice_rows if not r[6])))
-    snr = _assert_snr(label, torch.cat(ref_real, dim=1).to(torch.bfloat16),
+    _assert_snr(label, torch.cat(ref_real, dim=1).to(torch.bfloat16),
                          torch.cat(got_real, dim=1))
     assert n_bad == 0, f"{label}: {n_bad}/{n_strips} strips below 40 dB"
     assert bool((raw.reshape(m, out_cols * 2)[:, (~written).repeat_interleave(2)] == _CANARY).all()), (
@@ -9233,7 +9353,7 @@ def _fused_n_case(ue, case):
     ref = x.float() @ w_eff.float().T + c.float()
     if gelu:
         ref = ref * torch.sigmoid(1.702 * ref)
-    snr = _assert_snr(label, ref.to(torch.bfloat16), got)
+    _assert_snr(label, ref.to(torch.bfloat16), got)
     ue.reset_tensor_dram_addr()
 
 
@@ -9427,7 +9547,7 @@ def _unaligned_operands_case(ue, case):
     _flops, inst_bytes = _run(ue, build)
     got = out_reg.payload_after_run(label).view(torch.bfloat16).reshape(m, n)
     ref = (x.float() @ w_eff.float().T + c.float()).to(torch.bfloat16)
-    snr = _assert_snr(label, ref, got)
+    _assert_snr(label, ref, got)
     ue.reset_tensor_dram_addr()
 
 
@@ -9630,7 +9750,7 @@ def argmax_test():
     FMAX_DRAM_ADDR = ue.allocate_tensor_dram(UE_VECTOR_SIZE * 2)
 
     vector_sram_addr = 0x00000
-    identity_sram_addr = 0x80000
+    identity_sram_addr = URAM_B_BASE
     zero_sram_addr = vector_sram_addr + length * 2
     fmax_sram_addr = zero_sram_addr + UE_VECTOR_SIZE * 2
 
@@ -9700,7 +9820,7 @@ def element_wise_add_loop_test(loop_count: int = 128):
     OUTPUT_DRAM_ADDR = ue.allocate_tensor_dram(elements * 2)
 
     sram_a = 0x00000
-    sram_b = 0x80000
+    sram_b = URAM_B_BASE
 
     ue.start_capture()
     ue.accelerator_memory_to_sram(A_DRAM_ADDR, sram_a, elements)
@@ -9787,8 +9907,8 @@ def interrupt_swi_and_halt_test():
 def last_adder_test():
     """Deterministic IF4 diagonal dot-product check."""
     ue = UnifiedEngine()
-    K = 64
-    N = 64
+    K = UE_VECTOR_SIZE
+    N = UE_VECTOR_SIZE
     A = torch.ones(K, dtype=torch.bfloat16)
     diag_codes = (torch.arange(N, dtype=torch.int64) % 16).to(torch.uint8)
     codes_2d = torch.diag(diag_codes).to(torch.uint8)
@@ -9805,8 +9925,8 @@ def last_adder_test():
 def matrix_vector_multiply_test():
     """Medium-shape IF4 matrix-vector parity test."""
     ue = UnifiedEngine()
-    K = 64
-    N = 128
+    K = UE_VECTOR_SIZE
+    N = 2 * UE_VECTOR_SIZE
     A = torch.ones(K, dtype=torch.bfloat16)
     base_row = (torch.arange(K, dtype=torch.int64) % 16).to(torch.uint8)
     codes_2d = torch.stack([base_row.roll(shifts=i % 16) for i in range(N)], dim=0)
@@ -9843,8 +9963,8 @@ def large_matrix_vector_multiply_test():
 def dram_to_scales_bram_test():
     """Scale-BRAM load parity: doubling scale doubles IF4 output."""
     ue = UnifiedEngine()
-    K = 64
-    N = 64
+    K = UE_VECTOR_SIZE
+    N = UE_VECTOR_SIZE
     A = torch.ones(K, dtype=torch.bfloat16)
     codes_2d = torch.ones((N, K), dtype=torch.uint8)
 
@@ -9860,8 +9980,8 @@ def dram_to_scales_bram_test():
 def dram_to_bias_bram_test():
     """Bias-BRAM load parity: IF4 output equals injected bias when matrix payload is zero."""
     ue = UnifiedEngine()
-    K = 64
-    N = 64
+    K = UE_VECTOR_SIZE
+    N = UE_VECTOR_SIZE
     A = torch.ones(K, dtype=torch.bfloat16)
     codes_2d = torch.zeros((N, K), dtype=torch.uint8)
     scales = torch.full((N * (K // UE_VECTOR_SIZE),), -1.0, dtype=torch.bfloat16)
@@ -9936,7 +10056,7 @@ def slicing_test():
     """
     ue = UnifiedEngine()
     M = 5
-    N = 64
+    N = UE_VECTOR_SIZE
     # Host-side tests should avoid sub-beat DRAM writebacks on wider AXI ports.
     # Write back a beat-aligned prefix per row and validate only the requested slice.
     slice_elems = N // 4
@@ -10077,7 +10197,7 @@ def bf16_transpose_core_unified_test(shapes=None, snr_threshold_db: float = 40.0
         # =========================================================================
         print(f"\n{'#'*64}")
         print(f"# Dynamic transpose [{tag}] template M={M_template}, N={N_template}")
-        print(f"# (interleaved with legacy runs)")
+        print("# (interleaved with legacy runs)")
         print(f"{'#'*64}")
 
         def _run_dynamic(m):
@@ -10230,12 +10350,28 @@ def bf16_transpose_core_unified_test(shapes=None, snr_threshold_db: float = 40.0
             dynamic_addr=True, snr_threshold_db=snr_threshold_db)
 
 
+_FP4_QUANTIZATION_VALUES = (
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+)
+
+
+def _fp4_quantization_mismatch(reference_code, output_code):
+    # FP4 is sign-magnitude: both zero codes occupy the same quantization bin.
+    # Raw code distance would reject -0 versus +0.5 but accept +6 versus -0.
+    reference_bin = -(reference_code & 7) if reference_code & 8 else reference_code
+    output_bin = -(output_code & 7) if output_code & 8 else output_code
+    return (abs(_FP4_QUANTIZATION_VALUES[reference_code]
+                - _FP4_QUANTIZATION_VALUES[output_code]) >= 0.5
+            and abs(reference_bin - output_bin) > 1)
+
+
 def quantized_fp4_test():
     """
     Tests quantized matrix-matrix multiplication core.
     """
     ue = UnifiedEngine()
-    N = 64
+    N = UE_VECTOR_SIZE
     K = 2048
 
     x = torch.randn(N, K, dtype=torch.bfloat16)
@@ -10246,15 +10382,12 @@ def quantized_fp4_test():
 
     ue.start_capture()
 
-    ue.accelerator_memory_to_sram(accelerator_dram_address=A_DRAM_ADDR,
-                                  sram_address=0x00000,
-                                  element_size=N * K)
-
-    ue.start_queue_for_quantize_operation(input_sram_addr=0x00000, output_sram_addr=0x80000, data_type=TYPE.IF4, element_size=N * K)
-
-    ue.sram_to_accelerator_memory(sram_address=0x80000,
-                                accelerator_dram_address=OUTPUT_DRAM_ADDR,
-                                element_size=N * K // 4)
+    for start in range(0, N * K, URAM_FULL_ELEMENTS):
+        count = min(N * K - start, URAM_FULL_ELEMENTS)
+        ue.accelerator_memory_to_sram(A_DRAM_ADDR + start * 2, 0, count)
+        ue.start_queue_for_quantize_operation(input_sram_addr=0, output_sram_addr=URAM_B_BASE,
+                                              data_type=TYPE.IF4, element_size=count)
+        ue.sram_to_accelerator_memory(URAM_B_BASE, OUTPUT_DRAM_ADDR + start // 2, count // 4)
 
     ue.stop_capture()
     ue.generate_instruction_halt()
@@ -10280,12 +10413,7 @@ def quantized_fp4_test():
     assert out_bytes.numel() == ref_bytes.numel(), \
         f"Size mismatch: output {out_bytes.numel()} vs ref {ref_bytes.numel()}"
 
-    fp4_to_float = {
-        0x0:  0.0, 0x1:  0.5, 0x2:  1.0, 0x3:  1.5,
-        0x4:  2.0, 0x5:  3.0, 0x6:  4.0, 0x7:  6.0,
-        0x8: -0.0, 0x9: -0.5, 0xA: -1.0, 0xB: -1.5,
-        0xC: -2.0, 0xD: -3.0, 0xE: -4.0, 0xF: -6.0,
-    }
+    fp4_to_float = _FP4_QUANTIZATION_VALUES
 
     num_bytes = out_bytes.numel()
     num_elements = num_bytes * 2
@@ -10296,26 +10424,30 @@ def quantized_fp4_test():
         rb = int(ref_bytes[i].item())
         lo_out, hi_out = ob & 0xF, (ob >> 4) & 0xF
         lo_ref, hi_ref = rb & 0xF, (rb >> 4) & 0xF
-        if abs(fp4_to_float[lo_ref] - fp4_to_float[lo_out]) >= 0.5 and abs(lo_ref - lo_out) > 1:
+        if _fp4_quantization_mismatch(lo_ref, lo_out):
             mismatch_count += 1
             first_mismatches.append(
                 f"  elem[{i*2}]: hw=0x{lo_out:X}({fp4_to_float[lo_out]:+g}) "
                 f"ref=0x{lo_ref:X}({fp4_to_float[lo_ref]:+g})")
-        if abs(fp4_to_float[hi_ref] - fp4_to_float[hi_out]) >= 0.5 and abs(hi_ref - hi_out) > 1:
+        if _fp4_quantization_mismatch(hi_ref, hi_out):
             mismatch_count += 1
             first_mismatches.append(
                 f"  elem[{i*2+1}]: hw=0x{hi_out:X}({fp4_to_float[hi_out]:+g}) "
                 f"ref=0x{hi_ref:X}({fp4_to_float[hi_ref]:+g})")
 
     if mismatch_count == 0:
-        print(f"FP4 quantization PASS: all {num_elements} nibbles match")
+        print(f"FP4 quantization PASS: all {num_elements} nibbles are within the existing FP4 tolerance")
     elif mismatch_count <= 16:
         for m in first_mismatches:
             print(m)
-        print(f"FP4 quantization PASS mostly match")
+        print("FP4 quantization PASS mostly match")
     else:
         print(f"FP4 quantization FAIL: {mismatch_count}/{num_elements} nibbles differ")
 
+    assert mismatch_count <= 16, (
+        f"FP4 quantization: {mismatch_count}/{num_elements} nibbles differ "
+        "(maximum 16 under the existing comparison tolerance)"
+    )
     record_test("quantized_fp4",
                 f"N={N}, K={K}",
                 gflops=flop_rate_gflops)
@@ -10334,7 +10466,7 @@ def fmax_test(length: int = 256):
     FMAX_DRAM_ADDR = ue.allocate_tensor_dram(length * 2)
 
     vector_sram_addr = 0x00000  # URAM_A
-    identity_sram_addr = 0x80000  # URAM_B
+    identity_sram_addr = URAM_B_BASE  # URAM_B
     output_sram_addr = vector_sram_addr + length * 2  # URAM_A
     zero_sram_addr = output_sram_addr + length * 2  # URAM_A
     fmax_sram_addr = zero_sram_addr + UE_VECTOR_SIZE * 2  # URAM_A
@@ -10386,7 +10518,6 @@ def fmax_test(length: int = 256):
     ue.wait_queue(10.0) # 10 seconds timeout
     ue.report_timing_and_instruction_count()
 
-    output = ue.dma_from_accelerator_memory(OUTPUT_DRAM_ADDR, (length,))
     fmax_ref = torch.max(x).item()
     fmax = -1.0 * ue.dma_from_accelerator_memory(FMAX_DRAM_ADDR, (UE_VECTOR_SIZE,))[0].item()
     print("fmax_ref:", fmax_ref)
@@ -10421,9 +10552,9 @@ def isa_rela_loop_test() -> None:
     URAM rows of 64). Expected output is ``2..257`` element-wise (each value plus one).
     """
     TEST_RESULTS_URAM_ADDR = 0x300
-    TEST_RESULTS_SRAM_ADDR = TEST_RESULTS_URAM_ADDR << 7
+    TEST_RESULTS_SRAM_ADDR = TEST_RESULTS_URAM_ADDR * UE_ROW_BYTES
     SRAM_URAM_A_ROW0 = 0x00000
-    SRAM_URAM_B_ROW0 = 0x80000
+    SRAM_URAM_B_ROW0 = URAM_B_BASE
 
     result_size_bytes = UE_VECTOR_SIZE * 2
     loop_cnt = 4
@@ -11945,13 +12076,14 @@ def gemma3_if8_inference_test() -> None:
     from gemma3_test_IF8 import Gemma3_UnifiedEngine
     import user_dma_core
 
+    # Golden refreshed 2026-12-16 for the (1 + w) output-norm fix.
     expected_text = (
         "To find the value of x, we need to solve the equation:\n"
         "x + 3 = 5\n\n"
         "Subtract 3 from both sides of the equation:\n"
         "x + 3 - 3 = 5 - 3\n"
         "x = 2\n\n"
-        "So, x = 2.\n\n"
+        "Therefore, x = 2.\n\n"
         "Final Answer: The final answer is $\\boxed{2}$"
     )
     expected_tokens = 74
@@ -12089,7 +12221,7 @@ def gemma3_multi_core_inference_test(num_engines: int) -> None:
     )
     # HW_INFO identifies the five on-demand DDR4 images. A two-engine run
     # on a larger board retains its existing performance check.
-    shared_ddr4_pair = num_engines == 2 and user_dma_core.HW_INFO_RAW in (
+    shared_ddr4_pair = num_engines == 2 and user_dma_core.hardware_profile_word(user_dma_core.HW_INFO_RAW) in (
         *KU5P_TWO_ENGINE_HW_INFO, 0x84412C00, 0xA4412C00,  # BittWare 256/512
     )
     if not shared_ddr4_pair:
@@ -12306,67 +12438,26 @@ def llama32_1b_if8_inference_test() -> None:
 
 
 if __name__ == "__main__":
-    # Parse command-line arguments
-    parser = argparse.ArgumentParser(description='User DMA Operations for Unified Engine')
-    parser.add_argument('--dev', type=str, default='xdma0',
-                        help='DMA device name or alias (e.g., xdma0, efinix_m2). Default: xdma0')
-    parser.add_argument('--base-addr', type=lambda x: int(x, 0), default=None,
-                        help='AXI-Lite register base address (default: device-specific).')
-    parser.add_argument(
-        '--ext',
-        action='store_true',
-        help='Run the large nested-loop sweeps at the end of the suite (slow).',
-    )
-    parser.add_argument(
-        '--multi-core', type=int, default=None,
-        help='Number of AXI cores to run the multi-engine tests (and '
-             'software_reset_test) on. Default: every engine HW_INFO reports. '
-             'Pass N to use only the first N of them -- e.g. --multi-core 8 on '
-             'the 12-core U55C build -- or to clear all engines a hung '
-             'multi-core run left spin-waiting (llama3.2_1b --multi-core 2 -> '
-             '--multi-core 2). It does NOT change the board signature: the '
-             'DRAM layout still follows the engine count HW_INFO reports.',
-    )
-    parser.add_argument(
-        '--single-core-only', action='store_true',
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        '--summary-path', default='user_hw_test_summary.md',
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        '--test-name-suffix', default='',
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        '--tests',
-        type=str,
-        default=None,
-        help=(
-            'Comma-separated subset of tests to run after software_reset '
-            '(skips the rest of the suite). Names: dram_stride_en, '
-            'dram_stride_wb, dram_unaligned_stride_en, dram_unaligned_stride_wb, '
-            'dram_unaligned_memcpy, dram_partial_length_memcpy, '
-            'dram_unaligned_read_write_speed, dram_unaligned_access, '
-            'matmat_wide_k, fp16 (PyTorch FP16 and mixed BF16/FP16), or alias '
-            'dma_unaligned for the unaligned+partial+stride-unaligned set.'
-        ),
-    )
-    parser.add_argument('--dua-groups', default=None,
-                        help='dram_unaligned_access: comma list of groups; "group:substr" filters that group')
-    parser.add_argument('--dua-only', default=None,
-                        help='dram_unaligned_access: run only entries whose label contains this text')
-    parser.add_argument('--dua-full', action='store_true',
-                        help='dram_unaligned_access: print every entry in the final table, not just failures')
-    parser.add_argument('--dua-list', action='store_true',
-                        help='dram_unaligned_access: list groups and entry labels, then exit (no board access)')
-    args = parser.parse_args()
+    # Model checkpoints and weight bins come from the host's ~/model_cache.
+    from model_cache import link_model_cache
+    link_model_cache(os.path.join(os.path.dirname(os.path.abspath(__file__)), "models"))
     if args.dua_list:
         _list_cases()
         sys.exit(0)
     _DUA_OPTIONS.update(groups=args.dua_groups, only=args.dua_only, full=args.dua_full)
+    if UE_VECTOR_SIZE not in (LEGACY_VECTOR_SIZE, INT2_VECTOR_SIZE):
+        parser.error("Hardware tests require a 64- or 128-lane engine")
+    if UE_VECTOR_SIZE == INT2_VECTOR_SIZE:
+        from user_hw_128_suite import SCOPE_NOTES, run_generated_suite, run_int2_tests
+        _TEST_SUITE_LABEL = "user_hw_128_extended" if args.ext else "user_hw_128_generated"
+        _TEST_SCOPE_NOTES = SCOPE_NOTES
+        print(f"CI_TEST_SUITE={_TEST_SUITE_LABEL}", flush=True)
+        for note in _TEST_SCOPE_NOTES:
+            print(note, flush=True)
 
+
+    if UE_VECTOR_SIZE != INT2_VECTOR_SIZE and args.tests and "int2" in map(str.strip, args.tests.split(",")):
+        parser.error("--tests int2 requires a 128-lane device")
     _TEST_NAME_SUFFIX = args.test_name_suffix
 
     import user_dma_core
@@ -12447,6 +12538,8 @@ if __name__ == "__main__":
         "matmat_wide_k": matmat_wide_k_test,
         "fp16": lambda: run_torch_storage_suite(extended=args.ext, record=record_test),
     }
+    if UE_VECTOR_SIZE == INT2_VECTOR_SIZE:
+        _DMA_TEST_FUNCS["int2"] = lambda: run_int2_tests(sys.modules[__name__])
     _DMA_UNALIGNED_ALIAS = (
         "dram_unaligned_memcpy",
         "dram_partial_length_memcpy",
@@ -12490,6 +12583,21 @@ if __name__ == "__main__":
         print(f"Wrote summary to {_USER_HW_TEST_SUMMARY}")
         # os._exit skips interpreter shutdown, so flush explicitly or the result
         # tables are lost when stdout is a file/pipe.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
+
+    if UE_VECTOR_SIZE == INT2_VECTOR_SIZE:
+        run_generated_suite(sys.modules[__name__], extended=args.ext)
+        from models.bonsai.ci import main as run_bonsai
+        model_args = ["run", "--dev", args.dev]
+        if args.base_addr is not None:
+            model_args += ["--base-addr", str(args.base_addr)]
+        if run_bonsai(model_args) != 0:
+            raise RuntimeError("Bonsai model verification failed")
+        _ALL_TESTS_PASSED_BEFORE_SUMMARY = True
+        atexit.unregister(_atexit_write_test_summary)
+        write_test_summary(_USER_HW_TEST_SUMMARY)
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(0)
@@ -12810,8 +12918,10 @@ if __name__ == "__main__":
             )
     if not args.single_core_only and engine_count >= 2:
         from tests.multi_engine_memory_test import run_memory_comparison
+        # Each transfer must fit one engine's URAM A (half_uram_size drops 512).
+        mem_sizes_kib = tuple(s for s in (64, 256, 512) if s * 1024 <= URAM_FULL_ELEMENTS * 2)
         for result in run_memory_comparison(
-                num_engines=engine_count, sizes_kib=(64, 256, 512), iterations=32, samples=3):
+                num_engines=engine_count, sizes_kib=mem_sizes_kib, iterations=32, samples=3):
             record_test(
                 f"multi_core_dram_{result['direction']}+{result['layout']}",
                 f"engines={result['engines']}, data_size_kB={result['size_kib']}, "
@@ -12850,7 +12960,7 @@ if __name__ == "__main__":
         systolic_matmul_test(M=8, K=128, N=1024)
         systolic_matmul_test(M=16, K=1024, N=64)
         systolic_matmul_test(M=256, K=64, N=256)
-        
+
     activation_core_test()
     dram_to_uram_test()
     uram_to_dram_test()

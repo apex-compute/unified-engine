@@ -22,8 +22,6 @@ permuting each head's dimensions so the 128 rotated ones come first ([0:64] + [2
 rest); q, k, q_norm, k_norm and the o-projection columns get the same permutation, which leaves
 q.k and the attention output unchanged.
 """
-import json
-import math
 import os
 import sys
 import time

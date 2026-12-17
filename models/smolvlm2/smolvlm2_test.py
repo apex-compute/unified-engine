@@ -23,8 +23,7 @@ from huggingface_hub import snapshot_download
 
 import user_dma_core
 from user_dma_core import (
-    DMA_DEVICE_H2C, DMA_DEVICE_C2H, TYPE, UE_VECTOR_SIZE,
-    URAM_NEAR_FULL_ELEMENTS,
+    DMA_DEVICE_H2C, DMA_DEVICE_C2H, UE_VECTOR_SIZE,
     DRAM_INSTRUCTION_ADDR,
     UnifiedEngine, set_dma_device, ue_35bit_addr_shifter, UE_MODE,
 )
@@ -35,6 +34,23 @@ from nn_lib import (
     rms_norm_core_dram_post_add,
 )
 from quant_lib import quantize_q4_64 as _mlc_quantize_q4_64
+from ue_sram import bank_rows, is_reduced, near_full_elements, sram
+
+
+def _live_k_slices(K):
+    """Smallest K split whose slices fit the live dynamic/legacy matmul strip.
+
+    A full-depth bank takes K <= 16320 in one call, so full keeps 1. A half or quarter
+    bank caps one B strip at ue_dot_z_rows() // min_strip vectors of K (8192): past that
+    a projection is split into whole-vector K slices that are add-reduced."""
+    if not is_reduced():
+        return 1
+    quarter = user_dma_core.URAM_ROWS <= user_dma_core.engine_config.URAM_HW_ROWS // 4
+    max_k = user_dma_core.ue_dot_z_rows() // (8 if quarter else 16) * UE_VECTOR_SIZE
+    for n in range(1, K // UE_VECTOR_SIZE + 1):
+        if K % n == 0 and (K // n) % UE_VECTOR_SIZE == 0 and K // n <= max_k:
+            return n
+    raise ValueError(f"K={K} has no whole-vector split within K <= {max_k}")
 def _shared_report(input_desc, engines, stages, prefill_tokens=None, decoded_tokens=None,
                    decode_first_tok_s=None, decode_avg_tok_s=None, peak_gflops=None) -> dict:
     """Shared TEST_RESULT keys that model_auto_test.py reads (_REPORT_REQUIRED / _REPORT_DECODER).
@@ -375,6 +391,10 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
         if self._decode_windows is not None:
             geometry = json.dumps(self._controller_layout_meta(), sort_keys=True).encode()
             suffix += "_controllers_" + hashlib.sha256(geometry).hexdigest()[:12]
+        if is_reduced():
+            # A half/quarter SRAM build has its own programs and connector weight layout;
+            # keep it apart from the full-depth artifacts (full names are unchanged).
+            suffix += f"_sram{bank_rows()}"
         return suffix
 
     def _artifact_engine_suffix(self) -> str:
@@ -630,10 +650,52 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
         self.pos_embed_addr = store_weight(self, pos_table[vis_position_ids])
         self.vis_post_ln_weight = store_weight(self, vis_enc.post_layernorm.weight.data)
         self.vis_post_ln_bias = store_weight(self, vis_enc.post_layernorm.bias.data)
-        self.connector_weight_addr = store_weight(self, hf_model.model.connector.modality_projection.proj.weight.data)
+        conn_w = hf_model.model.connector.modality_projection.proj.weight.data  # [960, 12288]
+        nk = _live_k_slices(conn_w.shape[1])
+        if nk > 1:
+            # Reduced SRAM bank: store the weight as nk dense [N, K/nk] K-slices end to
+            # end, so slice j is a plain offset (see _emit_connector).
+            kc = conn_w.shape[1] // nk
+            conn_w = torch.cat([conn_w[:, j * kc:(j + 1) * kc] for j in range(nk)], dim=0)
+        self.connector_weight_addr = store_weight(self, conn_w)
         del hf_model
         params_used = self.get_params_dram_usage()
         _original_print(f"  Vision BF16 loaded: {vis_layers} layers, total params: {params_used/1024/1024:.1f} MB")
+    def _emit_connector(self, M=64, K=12288):
+        """Connector projection [M, K] x [N, K]^T -> VIS_CONNECTOR_DRAM (primary).
+
+        Full bank: the historical single matmul. Reduced bank: K exceeds one B strip,
+        so A is copied into dense [M, K/nk] planes, each slice multiplies its repacked
+        weight slice, and the partials are added into the output."""
+        N, bpe = self.HIDDEN_SIZE, 2
+        nk = _live_k_slices(K)
+        if nk == 1:
+            self.matmat_mul_core(M=M, K=K, N=N,
+                A_DRAM_ADDR=self.VIS_SHUFFLED_DRAM, B_DRAM_ADDR=self.connector_weight_addr,
+                OUTPUT_DRAM_ADDR=self.VIS_CONNECTOR_DRAM)
+            return
+        kc = K // nk
+        step = max(1, near_full_elements() // kc)
+        for j in range(nk):
+            for r0 in range(0, M, step):
+                take = min(step, M - r0)
+                rd = (dict(stride_bytes_per_chunk=kc * bpe, stride_jump_bytes=K * bpe)
+                      if take > 1 else {})
+                self.accelerator_memory_to_sram(
+                    self.VIS_SHUFFLED_DRAM + (r0 * K + j * kc) * bpe, 0x00000, take * kc, **rd)
+                self.sram_to_accelerator_memory(
+                    0x00000, self.VIS_SHUFFLED_KS_DRAM + (j * M + r0) * kc * bpe, take * kc)
+        for j in range(nk):
+            self.matmat_mul_core(M=M, K=kc, N=N,
+                A_DRAM_ADDR=self.VIS_SHUFFLED_KS_DRAM + j * M * kc * bpe,
+                B_DRAM_ADDR=self.connector_weight_addr + j * N * kc * bpe,
+                OUTPUT_DRAM_ADDR=self.VIS_CONNECTOR_DRAM if j == 0 else self.VIS_CONNECTOR_PART_DRAM)
+            if j:
+                self.eltwise_core_dram(M=M, N=N, dram_a=self.VIS_CONNECTOR_DRAM,
+                                       dram_b=self.VIS_CONNECTOR_PART_DRAM,
+                                       dram_out=self.VIS_CONNECTOR_DRAM,
+                                       mode=UE_MODE.ELTWISE_ADD)
+
     _SNAP_SCALARS = (int, float, bool, str, type(None))
 
     def _capture_tensor_attrs(self, before) -> dict:
@@ -758,6 +820,11 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
         # Connector: pixel shuffle [1024,768]→[64,12288] (scale_factor=4), linear→[64,960]
         self.VIS_SHUFFLED_DRAM = self.allocate_tensor_dram(64 * 12288 * bpe)
         self.VIS_CONNECTOR_DRAM = self.allocate_tensor_dram(64 * self.HIDDEN_SIZE * bpe)
+        if _live_k_slices(12288) > 1:
+            # Reduced SRAM bank only: dense K-slice planes of the shuffled A and one
+            # slice's partial output (see _emit_connector).
+            self.VIS_SHUFFLED_KS_DRAM = self.allocate_tensor_dram(64 * 12288 * bpe)
+            self.VIS_CONNECTOR_PART_DRAM = self.allocate_tensor_dram(64 * self.HIDDEN_SIZE * bpe)
         # Permute params (identity matrix + temp for bf16_smart_permute_core)
         permute_size = UE_VECTOR_SIZE * UE_VECTOR_SIZE * bpe
         self.PERMUTE_PARAMS_DRAM = self.get_params_dram_addr()
@@ -850,7 +917,6 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
         consume the actual runtime row count in ``gpr_M_reg``. §7 shared flash + the strided-DMA
         fused head transpose are kept as-is.
         """
-        from user_dma_core import TYPE
         S, H, D, N_HEADS, I = 1024, 768, 64, 12, 3072
         bpe = 2
 
@@ -929,9 +995,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
         smart_bf16_permute_core(self, dims=[8, 4, 8, 4, H], permute_indices=[0, 2, 1, 3, 4],
             input_dram_addr=self.VIS_POST_LN_DRAM, output_dram_addr=self.VIS_SHUFFLED_DRAM,
             params_dram_addr=self.PERMUTE_PARAMS_DRAM, temp_dram_start=self.PERMUTE_TEMP_DRAM)
-        self.matmat_mul_core(M=64, K=12288, N=self.HIDDEN_SIZE,
-            A_DRAM_ADDR=self.VIS_SHUFFLED_DRAM, B_DRAM_ADDR=self.connector_weight_addr,
-            OUTPUT_DRAM_ADDR=self.VIS_CONNECTOR_DRAM)
+        self._emit_connector()
 
         self.generate_instruction_halt()
         self.release_isa_reg()  # vis_S_reg
@@ -1124,7 +1188,6 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
         emitting an instruction. It is still not the default path -- compile_encoder
         is -- but that property is what makes the two comparable.
         """
-        from user_dma_core import TYPE
         S, H, D, N_HEADS, I = 1024, 768, 64, 12, 3072
         bpe = 2
         ne = int(self.NUM_ENGINES)
@@ -1301,9 +1364,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
         smart_bf16_permute_core(self, dims=[8, 4, 8, 4, H], permute_indices=[0, 2, 1, 3, 4],
             input_dram_addr=self.VIS_POST_LN_DRAM, output_dram_addr=self.VIS_SHUFFLED_DRAM,
             params_dram_addr=self.PERMUTE_PARAMS_DRAM, temp_dram_start=self.PERMUTE_TEMP_DRAM)
-        self.matmat_mul_core(M=64, K=12288, N=self.HIDDEN_SIZE,
-            A_DRAM_ADDR=self.VIS_SHUFFLED_DRAM, B_DRAM_ADDR=self.connector_weight_addr,
-            OUTPUT_DRAM_ADDR=self.VIS_CONNECTOR_DRAM)
+        self._emit_connector()
 
         self.generate_instruction_halt()
         # Halts + flushes every WORKER program. Keep the addresses: run_encoder needs
@@ -1615,10 +1676,10 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
                 ue.rope_hf_core_dram(M=PM * G, N=D, input_dram_addr=FQ,
                     output_dram_addr=FQ, cos_dram_addr=self.ROPE_PACKED_GQA_DRAM,
                     sin_dram_addr=self.ROPE_PACKED_GQA_DRAM + D * bpe, gpr_M_reg=self.gpr_q_seq_len)
-                ue.accelerator_memory_to_sram(k_cache, 0x10000, PM * D)
-                duplicate_gqa_rows(ue, 0x10000, FK)
-                ue.accelerator_memory_to_sram(v_cache, 0x20000, PM * D)
-                duplicate_gqa_rows(ue, 0x20000, FV)
+                ue.accelerator_memory_to_sram(k_cache, sram(0x10000, PM * D * bpe), PM * D)
+                duplicate_gqa_rows(ue, sram(0x10000), FK)
+                ue.accelerator_memory_to_sram(v_cache, sram(0x20000, PM * D * bpe), PM * D)
+                duplicate_gqa_rows(ue, sram(0x20000), FV)
                 ue.unified_attention_core(batch=PM * G, aligned_seq_len=qmax, head_dim=D,
                     Q_DRAM_ADDR=FQ, K_DRAM_ADDR=FK, V_DRAM_ADDR=FV,
                     BIAS_DRAM_ADDR=self.FLASH_BIAS_DRAM,
@@ -2130,10 +2191,11 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
             # (the two matmul FLOP counts are returned for accounting only; the stream is unchanged)
             _gate_flops = lm_matmul(1, H, I, self.LAYER0_PRE_NORM_DRAM, 'gate', la, self.LAYER0_MLP_GATE_DRAM, silu_enable=True)
             _up_flops = lm_matmul(1, H, I, self.LAYER0_PRE_NORM_DRAM, 'up',   la, self.LAYER0_MLP_UP_DRAM)
-            self.accelerator_memory_to_sram(self.LAYER0_MLP_GATE_DRAM, 0x10000, I)
-            self.accelerator_memory_to_sram(self.LAYER0_MLP_UP_DRAM,   0x90000, I)
-            self.eltwise_mul_core(0x10000, 0x90000, 0x10000, I)
-            self.sram_to_accelerator_memory(0x10000, self.LAYER0_MLP_MULT_DRAM, I)
+            sa, sb = sram(0x10000, I * bpe), sram(0x90000, I * bpe)
+            self.accelerator_memory_to_sram(self.LAYER0_MLP_GATE_DRAM, sa, I)
+            self.accelerator_memory_to_sram(self.LAYER0_MLP_UP_DRAM,   sb, I)
+            self.eltwise_mul_core(sa, sb, sa, I)
+            self.sram_to_accelerator_memory(sa, self.LAYER0_MLP_MULT_DRAM, I)
             _fs = _FlopSum()
             _fs.add(_gate_flops)
             _fs.add(_up_flops)
@@ -2186,10 +2248,11 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
             # Elementwise, so it stays in this engine's column lane. Each engine has
             # its own SRAM, so the fixed 0x10000/0x90000 staging addresses do not
             # collide across engines.
-            ue.accelerator_memory_to_sram(self.LAYER0_MLP_GATE_DRAM + off, 0x10000, nc)
-            ue.accelerator_memory_to_sram(self.LAYER0_MLP_UP_DRAM + off, 0x90000, nc)
-            ue.eltwise_mul_core(0x10000, 0x90000, 0x10000, nc)
-            ue.sram_to_accelerator_memory(0x10000, self.LAYER0_MLP_MULT_DRAM + off, nc)
+            sa, sb = sram(0x10000, nc * bpe), sram(0x90000, nc * bpe)
+            ue.accelerator_memory_to_sram(self.LAYER0_MLP_GATE_DRAM + off, sa, nc)
+            ue.accelerator_memory_to_sram(self.LAYER0_MLP_UP_DRAM + off, sb, nc)
+            ue.eltwise_mul_core(sa, sb, sa, nc)
+            ue.sram_to_accelerator_memory(sa, self.LAYER0_MLP_MULT_DRAM + off, nc)
 
         self._lm_sched.col_sharded_region(I, _body, join=True)
         return _shard_flops.value
@@ -2257,11 +2320,11 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
             # Write V to KV cache at current position
             for h in range(self.NUM_KV_HEADS):
                 v_base = self.LAYER0_V_DRAM + layer_idx * self.KV_LAYER_STRIDE + h * self.KV_HEAD_STRIDE
-                self.accelerator_memory_to_sram(self.LAYER0_V_PROJ_DRAM + h * D * bpe, 0x10000, D)
+                self.accelerator_memory_to_sram(self.LAYER0_V_PROJ_DRAM + h * D * bpe, sram(0x10000), D)
                 # Compute full destination address into TMP_REG immediately before the store.
                 self.generate_instruction_reg_mul_imm(self.TMP_REG, self.gpr_seq_len, ue_35bit_addr_shifter(self.k_size))
                 self.generate_instruction_add_imm(self.TMP_REG, ue_35bit_addr_shifter(v_base), self.TMP_REG)
-                self.sram_to_accelerator_memory(0x10000, 0, D, general_reg_src=self.TMP_REG)
+                self.sram_to_accelerator_memory(sram(0x10000), 0, D, general_reg_src=self.TMP_REG)
 
             # RoPE K: d64 packed-table rope, written straight into the KV cache at the current
             # position. Same convention as prefill's rope_hf_core_dram_d64_pbi (packed [cos||sin],
@@ -2292,16 +2355,16 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
                 self._emit_pbi_scatter_per_token(
                     read_base=k_cache_base, read_stride_bytes=D * bpe,
                     write_specs=[(self.FLASH_K_DRAM, D * bpe)],
-                    sram_byte_addr=0x50000, element_count=D,
+                    sram_byte_addr=sram(0x50000, D * bpe), element_count=D,
                     gpr_seq_len=self.gpr_q_seq_len, template_seq_len=self.max_seq_len)
                 self._emit_pbi_scatter_per_token(
                     read_base=v_cache_base, read_stride_bytes=D * bpe,
                     write_specs=[(self.FLASH_V_DRAM, D * bpe)],
-                    sram_byte_addr=0x60000, element_count=D,
+                    sram_byte_addr=sram(0x60000, D * bpe), element_count=D,
                     gpr_seq_len=self.gpr_q_seq_len, template_seq_len=self.max_seq_len)
                 # Scatter the group's Q [G, D] into the fixed FLASH_Q base (drop the per-group offset).
-                self.accelerator_memory_to_sram(self.LAYER0_Q_PERM_DRAM + q_start, 0x30000, G * D)
-                self.sram_to_accelerator_memory(0x30000, self.FLASH_Q_DRAM, G * D)
+                self.accelerator_memory_to_sram(self.LAYER0_Q_PERM_DRAM + q_start, sram(0x30000, G * D * bpe), G * D)
+                self.sram_to_accelerator_memory(sram(0x30000), self.FLASH_Q_DRAM, G * D)
                 _dec_flops += self.unified_attention_core(batch=G, aligned_seq_len=self.max_seq_len, head_dim=D,
                     Q_DRAM_ADDR=self.FLASH_Q_DRAM, K_DRAM_ADDR=self.FLASH_K_DRAM,
                     V_DRAM_ADDR=self.FLASH_V_DRAM, BIAS_DRAM_ADDR=self.DECODE_BIAS_DRAM,
@@ -2309,8 +2372,8 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
                     IDENTITY_DRAM_ADDR=self.identity_addr,
                     gpr_aligned_seq_len_reg=self.gpr_aligned_seq_len)
                 # Copy the group output [G, D] back to this group's columns in ATTN_OUT.
-                self.accelerator_memory_to_sram(self.FLASH_OUT_DRAM, 0x40000, G * D)
-                self.sram_to_accelerator_memory(0x40000, self.LAYER0_ATTN_OUT_DRAM + q_start, G * D)
+                self.accelerator_memory_to_sram(self.FLASH_OUT_DRAM, sram(0x40000, G * D * bpe), G * D)
+                self.sram_to_accelerator_memory(sram(0x40000), self.LAYER0_ATTN_OUT_DRAM + q_start, G * D)
             # O projection
             _dec_flops += lm_matmul(1, H, H, self.LAYER0_ATTN_OUT_DRAM, 'o', la, self.LAYER0_O_PROJ_DRAM)
             # Post-attn residual + RMS norm
@@ -2323,10 +2386,11 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
             _dec_flops += self._emit_decode_gate_up(la, lm_matmul, H, I, bpe)
             _dec_flops += lm_matmul(1, I, H, self.LAYER0_MLP_MULT_DRAM, 'down', la, self.LAYER0_MLP_DOWN_DRAM)
             # MLP residual
-            self.accelerator_memory_to_sram(self.LAYER0_RESIDUAL_DRAM,  0x10000, H)
-            self.accelerator_memory_to_sram(self.LAYER0_MLP_DOWN_DRAM,  0x90000, H)
-            self.eltwise_add_core(0x10000, 0x90000, 0x10000, H)
-            self.sram_to_accelerator_memory(0x10000, h_out, H)
+            sa, sb = sram(0x10000, H * bpe), sram(0x90000, H * bpe)
+            self.accelerator_memory_to_sram(self.LAYER0_RESIDUAL_DRAM,  sa, H)
+            self.accelerator_memory_to_sram(self.LAYER0_MLP_DOWN_DRAM,  sb, H)
+            self.eltwise_add_core(sa, sb, sa, H)
+            self.sram_to_accelerator_memory(sa, h_out, H)
 
         # Final norm + LM head
         final_buf = self.LAYER0_INPUT_DRAM if self.NUM_LAYERS % 2 == 0 else self.LAYER0_OUTPUT_DRAM
@@ -2951,7 +3015,9 @@ def main():
     # ONE unified instruction bin (encoder + decoder + prefill). compile_all() builds it on
     # every run, and loads it (cache key = layout signature) only with --run-from-bin.
     use_bin = bool(args.run_from_bin)
-    import threading, io, contextlib
+    import threading
+    import io
+    import contextlib
     _real_out = sys.stdout  # spinner writes here even while stdout is redirected
     stop_compile = threading.Event()
     def _compile_progress():
@@ -3032,7 +3098,7 @@ def main():
     ue.greedy_until = _greedy_until
     max_new = args.max_decode_tokens if args.max_decode_tokens is not None else args.max_seq - seq_len
     _original_print(f"\nPrompt:   {args.prompt}")
-    _original_print(f"Response: ", end="", flush=True)   # the generated answer streams right after this
+    _original_print("Response: ", end="", flush=True)   # the generated answer streams right after this
     decode_timer = time.perf_counter()
     hw_tokens = ue.run_decoder(hw_token, max_new_tokens=max_new)
     decode_time = time.perf_counter() - decode_timer

@@ -982,7 +982,7 @@ def adain1d_norm_formula_test(shapes=None, snr_threshold_db: float = 40.0,
         bad = [(ratio, dims, snr_db, elems, elems_exp)
                for dims, m, snr_db, _rw, _re, elems, elems_exp, ratio in rows
                if m == method and (elems != elems_exp or not (snr_db >= snr_threshold_db)
-                                   or snr_db != snr_db)]
+                                   or math.isnan(snr_db))]
         if not bad:
             print(f"  {method:<14} clean at every ratio tested")
             continue

@@ -8,7 +8,7 @@ from yolo26n_test import main
 
 # The harness discovers forwarded flags from quoted literals in each wrapper.
 # --run-from-bin is parsed by yolo26n_test.main (sys.argv is forwarded unchanged).
-SUPPORTED_RUNTIME_FLAGS = ('--dev', '--device', '--run-from-bin')
+SUPPORTED_RUNTIME_FLAGS = ('--dev', '--device', '--run-from-bin', '--engines')
 
 if __name__ == '__main__':
     main(pinned_variant='s')

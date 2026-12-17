@@ -85,9 +85,8 @@ class DPDFNetAudioMetricsTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     metrics.evaluate_audio(clean, estimate)
         for rate in (0, -16000, 16000.0, True, np.nan, "16000"):
-            with self.subTest(rate=rate):
-                with self.assertRaises(ValueError):
-                    metrics.evaluate_audio(self.clean, self.noise, rate)
+            with self.subTest(rate=rate), self.assertRaises(ValueError):
+                metrics.evaluate_audio(self.clean, self.noise, rate)
         self.stoi.assert_not_called()
         self.pesq.assert_not_called()
 

@@ -104,7 +104,14 @@ def parser():
 def main(argv=None):
     p = parser()
     args = p.parse_args(argv)
-    mode = "list" if args.list else "program" if args.program else "flash" if args.flash_only else "check"
+    if args.list:
+        mode = "list"
+    elif args.program:
+        mode = "program"
+    elif args.flash_only:
+        mode = "flash"
+    else:
+        mode = "check"
     if args.boot and mode not in {"program", "flash"}:
         p.error("--boot requires --program or --flash-only")
     if args.list and (args.bin or args.key):
@@ -169,7 +176,9 @@ def main(argv=None):
                               image_sha256=hashlib.sha256(image).hexdigest() if image else None,
                               key_file=str(key_path) if key_path else None, returncode=status)
                 (run_dir / "result.json").write_text(json.dumps(record, indent=2) + "\n")
-                return status if status > 0 else (1 if status else 0)
+                if status == 0:
+                    return 0
+                return status if status > 0 else 1
             finally:
                 (run_dir / "key.nky").unlink(missing_ok=True)
                 (run_dir / "image.bin").unlink(missing_ok=True)

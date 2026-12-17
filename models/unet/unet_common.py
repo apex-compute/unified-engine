@@ -14,7 +14,8 @@ import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-import user_dma_core as udc
+from models.engine_geometry import fixed_64_lane_driver
+udc = fixed_64_lane_driver(model='U-Net')
 
 FORMAT = 'andromeda.unet.layer-artifact-v1'
 

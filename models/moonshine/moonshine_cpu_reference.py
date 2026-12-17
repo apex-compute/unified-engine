@@ -32,7 +32,6 @@ head_dim 52->64, fixed encoder frame count and fixed 194-step decode.
 """
 import argparse
 import json
-import math
 import os
 import sys
 import time

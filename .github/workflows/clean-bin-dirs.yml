@@ -35,4 +35,4 @@ jobs:
           if [[ "${{ inputs.dry_run }}" == "true" ]]; then
             ARGS+=(--dry-run)
           fi
-          ./clean_model_bin_dirs.sh "${ARGS[@]}"
+          ./tools/clean_model_bin_dirs.sh "${ARGS[@]}"

@@ -18,6 +18,18 @@ Run (apex-compute env, board attached):
 
 Every run compiles all programs and overwrites their programs.bin entries; only
 --run-from-bin reuses them. Weight caches (params.bin, moonvit_*.pt) are reused either way.
+
+Multi-engine (--engines N|max, default 1). --engines 1 emits exactly the original
+single-engine programs. With N > 1 (see _la_multicore_map and the "MULTI-ENGINE" notes):
+  * MoonViT: rows (tokens) for norm0 + q/k/v, RoPE over head-major rows, attention by
+    query rows (every engine reads all keys), o-proj + norm1 + MLP; the head<->token
+    permutes and the 2x2 merge stay on the primary. Strassen is off (shards are too thin).
+  * connector: rows (merged tokens).
+  * LM prefill: rows for pre-norm + q/k/v and o-proj .. MLP .. residual; RoPE, the K/V
+    scatters and attention stay on the primary. Compiled for the prompt's exact length.
+  * LM decode: output columns of q/k/v/o/gate/up/down and the LM head, copied once into
+    each engine's private window; attention and the norms stay on the primary.
+  * --run-from-bin is refused and nothing is written to programs.bin.
 """
 
 import json
@@ -36,15 +48,19 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
 sys.path.insert(0, PROJECT_ROOT)
 
 import user_dma_core
-from user_dma_core import DMA_DEVICE_H2C, TYPE, UE_FMAX_CONTEXT_SIZE, UE_VECTOR_SIZE, URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS, UE_MODE, set_dma_device
-from nn_lib import eltwise_add_core_dram, eltwise_mul_core_dram, rms_norm_core_dram_post_add
+from user_dma_core import DMA_DEVICE_H2C, TYPE, UE_FMAX_CONTEXT_SIZE, UE_VECTOR_SIZE, URAM_NEAR_FULL_ELEMENTS, UE_MODE, set_dma_device
+from nn_lib import eltwise_add_core_dram, rms_norm_core_dram_post_add
 from nn_lib import store_weight, store_quantized_weight, smart_bf16_permute_core, layer_norm_core_dram_post_add
 from nn_lib import (strassen_bf16_cells, strassen_if4_cells, strassen_if4_slab_cells, strassen_matmul_core_dram, strassen_online_sum_count,
                     strassen_online_sums_core, strassen_online_tree, strassen_scratch_elements)
 from quant_lib import quantize_q4_64
-from user_dma_core import UnifiedEngine, DRAM_INSTRUCTION_ADDR, MEMCPY_TYPE
+from user_dma_core import UnifiedEngine
 from user_dma_core import ue_35bit_addr_shifter
 import quant_lib
+from multi_engine_decode import reset_engine_queues
+from ue_sram import bank_rows, is_reduced, near_full_elements, sram
+from multi_engine_shard import (MultiEngineScheduler, PrivateArena, max_shards,
+                                model_multicore_layout, sequential_windows)
 
 import builtins
 
@@ -170,7 +186,10 @@ def _params_paths(script_dir):
 
 def _programs_paths(script_dir):
     d = _la_bin_dir(script_dir)
-    return os.path.join(d, "programs.bin"), os.path.join(d, "programs.json")
+    # A half/quarter SRAM build has its own programs (and down_proj K-lane weight
+    # layout): keep it apart from the full-depth programs.bin, whose name is unchanged.
+    stem = f"programs_sram{bank_rows()}" if is_reduced() else "programs"
+    return os.path.join(d, f"{stem}.bin"), os.path.join(d, f"{stem}.json")
 
 
 def params_bin_write_region(script_dir, region_name, raw_bytes, sub_manifest):
@@ -258,7 +277,13 @@ def programs_bin_load(script_dir, key):
 
 
 def programs_bin_store(script_dir, key, prog_bytes, meta=None):
-    """Append/overwrite a program entry in programs.bin + programs.json."""
+    """Append/overwrite a program entry in programs.bin + programs.json.
+
+    Multi-engine runs (ENGINES > 1) store nothing: their primary programs carry
+    rendezvous rounds that only work with the worker programs, which live in the
+    private windows and are not saved, and --run-from-bin is refused there."""
+    if ENGINES > 1:
+        return
     bin_path, meta_path = _programs_paths(script_dir)
     if os.path.exists(meta_path):
         with open(meta_path) as f:
@@ -296,6 +321,47 @@ def programs_bin_store(script_dir, key, prog_bytes, meta=None):
 # --run-from-bin: reuse compiled programs from programs.bin. Default (False): every
 # compile_* call compiles and overwrites its programs.bin entry; nothing is reused.
 RUN_FROM_BIN = False
+
+# --engines: how many engines the run uses (main sets it before the engine exists).
+ENGINES = 1
+
+# ============================================================================
+# MULTI-ENGINE DRAM MAP (--engines N > 1)
+#
+# The single-engine map spans the whole 4 GiB from 0x0 (params 0x0, tensor
+# 0xB0000000, program 0xDC000000, end 0x100000000). With N engines it moves up
+# WHOLESALE by model_base: every offset inside it stays the same.
+#
+#   [0, model_base)                    N private windows, one per engine:
+#                                      [ weights | worker ISA (128 MiB) | tensor (16 MiB) ]
+#   [model_base, model_base + 4 GiB)   the model map, rebased
+#
+# The private windows hold each engine's column block of the decode weights
+# (~1.62 GB of LM projections + LM head in total, divided by N), the worker
+# programs (vision + connector + prefill + decode replay most of the primary's
+# sharded work, so their images are tens of MB, not a few) and a 16 MiB block
+# per worker for the constants its kernels upload at compile time (norm zero /
+# ones vectors), which otherwise land on the window base and collide with the
+# weight shards. Windows are 1 GiB when N of them plus the 4 GiB map fit the
+# board (U50: N <= 4; needed: at 2 engines a window holds ~0.8 GB of shards),
+# else 512 MiB (U50, N = 5..8: <= 0.33 GB of shards each). 8 engines fill the
+# 8 GiB U50 exactly; no multi-engine map fits a 4 GiB board.
+# ============================================================================
+LA_MODEL_SPAN = 4 << 30
+LA_LARGE_WINDOW = 1 << 30
+LA_WORKER_ISA_BYTES = 128 << 20
+LA_WORKER_PARAMS_BYTES = 16 << 20
+
+
+def _la_multicore_map(num_engines: int):
+    """(private windows, model_base) for num_engines > 1. Raises ValueError when the
+    board cannot hold N windows plus the 4 GiB model map."""
+    windows, model_base = model_multicore_layout(num_engines, model_bytes=LA_MODEL_SPAN)
+    dram_bytes = user_dma_core.AVAILABLE_DRAM_SIZE_GB << 30
+    if (windows == sequential_windows(num_engines)
+            and num_engines * LA_LARGE_WINDOW + LA_MODEL_SPAN <= dram_bytes):
+        windows, model_base = sequential_windows(num_engines, LA_LARGE_WINDOW), num_engines * LA_LARGE_WINDOW
+    return windows, model_base
 
 
 def _program_cache_fail(why):
@@ -349,8 +415,7 @@ def bf16_permute_core_v2(ue, dims, permute_indices, input_dram_addr, output_dram
                           params_dram_addr, temp_dram_start):
     """Permute via DMA gather + batched transpose decomposition.
     Adapted from bf16_permute_core_v2 — handles non-64-aligned last_dim (e.g. 80)."""
-    from user_dma_core import (UE_VECTOR_SIZE, UE_MODE, URAM_FULL_ELEMENTS,
-                               URAM_NEAR_FULL_ELEMENTS, URAM_HALF_ELEMENTS,
+    from user_dma_core import (UE_VECTOR_SIZE, UE_MODE, URAM_HALF_ELEMENTS,
                                URAM_SECTION, URAM_WRITE_SRC, URAM_START_ADDR, LALU_MODE)
     n = len(dims) - 1
     bpe = 2
@@ -832,7 +897,26 @@ def weight_bin_generate(script_dir: str | None = None, output_lm: str | None = N
 class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
     """UnifiedEngine for Qwen2.5-VL-3B-Instruct: config + weight bins, compile, run."""
 
-    def __init__(self, script_dir: str | None = None, hf_model_dir: str | None = None):
+    def __init__(self, script_dir: str | None = None, hf_model_dir: str | None = None,
+                 num_engines: int = 1):
+        # Multi-engine state. num_engines == 1 leaves all of it None and every
+        # compile path emits the original single-engine program.
+        cores = user_dma_core.ANDROMEDA_CORE_COUNT
+        if num_engines < 1 or (num_engines > 1 and (cores is None or num_engines > cores)):
+            raise ValueError(f"num_engines={num_engines}: HW_INFO reports {cores} engine(s)")
+        self.num_engines = num_engines
+        self._sched = None          # MultiEngineScheduler shared by every stage
+        self.mc_arena = None        # the one PrivateArena over the private windows
+        self._mc_windows = None
+        self._mc_flags_cleared = False
+        self._mc_worker_isa = {}    # stage -> per-worker image bytes (report)
+        self._dec_shards = None     # {(op, layer): ShardedWeight} for column-sharded decode
+        self._dec_lm_shard = None
+        _rebase = 0
+        if num_engines > 1:
+            self._mc_windows, _rebase = _la_multicore_map(num_engines)
+        # One past the model map: 0x100000000 on one engine, model_base + 4 GiB on N.
+        self.DRAM_END = 0x100000000 + _rebase
         # Initialize identity-DMA dedup state before super().__init__() which calls dma_write.
         self._identity_dram_written = False
         self._identity_dram_addr = None
@@ -856,11 +940,16 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         #   tensor:  0xB0000000   .. <0xDC000000  (704MB scratch: LM ~208MB + VIS ~290MB)
         #   program: 0xDC000000   .. <0x100000000 (576MB: encoder 377MB + prefill/decode)
         # Invariant: params_end < tensor_dram_base < program_dram_base < 0x100000000.
+        # --engines N > 1: the same map, rebased above the private windows (_la_multicore_map).
         super().__init__(
-            params_dram_base=0x00000000,
-            tensor_dram_base=0xB0000000,
-            program_dram_base=0xDC000000,
+            params_dram_base=0x00000000 + _rebase,
+            tensor_dram_base=0xB0000000 + _rebase,
+            program_dram_base=0xDC000000 + _rebase,
         )
+        if num_engines > 1:
+            # Workers exist before any weight is uploaded (engine construction runs a
+            # DRAM self-test at the start of DRAM; the scheduler also guards it).
+            self._mc_build_scheduler()
         self.script_dir = script_dir or os.path.dirname(os.path.abspath(__file__))
         self._cfg = _load_config(self.script_dir)
         self.weight_defs = self._cfg["_weight_defs"]
@@ -912,6 +1001,167 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         # Weight loading
         self.weight_init()
         self.tensor_init()
+
+    # ------------------------------------------------------------------ multi-engine
+    # Only reached with num_engines > 1. ONE scheduler (one set of worker engines,
+    # one PrivateArena) serves every stage -- vision, connector, prefill, decode --
+    # so each worker has a single program cursor and a single weight cursor for the
+    # whole run; two schedulers over the same windows would hand out the same
+    # addresses twice. Each stage keeps the worker addresses its finalize() returned.
+
+    def _mc_build_scheduler(self) -> None:
+        n = self.num_engines
+        self.mc_arena = PrivateArena(n, windows=self._mc_windows,
+                                     isa_bytes=LA_WORKER_ISA_BYTES, verbose=True)
+        self._sched = MultiEngineScheduler(
+            self, num_engines=n, arena=self.mc_arena,
+            handshake="four_phase", region_rendezvous="master_worker",
+            allow_unaligned_rows=True, allow_more_than_two_engines=True)
+        # Kernels upload small constants (layer-norm zero vectors, rms/layer-norm
+        # ones and 1/N vectors) through the engine they are emitted on, at that
+        # engine's PARAMS cursor. A worker's params base is its window base, which
+        # is also where the arena places its decode weight shards, so give each
+        # worker a private block of its own for those constants, zero-filled
+        # (fresh HBM reads as NaN and kernels over-read into slack).
+        self._mc_worker_params = []
+        zeros = torch.zeros(LA_WORKER_PARAMS_BYTES // 2, dtype=torch.bfloat16)
+        for idx, worker in enumerate(self._sched.workers, start=1):
+            blk = self.mc_arena.alloc_weights(idx, LA_WORKER_PARAMS_BYTES, "worker kernel constants")
+            self.dma_to_accelerator_memory(blk, zeros)
+            worker._params_dram_base = blk
+            worker._next_params_dram_addr = blk
+            self._mc_worker_params.append((blk, blk + LA_WORKER_PARAMS_BYTES))
+        _original_print(f"  [engines] {n} engines: model map 0x{self._params_dram_base:X}.."
+                        f"0x{self.DRAM_END:X}, private windows "
+                        + ", ".join(f"0x{b:X}+{s >> 20}MiB" for b, s in self._mc_windows))
+
+    def _mc_begin(self) -> None:
+        """Open the worker captures (the primary must already be capturing) and
+        clear the shard-region row-count cache."""
+        self._sched.begin_program()
+
+    def _mc_finalize(self, stage: str) -> list[int]:
+        """Close and write every worker program of `stage`; check the private
+        bounds the hardware does not check. Returns the worker entry addresses."""
+        sched = self._sched
+        sizes = [w.get_capture_instruction_size_bytes() for w in sched.workers]
+        addrs = sched.finalize()
+        self._mc_worker_isa[stage] = sizes
+        for (lo, hi), worker in zip(self._mc_worker_params, sched.workers):
+            assert lo <= worker.get_params_dram_addr() <= hi, (
+                f"{stage}: a worker's kernel constants overran its 0x{hi - lo:X}-byte block "
+                f"(cursor 0x{worker.get_params_dram_addr():X}); raise LA_WORKER_PARAMS_BYTES")
+        _original_print(f"  [engines] {stage}: worker programs "
+                        + ", ".join(f"{s / 2**20:.1f}" for s in sizes) + " MiB")
+        return addrs
+
+    def _mc_abort(self) -> None:
+        if self._sched is not None:
+            self._sched.abort_program()
+
+    def _mc_check_program_end(self, what: str) -> None:
+        end = self.get_program_dram_addr()
+        assert end <= self.DRAM_END, \
+            f"{what}: program end 0x{end:X} is past the model map end 0x{self.DRAM_END:X}"
+
+    def _mc_start_workers(self, addrs: list[int]) -> None:
+        """Launch the workers of one stage. Every run: workers first, then the primary."""
+        if not self._mc_flags_cleared:
+            self._sched.preclear_flags()
+            self._mc_flags_cleared = True
+        self._sched.start_workers(addrs)
+
+    def _mc_wait_workers(self, timeout: float) -> None:
+        """Wait for every worker to HALT before anything reads their results."""
+        for idx, worker in enumerate(self._sched.workers, start=1):
+            worker.wait_queue(timeout)
+            if worker.is_queue_busy():
+                raise TimeoutError(f"engine {idx} did not halt within {timeout}s")
+
+    def _mc_row_regs(self, prime: int | None = None) -> list[int]:
+        """One row-count GPR per engine, allocated right after _mc_begin() (which
+        resets the workers' register counters). The primary's comes from this
+        class's allocator (regs 1-4 are its fixed preamble regs)."""
+        regs = [self.alloc_isa_reg()] + [w.alloc_isa_reg() for w in self._sched.workers]
+        if prime is not None:
+            for eng, reg in zip(self._sched.engines, regs):
+                eng.generate_instruction_add_set(reg, prime)
+        return regs
+
+    def _ensure_decode_shards(self) -> None:
+        """Copy every engine's output-column block of the decode projections and the
+        LM head into its private window (card -> host -> card, once per process).
+
+        Column blocks of an [N, K] weight are contiguous row blocks of B and of its
+        [N, K/64] scale blob, so nothing is repacked. q/o/gate/up/down/LM head split
+        over every engine; k and v (N = 256, four 64-column blocks) over at most four,
+        the engines past them idle in that round. down_proj (K = 11008) is taken here
+        too: the K > 8192 limit of ControllerShardedDecoder.add_weight is about its
+        one-pass GEMV, and this port keeps decode down_proj on the same dequantizing
+        matmat_mul_core the single-engine decoder uses."""
+        if self._dec_shards is not None:
+            return
+        sched = self._sched
+        d, q, f, kv = self.vector_length, self.head_dim * self.group_size, self.mlp_elements, self.head_dim
+        specs = (("q", d, q, True), ("k", d, kv, True), ("v", d, kv, False), ("o", q, d, True),
+                 ("gate", d, f, True), ("up", d, f, True), ("down", f, d, True))
+        t0 = time.perf_counter()
+        shards = {}
+        lanes = self._down_lanes()
+        for li, la in enumerate(self.lm_layer_addrs):
+            for op, K, N, quant in specs:
+                cap = min(sched.num_engines, max_shards(N))
+                if op == "down" and lanes > 1:
+                    # Lane-major down image: shard each dense [N, K/lanes] lane.
+                    for ln in range(lanes):
+                        wa, sa = self._down_lane(la, ln, lanes)
+                        shards[(op, li, ln)] = sched.shard_quantized_weight(
+                            name=f"dec_{op}_L{li}_k{ln}", main_weight_addr=wa,
+                            main_scale_addr=sa, K=K // lanes, N=N, layers=1,
+                            main_layer_stride=0, data_type=TYPE.IF4, max_engines=cap, verbose=False)
+                    continue
+                if quant:
+                    shards[(op, li)] = sched.shard_quantized_weight(
+                        name=f"dec_{op}_L{li}", main_weight_addr=la[f"{op}_data"],
+                        main_scale_addr=la[f"{op}_scale"], K=K, N=N, layers=1,
+                        main_layer_stride=0, data_type=TYPE.IF4, max_engines=cap, verbose=False)
+                else:
+                    shards[(op, li)] = sched.shard_bf16_weight(
+                        name=f"dec_{op}_L{li}", main_weight_addr=la[f"{op}_weight"],
+                        K=K, N=N, layers=1, main_layer_stride=0, max_engines=cap, verbose=False)
+        self._dec_lm_shard = sched.shard_quantized_weight(
+            name="dec_lm_head", main_weight_addr=self.lm_head_data, main_scale_addr=self.lm_head_scale,
+            K=d, N=self.EMBEDDING_ELEMENTS, layers=1, main_layer_stride=0,
+            data_type=TYPE.IF4, verbose=False)
+        assert len(self._dec_lm_shard.shards) == sched.num_engines
+        self._dec_shards = shards
+        used = sched.private_usage()
+        _original_print(f"  [engines] decode weights column-sharded in {time.perf_counter() - t0:.1f}s; "
+                        f"private weight arenas: " + ", ".join(f"{u / 2**20:.0f}" for u in used) + " MiB")
+
+    def _dec_round(self, ops, primary_extra=None) -> int:
+        """One rendezvous round of column-sharded decode projections.
+
+        ops: [(ShardedWeight, emit)] with emit(engine, shard, engine_idx) -> flops,
+        emitting that engine's column block into the shared full-width output.
+        primary_extra: unsharded work the primary does inside the same round.
+        Every worker runs every round, with or without a block in it."""
+        sched = self._sched
+        flops = 0
+        sched.release()
+        for e, eng in enumerate(sched.engines):
+            if e:
+                sched.begin_worker_round(e)
+            for sw, emit in ops:
+                sh = sw.shard_or_none(e)
+                if sh is not None:
+                    flops += emit(eng, sh, e) or 0
+            if e == 0 and primary_extra is not None:
+                flops += primary_extra() or 0
+            if e:
+                sched.end_worker_round(e)
+        sched.join()
+        return flops
 
     _IDENTITY_MAT_BYTES = UE_VECTOR_SIZE * UE_VECTOR_SIZE * 2
 
@@ -982,8 +1232,8 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 and self._identity_dram_addr is not None
                 and addr == self._identity_dram_addr
                 and size == self._IDENTITY_MAT_BYTES):
-            return  # already written; same content, skip
-        super().dma_write(device, addr, data, size)
+            return size  # already written; same content, skip
+        return super().dma_write(device, addr, data, size)
 
     def reset_isa_reg_counter(self) -> None:
         """Reset PBI ISA-reg allocator back to 5 (regs 1-4 are fixed/reserved)."""
@@ -1051,6 +1301,87 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
 
     def _lm_st_on(self, op: str) -> bool:
         return STRASSEN and LM_STRASSEN and op in LM_ST_OPS
+
+    def _down_lanes(self) -> int:
+        """K lanes of the plain LM down_proj (K = mlp_elements = 11008).
+
+        A full-depth bank takes K <= 16320 in one dequantizing matmat_mul_core strip, so
+        full keeps 1 (the historical single call). A half or quarter bank caps K at
+        ue_dot_z_rows() // min_strip vectors (8192), so there down_proj runs as the
+        smallest whole-block split that fits: each lane a matmat_mul_core with the same
+        IF4 settings over its K slice, partials summed with an eltwise add. The stored
+        weight is lane-major on that path (_lane_major_q4_blob); gate/up write their
+        output N-slices to per-lane planes so each lane's A operand is dense."""
+        if not is_reduced() or self._lm_st_on("down"):
+            return 1
+        K = self.mlp_elements
+        quarter = user_dma_core.URAM_ROWS <= user_dma_core.engine_config.URAM_HW_ROWS // 4
+        max_k = user_dma_core.ue_dot_z_rows() // (8 if quarter else 16) * UE_VECTOR_SIZE
+        for n in range(1, K // UE_VECTOR_SIZE + 1):
+            if K % n == 0 and (K // n) % UE_VECTOR_SIZE == 0 and K // n <= max_k:
+                return n
+        raise ValueError(f"down_proj K={K} has no whole-block split within K <= {max_k}")
+
+    def _mlp_k_lanes(self, eng, la: dict, rows: int, m_reg: int, at) -> int:
+        """gate (SiLU) / up / multiply / down of one row block as K lanes (reduced bank).
+
+        Lane c's gate/up are the N-slice [c*Kc, (c+1)*Kc) of their (N, K) weights -- a
+        contiguous row block, so plain address arithmetic -- written to a dense
+        [rows, Kc] plane of GATE/UP/MULT (plane c at c * MAX_CONTEXT_SIZE * Kc). That
+        plane is exactly lane c's A operand of down, which multiplies the lane-major down
+        image's lane c (same IF4 matmat_mul_core settings). Lane 0 writes MLP_DOWN, every
+        later lane MLP_DOWN_PART, summed in. ``at(base, row_bytes)`` maps a buffer base to
+        this engine's first row."""
+        lanes = self._down_lanes()
+        bpe, H, MLP = self.bytes_per_element, self.vector_length, self.mlp_elements
+        kc = MLP // lanes
+        plane = self.MAX_CONTEXT_SIZE * kc * bpe
+        flops = 0
+        for ln in range(lanes):
+            g = at(self.LAYER0_MLP_GATE_DRAM + ln * plane, kc * bpe)
+            u = at(self.LAYER0_MLP_UP_DRAM + ln * plane, kc * bpe)
+            mu = at(self.LAYER0_MLP_MULT_DRAM + ln * plane, kc * bpe)
+            for w, out, act in (('gate', g, {"silu_enable": True}), ('up', u, {})):
+                flops += eng.matmat_mul_core(is_B_quantized=True, M=rows, K=H, N=kc,
+                    A_DRAM_ADDR=at(self.LAYER0_PRE_MLP_NORM_DRAM, H * bpe),
+                    B_DRAM_ADDR=la[f'{w}_data'] + ln * kc * (H // 2),
+                    OUTPUT_DRAM_ADDR=out,
+                    SCALE_DRAM_ADDR=la[f'{w}_scale'] + ln * kc * (H // UE_VECTOR_SIZE) * bpe,
+                    data_type=TYPE.IF4, gpr_M_reg=m_reg, **act) or 0
+            eng.eltwise_core_dram(M=rows, N=kc, dram_a=g, dram_b=u, dram_out=mu,
+                                  mode=UE_MODE.ELTWISE_MUL, gpr_M_reg=m_reg)
+            dd, ds = self._down_lane(la, ln, lanes)
+            dst = self.LAYER0_MLP_DOWN_DRAM if ln == 0 else self.LAYER0_MLP_DOWN_PART_DRAM
+            flops += eng.matmat_mul_core(is_B_quantized=True, M=rows, K=kc, N=H,
+                A_DRAM_ADDR=mu, B_DRAM_ADDR=dd, OUTPUT_DRAM_ADDR=at(dst, H * bpe),
+                SCALE_DRAM_ADDR=ds, data_type=TYPE.IF4, gpr_M_reg=m_reg) or 0
+            if ln:
+                eng.eltwise_core_dram(M=rows, N=H,
+                    dram_a=at(self.LAYER0_MLP_DOWN_DRAM, H * bpe),
+                    dram_b=at(self.LAYER0_MLP_DOWN_PART_DRAM, H * bpe),
+                    dram_out=at(self.LAYER0_MLP_DOWN_DRAM, H * bpe),
+                    mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m_reg)
+        return flops
+
+    def _down_lane(self, la: dict, lane: int, lanes: int) -> tuple:
+        """(data, scale) addresses of one K lane of the lane-major down_proj image."""
+        if lanes == 1:
+            return la['down_data'], la['down_scale']
+        kc, n = self.mlp_elements // lanes, self.vector_length
+        return (la['down_data'] + lane * n * (kc // 2),
+                la['down_scale'] + lane * n * (kc // UE_VECTOR_SIZE) * self.bytes_per_element)
+
+    @staticmethod
+    def _lane_major_q4_blob(raw, N: int, K: int, lanes: int) -> bytes:
+        """Re-group a Q4_64 blob of an [N, K] weight (scales (N, K/64) bf16, then
+        nibbles (N, K/2)) into `lanes` dense [N, K/lanes] planes end to end. Same bytes."""
+        raw = raw.tobytes() if hasattr(raw, "tobytes") else bytes(raw)
+        bk = K // UE_VECTOR_SIZE
+        sc = np.frombuffer(raw[:N * bk * 2], dtype="<u2").reshape(N, lanes, bk // lanes)
+        dt = np.frombuffer(raw[N * bk * 2:N * bk * 2 + N * K // 2], dtype=np.uint8).reshape(
+            N, lanes, K // 2 // lanes)
+        return (np.ascontiguousarray(sc.transpose(1, 0, 2)).tobytes()
+                + np.ascontiguousarray(dt.transpose(1, 0, 2)).tobytes())
 
     def _lm_st_shape(self, op: str) -> tuple[int, int]:
         """(N, K) of an LM projection."""
@@ -1140,7 +1471,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         dsts = [self.LM_SLAB_A + j * cap * k * bpe for j in range(parts)]
         for j, dst in enumerate(dsts):
             self._emit_pbi_scatter_per_token(read_base=A + j * k * bpe, read_stride_bytes=K * bpe,
-                                             write_specs=[(dst, k * bpe)], sram_byte_addr=0x10000, element_count=k,
+                                             write_specs=[(dst, k * bpe)], sram_byte_addr=sram(0x10000), element_count=k,
                                              gf_seq_len=self.gf_seq_len, template_seq_len=seq_len)
         return dsts
 
@@ -1224,8 +1555,8 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
             self.allocate_program_dram(len(prog_bytes))
             self._prefill_st_programs[rows] = addr
             print(f"    Strassen prefill ({rows} rows) at 0x{addr:X}, {len(prog_bytes) / 1048576:.1f} MB")
-        assert self.get_program_dram_addr() <= 0x100000000, \
-            f"program end 0x{self.get_program_dram_addr():X} is past the 4 GB DRAM"
+        assert self.get_program_dram_addr() <= self.DRAM_END, \
+            f"program end 0x{self.get_program_dram_addr():X} is past the model map end 0x{self.DRAM_END:X}"
 
     def decoder_attention_core(self, head_dim: int, seq_len: int, Q_DRAM_ADDR: int, K_DRAM_ADDR: int, V_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int, SCRATCH_DRAM_ADDR: int, IDENTITY_DRAM_ADDR: int = None, BIAS_DRAM_ADDR: int = None,
                             debug_mode: bool = False, SM_OUTPUT_DRAM_ADDR: int = None) -> None:
@@ -1252,7 +1583,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         usable_uram_a_start_addr = UE_VECTOR_SIZE * UE_VECTOR_SIZE * bytes_per_element
 
         # URAM_B is used for V matrix, we need to chunk the V matrix into smaller chunks that can fit in URAM_B
-        usable_uram_b_elements = URAM_NEAR_FULL_ELEMENTS
+        usable_uram_b_elements = user_dma_core.URAM_NEAR_FULL_ELEMENTS
         N_chunk = min(N, (usable_uram_b_elements // K) // UE_VECTOR_SIZE * UE_VECTOR_SIZE)
         N_chunk_aligned = None
         if N_chunk < UE_VECTOR_SIZE:
@@ -1264,14 +1595,14 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 assert False, f"K={K} is too large to fit in usable URAM elements={usable_uram_b_elements}"
             N_chunk_aligned = UE_VECTOR_SIZE
 
-        usable_uram_a_elements = URAM_FULL_ELEMENTS - UE_VECTOR_SIZE * UE_VECTOR_SIZE
+        usable_uram_a_elements = user_dma_core.URAM_FULL_ELEMENTS - UE_VECTOR_SIZE * UE_VECTOR_SIZE
         output_N_size = N_chunk_aligned if N_chunk_aligned is not None else N_chunk
         M_chunk = min(M, usable_uram_a_elements // output_N_size)
         assert M_chunk >= 1 and M_chunk <= M
 
         print(f"M_chunk: {M_chunk}, N_chunk: {N_chunk}", f"N_chunk_aligned: {N_chunk_aligned}")
-        print(f"URAM_A usage: {100 * (UE_VECTOR_SIZE * UE_VECTOR_SIZE + M_chunk * output_N_size) / URAM_FULL_ELEMENTS:.2f}% of URAM_NEAR_FULL_ELEMENTS")
-        print(f"URAM_B usage: {100 * N_chunk * K / URAM_FULL_ELEMENTS:.2f}% of URAM_FULL_ELEMENTS")
+        print(f"URAM_A usage: {100 * (UE_VECTOR_SIZE * UE_VECTOR_SIZE + M_chunk * output_N_size) / user_dma_core.URAM_FULL_ELEMENTS:.2f}% of URAM_NEAR_FULL_ELEMENTS")
+        print(f"URAM_B usage: {100 * N_chunk * K / user_dma_core.URAM_FULL_ELEMENTS:.2f}% of URAM_FULL_ELEMENTS")
 
         output_sram_wb_addr = usable_uram_a_start_addr
         uram_b_start_addr = 0x80000
@@ -1318,7 +1649,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         M = 1
         K = head_dim
         N = seq_len
-        usable_uram_b_elements = URAM_NEAR_FULL_ELEMENTS
+        usable_uram_b_elements = user_dma_core.URAM_NEAR_FULL_ELEMENTS
         N_chunk = min(N, (usable_uram_b_elements // K) // UE_VECTOR_SIZE * UE_VECTOR_SIZE)
         N_chunk_aligned = None
         if N_chunk < UE_VECTOR_SIZE:
@@ -1330,14 +1661,14 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 assert False, f"K={K} is too large to fit in usable URAM elements={usable_uram_b_elements}"
             N_chunk_aligned = UE_VECTOR_SIZE
 
-        usable_uram_a_elements = URAM_FULL_ELEMENTS
+        usable_uram_a_elements = user_dma_core.URAM_FULL_ELEMENTS
         output_N_size = N_chunk_aligned if N_chunk_aligned is not None else N_chunk
         M_chunk = min(UE_FMAX_CONTEXT_SIZE, M, usable_uram_a_elements // (K + output_N_size))
         assert M_chunk >= 1 and M_chunk <= M
 
         print(f"M_chunk: {M_chunk}, N_chunk: {N_chunk}", f"N_chunk_aligned: {N_chunk_aligned}")
-        print(f"URAM_A usage: {100 * (M_chunk * K + M_chunk * output_N_size) / URAM_FULL_ELEMENTS:.2f}% of URAM_NEAR_FULL_ELEMENTS")
-        print(f"URAM_B usage: {100 * N_chunk * K / URAM_FULL_ELEMENTS:.2f}% of URAM_FULL_ELEMENTS")
+        print(f"URAM_A usage: {100 * (M_chunk * K + M_chunk * output_N_size) / user_dma_core.URAM_FULL_ELEMENTS:.2f}% of URAM_NEAR_FULL_ELEMENTS")
+        print(f"URAM_B usage: {100 * N_chunk * K / user_dma_core.URAM_FULL_ELEMENTS:.2f}% of URAM_FULL_ELEMENTS")
 
         uram_a_start_addr = 0x00000
         uram_b_start_addr = 0x80000
@@ -1353,7 +1684,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
 
             output_sram_wb_addr = uram_a_start_addr + m_take * K * bytes_per_element
 
-            assert output_sram_wb_addr < 0x80000, f"output_sram_wb_addr={output_sram_wb_addr} is greater than 0x80000"
+            assert output_sram_wb_addr < user_dma_core.URAM_BANK_BYTES, f"output_sram_wb_addr={output_sram_wb_addr} is past URAM_A ({user_dma_core.URAM_BANK_BYTES:#x} B)"
 
             clear_en = 1
             for j, n_take in self.chunk_ranges(N, N_chunk):
@@ -1365,7 +1696,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     self.accelerator_memory_to_bias_sram(accelerator_dram_address=BIAS_DRAM_ADDR + j * bytes_per_element,
                                                        element_size=n_take)
 
-                assert m_take * K + n_take * m_take <= URAM_FULL_ELEMENTS
+                assert m_take * K + n_take * m_take <= user_dma_core.URAM_FULL_ELEMENTS
 
                 for output_row in range(m_take):
                     # removed bias_enable as per causal mask drop
@@ -1401,7 +1732,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
 
 
             # SOFTMAX CALCULATION
-            max_m_take = min((URAM_FULL_ELEMENTS - UE_VECTOR_SIZE) // N, UE_FMAX_CONTEXT_SIZE) # worst case scenario, leave one row for output
+            max_m_take = min((user_dma_core.URAM_FULL_ELEMENTS - UE_VECTOR_SIZE) // N, UE_FMAX_CONTEXT_SIZE) # worst case scenario, leave one row for output
 
             for m_take_chunk_idx, m_take_chunk_size in self.chunk_ranges(m_take, max_m_take):
                 self.accelerator_memory_to_sram(accelerator_dram_address=SCRATCH_DRAM_PARTIAL_SM + m_take_chunk_idx * N * bytes_per_element,
@@ -1422,21 +1753,21 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                                     accelerator_dram_address=SM_OUTPUT_DRAM_ADDR + (i + m_take_chunk_idx) * N * bytes_per_element,
                                     element_size=m_take_chunk_size * N)
 
-                v_tr_row_chunk_size = min((URAM_NEAR_FULL_ELEMENTS // seq_len // UE_VECTOR_SIZE) * UE_VECTOR_SIZE,
-                                        ((URAM_FULL_ELEMENTS - m_take_chunk_size * seq_len) // m_take_chunk_size // UE_VECTOR_SIZE) * UE_VECTOR_SIZE,
+                v_tr_row_chunk_size = min((user_dma_core.URAM_NEAR_FULL_ELEMENTS // seq_len // UE_VECTOR_SIZE) * UE_VECTOR_SIZE,
+                                        ((user_dma_core.URAM_FULL_ELEMENTS - m_take_chunk_size * seq_len) // m_take_chunk_size // UE_VECTOR_SIZE) * UE_VECTOR_SIZE,
                                         head_dim)
 
                 v_tr_row_chunk_size_aligned = None
                 if v_tr_row_chunk_size < UE_VECTOR_SIZE:
                     v_tr_row_chunk_size_aligned = UE_VECTOR_SIZE
-                    if seq_len * 32 <= URAM_NEAR_FULL_ELEMENTS:
+                    if seq_len * 32 <= user_dma_core.URAM_NEAR_FULL_ELEMENTS:
                         v_tr_row_chunk_size = 32
-                    elif seq_len * 16 <= URAM_NEAR_FULL_ELEMENTS:
+                    elif seq_len * 16 <= user_dma_core.URAM_NEAR_FULL_ELEMENTS:
                         v_tr_row_chunk_size = 16
                     else:
                         assert False, f"v_tr_row_chunk_size={v_tr_row_chunk_size} is too large"
 
-                v_t_sram_start_addr = 0x80000 # URAM_B start
+                v_t_sram_start_addr = sram(0x80000) # URAM_B start
                 output_sram_wb_addr = uram_a_start_addr + m_take_chunk_size * seq_len * bytes_per_element
 
                 for v_tr_column_idx, v_tr_column_take in self.chunk_ranges(head_dim, v_tr_row_chunk_size):
@@ -1628,7 +1959,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
 
         # Load LM weights from consolidated params.bin (region "lm").
         # Auto-generate if the region is missing.
-        print(f"  Reading LM weight region from params.bin ...", flush=True)
+        print("  Reading LM weight region from params.bin ...", flush=True)
         lm_cache = params_bin_load_region(self.script_dir, "lm")
         if lm_cache is None:
             _original_print("LM region not found in params.bin, generating...")
@@ -1671,6 +2002,12 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 hf_sub = 'self_attn.o_proj' if proj == 'o' else 'mlp.down_proj'
                 if self._lm_st_on(proj):
                     self._lm_st_store(la, proj, lm_cache[f'{prefix}.{hf_sub}.weight.{lm_prec}'])
+                elif proj == 'down' and self._down_lanes() > 1:
+                    # Reduced SRAM bank: K = 11008 runs as K lanes (see _down_lanes).
+                    la['down_scale'], la['down_data'] = store_quantized_weight(
+                        self, self._lane_major_q4_blob(lm_cache[f'{prefix}.{hf_sub}.weight.{lm_prec}'],
+                                                       self.vector_length, self.mlp_elements,
+                                                       self._down_lanes()))
                 else:
                     la[f'{proj}_scale'], la[f'{proj}_data'] = store_quantized_weight(self, lm_cache[f'{prefix}.{hf_sub}.weight.{lm_prec}'])
             # Biases from binary
@@ -1700,6 +2037,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         # entry is missing, the bin is stale and must be regenerated.
         lm_head_key = f'lm_head.weight.{lm_prec}'
         if lm_head_key not in lm_cache:
+            lm_bin_path, _ = _params_paths(self.script_dir)
             raise RuntimeError(
                 f"LM head entry {lm_head_key!r} not found in bin "
                 f"{lm_bin_path!r}. The bin was generated by an older "
@@ -1939,6 +2277,9 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                                        torch.zeros(1, self.EMBEDDING_ELEMENTS, dtype=torch.bfloat16))
         if getattr(self, "_lm_st", False):
             self._lm_st_tensors()
+        if self._down_lanes() > 1:
+            # Reduced SRAM bank only: one down K lane's partial before it is summed.
+            self.LAYER0_MLP_DOWN_PART_DRAM = self.allocate_tensor_dram(seq_len * self.vector_length * 2)
 
         print(f"    Allocate tensor dram end at DRAM address: 0x{self.get_tensor_dram_addr():X}, usage: {self.get_tensor_dram_usage()} bytes")
         # Pre-allocate the identity matrix used by attention cores.
@@ -1999,15 +2340,20 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         NOTE: strided WRITE (scatter) produces wrong output on device — stay on
         the gather (strided read) path."""
         bpe = self.bytes_per_element
+        # One block per load when it fits the live bank (always on a full bank); a
+        # reduced bank takes the d0 rows in chunks of what fits.
+        step = d0 if d0 * last <= near_full_elements() else max(1, near_full_elements() // last)
         for i1 in range(d1):
-            self.accelerator_memory_to_sram(
-                accelerator_dram_address=input_addr + i1 * last * bpe,
-                sram_address=0x00000, element_size=d0 * last,
-                stride_bytes_per_chunk=last * bpe, stride_jump_bytes=d1 * last * bpe)
-            self.sram_to_accelerator_memory(
-                sram_address=0x00000,
-                accelerator_dram_address=output_addr + i1 * d0 * last * bpe,
-                element_size=d0 * last)
+            for r0 in range(0, d0, step):
+                take = min(step, d0 - r0)
+                self.accelerator_memory_to_sram(
+                    accelerator_dram_address=input_addr + (r0 * d1 + i1) * last * bpe,
+                    sram_address=0x00000, element_size=take * last,
+                    stride_bytes_per_chunk=last * bpe, stride_jump_bytes=d1 * last * bpe)
+                self.sram_to_accelerator_memory(
+                    sram_address=0x00000,
+                    accelerator_dram_address=output_addr + (i1 * d0 + r0) * last * bpe,
+                    element_size=take * last)
 
     def compile_encoder(self, num_layers: int = None) -> int:
         """Compile vision encoder FPGA program. Returns program DRAM address."""
@@ -2092,11 +2438,19 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         def _vis_flash_call(q_src, k_src, v_src, out_dst, seg_len):
             """Marshal one segment's Q/K/V into fixed buffers, run unified attention, scatter to out_dst."""
             elems = seg_len * VD_PAD
+
+            def _copy(src, dst):
+                # One load when it fits the live bank (always on a full bank).
+                step = elems if elems <= near_full_elements() else near_full_elements() // VD_PAD * VD_PAD
+                for o in range(0, elems, step):
+                    n = min(step, elems - o)
+                    self.accelerator_memory_to_sram(src + o * bpe, 0x00000, n)
+                    self.sram_to_accelerator_memory(0x00000, dst + o * bpe, n)
+
             for src, dst in ((q_src, self.VIS_FLASH_Q_DRAM),
                              (k_src, self.VIS_FLASH_K_DRAM),
                              (v_src, self.VIS_FLASH_V_DRAM)):
-                self.accelerator_memory_to_sram(src, 0x00000, elems)
-                self.sram_to_accelerator_memory(0x00000, dst, elems)
+                _copy(src, dst)
             self.unified_attention_core(
                 batch=seg_len,
                 aligned_seq_len=seg_len,
@@ -2108,8 +2462,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 OUTPUT_DRAM_ADDR=self.VIS_FLASH_OUT_DRAM,
                 SCRATCH_DRAM_ADDR=self.VIS_ATTN_SCRATCH_DRAM,
                 IDENTITY_DRAM_ADDR=self.IDENTITY_DRAM_ADDR)
-            self.accelerator_memory_to_sram(self.VIS_FLASH_OUT_DRAM, 0x00000, elems)
-            self.sram_to_accelerator_memory(0x00000, out_dst, elems)
+            _copy(self.VIS_FLASH_OUT_DRAM, out_dst)
 
         for layer_idx in range(total_layers):
             _original_print(f"    vision layer {layer_idx + 1}/{total_layers}", end="\r", flush=True)
@@ -2119,8 +2472,8 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
 
             # Layer 0 copies patch input to IO_A
             if layer_idx == 0:
-                for chunk_start in range(0, VS * VH, URAM_NEAR_FULL_ELEMENTS):
-                    chunk_take = min(URAM_NEAR_FULL_ELEMENTS, VS * VH - chunk_start)
+                for chunk_start in range(0, VS * VH, user_dma_core.URAM_NEAR_FULL_ELEMENTS):
+                    chunk_take = min(user_dma_core.URAM_NEAR_FULL_ELEMENTS, VS * VH - chunk_start)
                     self.accelerator_memory_to_sram(
                         accelerator_dram_address=self.VIS_PATCH_INPUT_DRAM + chunk_start * bpe,
                         sram_address=0x00000, element_size=chunk_take)
@@ -2175,7 +2528,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
             perm_temp = self.VIS_PERMUTE_TEMP_DRAM + VS * VN_VD_PAD * bpe
 
             # Extract Q/K from interleaved QK output using strided DMA
-            ext_chunk = URAM_NEAR_FULL_ELEMENTS // VN_VD_PAD
+            ext_chunk = user_dma_core.URAM_NEAR_FULL_ELEMENTS // VN_VD_PAD
             for proj_idx, (proj_col_off, pad_dst) in enumerate([
                 (0,              self.VIS_Q_PAD_DRAM),
                 (VN_VD_PAD,      self.VIS_K_PAD_DRAM),
@@ -2236,7 +2589,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                                         self.VIS_V_PAD_DRAM + off, self.VIS_ATTN_OUT_DRAM + off, w_len)
 
             # Trim: extract first 80 from each 128-element row. Batch per head using strided DMA.
-            trim_chunk = URAM_NEAR_FULL_ELEMENTS // VD  # rows per SRAM batch
+            trim_chunk = user_dma_core.URAM_NEAR_FULL_ELEMENTS // VD  # rows per SRAM batch
             for h in range(VN):
                 src_head = self.VIS_ATTN_OUT_DRAM + h * head_stride_pad
                 dst_head = self.VIS_ATTN_TRIM_DRAM + h * head_stride_raw
@@ -2282,16 +2635,16 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 C_DRAM_ADDR=la['up_bias'], bias_mode="broadcast_N", gpr_M_reg=vis_M_reg)
 
             # gate * up chunked
-            _M_CHUNK = min((0x80000 - 0x10000) // 2 // VIS_MLP_PAD, VS)
+            _M_CHUNK = min((user_dma_core.URAM_BANK_BYTES - sram(0x10000)) // 2 // VIS_MLP_PAD, VS)
             for _t in range(0, VS, _M_CHUNK):
                 _m_take = min(_M_CHUNK, VS - _t)
                 _g_row = self.VIS_MLP_GATE_DRAM + _t * VIS_MLP_PAD * bpe
                 _u_row = self.VIS_MLP_UP_DRAM   + _t * VIS_MLP_PAD * bpe
                 _m_row = self.VIS_MLP_MULT_DRAM  + _t * VIS_MLP_PAD * bpe
-                self.accelerator_memory_to_sram(_g_row, 0x10000, _m_take * VIS_MLP_PAD)
-                self.accelerator_memory_to_sram(_u_row, 0x90000, _m_take * VIS_MLP_PAD)
-                self.eltwise_mul_core(0x10000, 0x90000, 0x10000, _m_take * VIS_MLP_PAD)
-                self.sram_to_accelerator_memory(0x10000, _m_row, _m_take * VIS_MLP_PAD)
+                self.accelerator_memory_to_sram(_g_row, sram(0x10000), _m_take * VIS_MLP_PAD)
+                self.accelerator_memory_to_sram(_u_row, sram(0x90000), _m_take * VIS_MLP_PAD)
+                self.eltwise_mul_core(sram(0x10000), sram(0x90000), sram(0x10000), _m_take * VIS_MLP_PAD)
+                self.sram_to_accelerator_memory(sram(0x10000), _m_row, _m_take * VIS_MLP_PAD)
 
             # down_proj
             self.matmat_mul_core(is_B_quantized=True,
@@ -2316,8 +2669,8 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
             GAMMA_DRAM_ADDR=self.merger_ln_q_weight)
 
         merge_dim = VMERGE * VMERGE * VH
-        for chunk_start in range(0, VS * VH, URAM_NEAR_FULL_ELEMENTS):
-            chunk_take = min(URAM_NEAR_FULL_ELEMENTS, VS * VH - chunk_start)
+        for chunk_start in range(0, VS * VH, user_dma_core.URAM_NEAR_FULL_ELEMENTS):
+            chunk_take = min(user_dma_core.URAM_NEAR_FULL_ELEMENTS, VS * VH - chunk_start)
             self.accelerator_memory_to_sram(
                 self.VIS_POST_NORM_DRAM + chunk_start * bpe, 0x00000, chunk_take)
             self.sram_to_accelerator_memory(
@@ -2548,7 +2901,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         vis_flops += 2 * self.NUM_MERGED_TOKENS * merge_dim * merge_dim  # merger MLP0
         vis_flops += 2 * self.NUM_MERGED_TOKENS * merge_dim * VH_OUT     # merger MLP2
 
-        print(f"    Running vision encoder on FPGA (longest single step, ~40-60s)...", flush=True)
+        print("    Running vision encoder on FPGA (longest single step, ~40-60s)...", flush=True)
         self.start_execute_from_dram(program_addr)
         wall_s = self._wait_with_heartbeat(lambda: self.wait_queue(600.0), label="vision")
         latency_us = self._corrected_hw_latency_us(wall_s)
@@ -2568,8 +2921,16 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         self._image_grid_thw = image_grid_thw  # store for mRoPE computation
         print(f"    Vision encoder output: {self._vis_num_tokens} tokens at 0x{self.VIS_ENCODER_OUT_DRAM:X}")
 
-    def _emit_prefill_program(self, seq_len: int, layer_size: int, st_rows: int | None = None) -> int:
+    def _emit_prefill_program(self, seq_len: int, layer_size: int, st_rows: int | None = None,
+                              sched=None) -> int:
         """Emit ONE seq_len-agnostic prefill program (PBI single-bin pattern).
+
+        sched (multi-engine, None = the single-engine program): row-shard the row-local
+        stretches over the engines -- pre-norm + q/k/v, and o_proj through the MLP
+        residual -- as two scheduler regions per layer, each closed by a join. RoPE, the
+        K/V/Q scatters, attention and the inter-layer copy stay on the primary at the
+        runtime length. The row split is fixed at compile time, so ``seq_len`` must then
+        be the prompt's real length (the program is not length-agnostic any more).
 
         st_rows: a Strassen bucket program -- the projections stored as slabs (Strassen on) run
         Strassen on a fixed st_rows rows (the prompt's rows plus finite filler past it); every
@@ -2604,6 +2965,15 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
 
         self._isa_reg_counter = 5
         total_flops = 0
+        if sched is not None:
+            assert st_rows is None, "multi-engine prefill has no Strassen bucket programs"
+            if seq_len < sched.num_engines:
+                raise ValueError(f"prefill of {seq_len} rows cannot give each of "
+                                 f"{sched.num_engines} engines a row; use fewer engines")
+            m_regs = self._mc_row_regs()
+            vlb = self.vector_length * bpe
+            mlpb = self.mlp_elements * bpe
+            qb = hd * qpkv * bpe
         for layer_idx in range(layer_size):
             _original_print(f"    prefill layer {layer_idx + 1}/{layer_size}", end="\r", flush=True)
             la = self.lm_layer_addrs[layer_idx]
@@ -2613,19 +2983,50 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     read_base=self.LAYER0_OUTPUT_DRAM,
                     read_stride_bytes=self.vector_length * bpe,
                     write_specs=[(self.LAYER0_INPUT_DRAM, self.vector_length * bpe)],
-                    sram_byte_addr=0x10000,
+                    sram_byte_addr=sram(0x10000),
                     element_count=self.vector_length,
                     gf_seq_len=self.gf_seq_len,
                     template_seq_len=seq_len,
                 )
 
-            # Pre-norm (input_layernorm)
-            total_flops += (self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
-                              OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=la['ln1_gamma'],
-                              gpr_M_reg=self.gf_seq_len) or 0)
+            if sched is not None:
+                # MULTI-ENGINE: pre-norm + q/k/v over this engine's rows. Weights and
+                # biases are shared (broadcast_N bias is per column, not per row).
+                acc = [0]
+
+                def _qkv(ctx, la=la, acc=acc):
+                    eng, m = ctx.unsafe_ue, m_regs[ctx.engine_idx]
+                    eng.generate_instruction_add_set(m, ctx.rows)
+                    a_norm = ctx.rows_addr(self.LAYER0_PRE_NORM_DRAM, vlb)
+                    acc[0] += eng.rms_norm_core_dram(M=ctx.rows, N=self.vector_length,
+                        A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_INPUT_DRAM, vlb), OUTPUT_DRAM_ADDR=a_norm,
+                        GAMMA_DRAM_ADDR=la['ln1_gamma'], gpr_M_reg=m) or 0
+                    acc[0] += eng.matmat_mul_core(is_B_quantized=True, M=ctx.rows, K=self.vector_length, N=hd * qpkv,
+                        A_DRAM_ADDR=a_norm, B_DRAM_ADDR=la['q_data'], OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_Q_DRAM, qb),
+                        SCALE_DRAM_ADDR=la['q_scale'], data_type=TYPE.IF4,
+                        C_DRAM_ADDR=la['q_bias'], gpr_M_reg=m) or 0
+                    acc[0] += eng.matmat_mul_core(is_B_quantized=True, M=ctx.rows, K=self.vector_length, N=hd,
+                        A_DRAM_ADDR=a_norm, B_DRAM_ADDR=la['k_data'], OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_K_DRAM, self.k_size),
+                        SCALE_DRAM_ADDR=la['k_scale'], data_type=TYPE.IF4,
+                        C_DRAM_ADDR=la['k_bias'], gpr_M_reg=m) or 0
+                    acc[0] += eng.matmat_mul_core(M=ctx.rows, K=self.vector_length, N=hd,
+                        A_DRAM_ADDR=a_norm, B_DRAM_ADDR=la['v_weight'],
+                        OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_V_PROJ_TEMP, self.k_size),
+                        C_DRAM_ADDR=la['v_bias'], gpr_M_reg=m) or 0
+
+                # join: RoPE and the K/V/Q scatters on the primary read every engine's rows.
+                sched.sharded_region(seq_len, _qkv, join=True)
+                total_flops += acc[0]
+            else:
+                # Pre-norm (input_layernorm)
+                total_flops += (self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
+                                  OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=la['ln1_gamma'],
+                                  gpr_M_reg=self.gf_seq_len) or 0)
 
             # Q, K, V projections with bias
-            if 'q_slabs' in la:
+            if sched is not None:
+                pass                                   # emitted in the region above
+            elif 'q_slabs' in la:
                 total_flops += self._lm_mm('q', la, seq_len, self.vector_length, hd * qpkv, self.LAYER0_PRE_NORM_DRAM,
                                            self.LAYER0_Q_DRAM, bias=la['q_bias'], st_rows=st_rows)
             else:
@@ -2633,13 +3034,14 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=la['q_data'], OUTPUT_DRAM_ADDR=self.LAYER0_Q_DRAM,
                 SCALE_DRAM_ADDR=la['q_scale'], data_type=TYPE.IF4,
                 C_DRAM_ADDR=la['q_bias'], gpr_M_reg=self.gf_seq_len) or 0)
-            total_flops += (self.matmat_mul_core(is_B_quantized=True, M=seq_len, K=self.vector_length, N=hd,
-                A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=la['k_data'], OUTPUT_DRAM_ADDR=self.LAYER0_K_DRAM,
-                SCALE_DRAM_ADDR=la['k_scale'], data_type=TYPE.IF4,
-                C_DRAM_ADDR=la['k_bias'], gpr_M_reg=self.gf_seq_len) or 0)
-            total_flops += (self.matmat_mul_core(M=seq_len, K=self.vector_length, N=hd,
-                A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=la['v_weight'], OUTPUT_DRAM_ADDR=self.LAYER0_V_PROJ_TEMP,
-                C_DRAM_ADDR=la['v_bias'], gpr_M_reg=self.gf_seq_len) or 0)
+            if sched is None:
+                total_flops += (self.matmat_mul_core(is_B_quantized=True, M=seq_len, K=self.vector_length, N=hd,
+                    A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=la['k_data'], OUTPUT_DRAM_ADDR=self.LAYER0_K_DRAM,
+                    SCALE_DRAM_ADDR=la['k_scale'], data_type=TYPE.IF4,
+                    C_DRAM_ADDR=la['k_bias'], gpr_M_reg=self.gf_seq_len) or 0)
+                total_flops += (self.matmat_mul_core(M=seq_len, K=self.vector_length, N=hd,
+                    A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=la['v_weight'], OUTPUT_DRAM_ADDR=self.LAYER0_V_PROJ_TEMP,
+                    C_DRAM_ADDR=la['v_bias'], gpr_M_reg=self.gf_seq_len) or 0)
 
             # RoPE in place on K_DRAM (nkvh groups per token) and Q_DRAM (nkvh*qpkv groups per token).
             # mRoPE table layout is per-token contiguous rows [cos(ahd) || sin(ahd)].
@@ -2676,7 +3078,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     read_base=self.LAYER0_K_DRAM + kv_h * ahd * bpe,
                     read_stride_bytes=nkvh * ahd * bpe,
                     write_specs=k_write_specs,
-                    sram_byte_addr=0x10000,
+                    sram_byte_addr=sram(0x10000),
                     element_count=ahd,
                     gf_seq_len=self.gf_seq_len,
                     template_seq_len=seq_len,
@@ -2690,7 +3092,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     read_base=self.LAYER0_V_PROJ_TEMP + kv_h * ahd * bpe,
                     read_stride_bytes=nkvh * ahd * bpe,
                     write_specs=v_write_specs,
-                    sram_byte_addr=0x20000,
+                    sram_byte_addr=sram(0x20000),
                     element_count=ahd,
                     gf_seq_len=self.gf_seq_len,
                     template_seq_len=seq_len,
@@ -2701,7 +3103,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     read_base=self.LAYER0_Q_DRAM + kv_h * qpkv * ahd * bpe,
                     read_stride_bytes=nkvh * qpkv * ahd * bpe,
                     write_specs=[(self.LAYER0_FLASH_Q_DRAM, qpkv * ahd * bpe)],
-                    sram_byte_addr=0x30000,
+                    sram_byte_addr=sram(0x30000),
                     element_count=qpkv * ahd,
                     gf_seq_len=self.gf_seq_len,
                     template_seq_len=seq_len,
@@ -2728,11 +3130,60 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     read_stride_bytes=qpkv * ahd * bpe,
                     write_specs=[(self.LAYER0_FLASH_OUTPUT_DRAM + kv_h * qpkv * ahd * bpe,
                                   hd * qpkv * bpe)],
-                    sram_byte_addr=0x40000,
+                    sram_byte_addr=sram(0x40000),
                     element_count=qpkv * ahd,
                     gf_seq_len=self.gf_seq_len,
                     template_seq_len=seq_len,
                 )
+
+            if sched is not None:
+                # MULTI-ENGINE: o_proj .. post-attn residual .. norm2 .. gate/up .. down ..
+                # post-MLP residual, all row-local, over this engine's rows. The attention
+                # output it reads was assembled by the primary before the region opened.
+                acc = [0]
+
+                def _post(ctx, la=la, acc=acc):
+                    eng, m = ctx.unsafe_ue, m_regs[ctx.engine_idx]
+                    eng.generate_instruction_add_set(m, ctx.rows)
+                    r = ctx.rows_addr
+                    acc[0] += eng.matmat_mul_core(is_B_quantized=True, M=ctx.rows, K=hd * qpkv, N=self.vector_length,
+                        A_DRAM_ADDR=r(self.LAYER0_FLASH_OUTPUT_DRAM, qb), B_DRAM_ADDR=la['o_data'],
+                        OUTPUT_DRAM_ADDR=r(self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, vlb),
+                        SCALE_DRAM_ADDR=la['o_scale'], data_type=TYPE.IF4, gpr_M_reg=m) or 0
+                    eng.eltwise_core_dram(M=ctx.rows, N=self.vector_length,
+                        dram_a=r(self.LAYER0_INPUT_DRAM, vlb), dram_b=r(self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, vlb),
+                        dram_out=r(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, vlb), mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m)
+                    acc[0] += eng.rms_norm_core_dram(M=ctx.rows, N=self.vector_length,
+                        A_DRAM_ADDR=r(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, vlb),
+                        OUTPUT_DRAM_ADDR=r(self.LAYER0_PRE_MLP_NORM_DRAM, vlb),
+                        GAMMA_DRAM_ADDR=la['ln2_gamma'], gpr_M_reg=m) or 0
+                    if self._down_lanes() > 1:
+                        acc[0] += self._mlp_k_lanes(eng, la, ctx.rows, m, lambda a, rb: r(a, rb))
+                    else:
+                        acc[0] += eng.matmat_mul_core(is_B_quantized=True, M=ctx.rows, K=self.vector_length, N=self.mlp_elements,
+                            A_DRAM_ADDR=r(self.LAYER0_PRE_MLP_NORM_DRAM, vlb), B_DRAM_ADDR=la['gate_data'],
+                            OUTPUT_DRAM_ADDR=r(self.LAYER0_MLP_GATE_DRAM, mlpb),
+                            SCALE_DRAM_ADDR=la['gate_scale'], data_type=TYPE.IF4, silu_enable=True, gpr_M_reg=m) or 0
+                        acc[0] += eng.matmat_mul_core(is_B_quantized=True, M=ctx.rows, K=self.vector_length, N=self.mlp_elements,
+                            A_DRAM_ADDR=r(self.LAYER0_PRE_MLP_NORM_DRAM, vlb), B_DRAM_ADDR=la['up_data'],
+                            OUTPUT_DRAM_ADDR=r(self.LAYER0_MLP_UP_DRAM, mlpb),
+                            SCALE_DRAM_ADDR=la['up_scale'], data_type=TYPE.IF4, gpr_M_reg=m) or 0
+                        eng.eltwise_core_dram(M=ctx.rows, N=self.mlp_elements,
+                            dram_a=r(self.LAYER0_MLP_GATE_DRAM, mlpb), dram_b=r(self.LAYER0_MLP_UP_DRAM, mlpb),
+                            dram_out=r(self.LAYER0_MLP_MULT_DRAM, mlpb), mode=UE_MODE.ELTWISE_MUL, gpr_M_reg=m)
+                        acc[0] += eng.matmat_mul_core(is_B_quantized=True, M=ctx.rows, K=self.mlp_elements, N=self.vector_length,
+                            A_DRAM_ADDR=r(self.LAYER0_MLP_MULT_DRAM, mlpb), B_DRAM_ADDR=la['down_data'],
+                            OUTPUT_DRAM_ADDR=r(self.LAYER0_MLP_DOWN_DRAM, vlb),
+                            SCALE_DRAM_ADDR=la['down_scale'], data_type=TYPE.IF4, gpr_M_reg=m) or 0
+                    eng.eltwise_core_dram(M=ctx.rows, N=self.vector_length,
+                        dram_a=r(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, vlb), dram_b=r(self.LAYER0_MLP_DOWN_DRAM, vlb),
+                        dram_out=r(self.LAYER0_OUTPUT_DRAM, vlb), mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m)
+
+                # join: the next layer's input copy (primary) reads every engine's rows, and
+                # this layer's buffers are rewritten by the next layer (write-after-read).
+                sched.sharded_region(seq_len, _post, join=True)
+                total_flops += acc[0]
+                continue
 
             # o_proj (if4-quantized)
             if 'o_slabs' in la:
@@ -2760,40 +3211,45 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                               gpr_M_reg=self.gf_seq_len) or 0)
 
             # MLP gate (with SiLU), up, gate × up, down.
-            if 'gate_slabs' in la:
-                total_flops += self._lm_mm('gate', la, seq_len, self.vector_length, self.mlp_elements, self.LAYER0_PRE_MLP_NORM_DRAM,
-                                           self.LAYER0_MLP_GATE_DRAM, act={"silu_enable": True}, st_rows=st_rows)
+            if self._down_lanes() > 1:
+                # Reduced SRAM bank: down's K = 11008 runs as K lanes (see _down_lanes).
+                total_flops += self._mlp_k_lanes(self, la, seq_len, self.gf_seq_len,
+                                                 lambda a, rb: a)
             else:
-                total_flops += (self.matmat_mul_core(is_B_quantized=True, M=seq_len, K=self.vector_length, N=self.mlp_elements,
-                A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=la['gate_data'], OUTPUT_DRAM_ADDR=self.LAYER0_MLP_GATE_DRAM,
-                SCALE_DRAM_ADDR=la['gate_scale'], data_type=TYPE.IF4, silu_enable=True,
-                gpr_M_reg=self.gf_seq_len) or 0)
-            if 'up_slabs' in la:
-                total_flops += self._lm_mm('up', la, seq_len, self.vector_length, self.mlp_elements, self.LAYER0_PRE_MLP_NORM_DRAM,
-                                           self.LAYER0_MLP_UP_DRAM, st_rows=st_rows)
-            else:
-                total_flops += (self.matmat_mul_core(is_B_quantized=True, M=seq_len, K=self.vector_length, N=self.mlp_elements,
-                A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=la['up_data'], OUTPUT_DRAM_ADDR=self.LAYER0_MLP_UP_DRAM,
-                SCALE_DRAM_ADDR=la['up_scale'], data_type=TYPE.IF4,
-                gpr_M_reg=self.gf_seq_len) or 0)
+                if 'gate_slabs' in la:
+                    total_flops += self._lm_mm('gate', la, seq_len, self.vector_length, self.mlp_elements, self.LAYER0_PRE_MLP_NORM_DRAM,
+                                               self.LAYER0_MLP_GATE_DRAM, act={"silu_enable": True}, st_rows=st_rows)
+                else:
+                    total_flops += (self.matmat_mul_core(is_B_quantized=True, M=seq_len, K=self.vector_length, N=self.mlp_elements,
+                    A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=la['gate_data'], OUTPUT_DRAM_ADDR=self.LAYER0_MLP_GATE_DRAM,
+                    SCALE_DRAM_ADDR=la['gate_scale'], data_type=TYPE.IF4, silu_enable=True,
+                    gpr_M_reg=self.gf_seq_len) or 0)
+                if 'up_slabs' in la:
+                    total_flops += self._lm_mm('up', la, seq_len, self.vector_length, self.mlp_elements, self.LAYER0_PRE_MLP_NORM_DRAM,
+                                               self.LAYER0_MLP_UP_DRAM, st_rows=st_rows)
+                else:
+                    total_flops += (self.matmat_mul_core(is_B_quantized=True, M=seq_len, K=self.vector_length, N=self.mlp_elements,
+                    A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=la['up_data'], OUTPUT_DRAM_ADDR=self.LAYER0_MLP_UP_DRAM,
+                    SCALE_DRAM_ADDR=la['up_scale'], data_type=TYPE.IF4,
+                    gpr_M_reg=self.gf_seq_len) or 0)
 
-            self.eltwise_core_dram(
-                M=seq_len, N=self.mlp_elements,
-                dram_a=self.LAYER0_MLP_GATE_DRAM,
-                dram_b=self.LAYER0_MLP_UP_DRAM,
-                dram_out=self.LAYER0_MLP_MULT_DRAM,
-                mode=UE_MODE.ELTWISE_MUL,
-                gpr_M_reg=self.gf_seq_len,
-            )
+                self.eltwise_core_dram(
+                    M=seq_len, N=self.mlp_elements,
+                    dram_a=self.LAYER0_MLP_GATE_DRAM,
+                    dram_b=self.LAYER0_MLP_UP_DRAM,
+                    dram_out=self.LAYER0_MLP_MULT_DRAM,
+                    mode=UE_MODE.ELTWISE_MUL,
+                    gpr_M_reg=self.gf_seq_len,
+                )
 
-            if 'down_slabs' in la:
-                total_flops += self._lm_mm('down', la, seq_len, self.mlp_elements, self.vector_length, self.LAYER0_MLP_MULT_DRAM,
-                                           self.LAYER0_MLP_DOWN_DRAM, st_rows=st_rows)
-            else:
-                total_flops += (self.matmat_mul_core(is_B_quantized=True, M=seq_len, K=self.mlp_elements, N=self.vector_length,
-                A_DRAM_ADDR=self.LAYER0_MLP_MULT_DRAM, B_DRAM_ADDR=la['down_data'], OUTPUT_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM,
-                SCALE_DRAM_ADDR=la['down_scale'], data_type=TYPE.IF4,
-                gpr_M_reg=self.gf_seq_len) or 0)
+                if 'down_slabs' in la:
+                    total_flops += self._lm_mm('down', la, seq_len, self.mlp_elements, self.vector_length, self.LAYER0_MLP_MULT_DRAM,
+                                               self.LAYER0_MLP_DOWN_DRAM, st_rows=st_rows)
+                else:
+                    total_flops += (self.matmat_mul_core(is_B_quantized=True, M=seq_len, K=self.mlp_elements, N=self.vector_length,
+                    A_DRAM_ADDR=self.LAYER0_MLP_MULT_DRAM, B_DRAM_ADDR=la['down_data'], OUTPUT_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM,
+                    SCALE_DRAM_ADDR=la['down_scale'], data_type=TYPE.IF4,
+                    gpr_M_reg=self.gf_seq_len) or 0)
 
             # Post-MLP residual: layer_output = POST_ATTN_RESIDUAL + MLP_DOWN.
             self.eltwise_core_dram(
@@ -2808,15 +3264,21 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         self.generate_instruction_halt()
         return total_flops
 
-    def compile_prefill(self, layer_size: int | None = None) -> tuple[int, int, int]:
+    def compile_prefill(self, layer_size: int | None = None,
+                        seq_len: int | None = None) -> tuple[int, int, int]:
         """Compile single PBI prefill program. Returns (program_addr, preamble_addr, total_flops).
 
         Cache key: (PREFILL_MAX_SEQ_LEN, layer_size). The bin is seq_len-agnostic
         for actual_seq_len ≤ PREFILL_MAX_SEQ_LEN, primed at runtime via the
         preamble emitted in run_prefill.
+
+        seq_len: the prompt's prefill length (run_prefill's actual_seq_len). Ignored on one
+        engine; required with --engines > 1, whose row split is fixed at compile time.
         """
         if layer_size is None:
             layer_size = self.LAYER_SIZE
+        if self._sched is not None:
+            return self._compile_prefill_mc(layer_size, seq_len)
 
         template_seq_len = self.PREFILL_MAX_SEQ_LEN
         prefill_key = f"prefill_pbi_s{template_seq_len}" + ("_slab" if getattr(self, "_lm_st", False) else "")
@@ -2858,6 +3320,46 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         print(f"    PBI prefill cached to programs.bin[{prefill_key}] ({len(prog_bytes)} bytes)")
         print(f"    Prefill program at 0x{program_addr:X}, preamble slot at 0x{preamble_addr:X}")
         self._compile_prefill_st(template_seq_len, layer_size, program_addr)
+        return program_addr, preamble_addr, total_flops
+
+    def _compile_prefill_mc(self, layer_size: int, seq_len: int | None) -> tuple[int, int, int]:
+        """--engines > 1: the prefill program for exactly `seq_len` rows plus its worker
+        programs (see _emit_prefill_program's sched). Nothing is cached in programs.bin."""
+        if seq_len is None or not 1 <= seq_len <= self.PREFILL_MAX_SEQ_LEN:
+            raise ValueError(f"multi-engine prefill is compiled for the prompt's length: "
+                             f"pass 1 <= seq_len <= {self.PREFILL_MAX_SEQ_LEN}, got {seq_len}")
+        global _SILENT_MODE
+        _SILENT_MODE = True
+        _original_print(f"  Compiling PBI prefill ({seq_len} rows over {self.num_engines} engines, "
+                        f"{layer_size} layers)...")
+        self.clear_inst_id()
+        self.start_capture()
+        try:
+            self._mc_begin()
+            total_flops = self._emit_prefill_program(seq_len=seq_len, layer_size=layer_size, sched=self._sched)
+            worker_addrs = self._mc_finalize("prefill")
+        except Exception:
+            self._mc_abort()
+            self.stop_capture()
+            self.clear_capture_buffer()
+            _SILENT_MODE = False
+            raise
+        self.stop_capture()
+        prog_bytes = bytearray()
+        for inst in self.capture_buffer:
+            prog_bytes.extend(inst.get_bytes())
+        program_addr = self.get_program_dram_addr()
+        self.dma_write(DMA_DEVICE_H2C, program_addr, prog_bytes, len(prog_bytes))
+        self.allocate_program_dram(len(prog_bytes))
+        self.clear_capture_buffer()
+        preamble_addr = self.allocate_program_dram(256)
+        _SILENT_MODE = False
+        _original_print()
+        self._mc_check_program_end("prefill")
+        self._prefill_worker_addrs = worker_addrs
+        self._prefill_mc = (program_addr, seq_len)
+        self._prefill_st_programs, self._prefill_st_base = {}, program_addr
+        print(f"    Prefill program at 0x{program_addr:X} ({len(prog_bytes)} bytes), preamble slot at 0x{preamble_addr:X}")
         return program_addr, preamble_addr, total_flops
 
     def prefill_theoretical_flops(self, seq_len: int, layer_size: int | None = None) -> int:
@@ -2952,8 +3454,17 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         self.write_captured_instructions_to_dram(preamble_addr)
         self.clear_capture_buffer()
 
+        mc = getattr(self, "_prefill_mc", None)
+        mc = self._sched is not None and mc is not None and mc[0] == prefill_program_addr
+        if mc:
+            if actual_seq_len != self._prefill_mc[1]:
+                raise ValueError(f"the multi-engine prefill program was compiled for "
+                                 f"{self._prefill_mc[1]} rows, this prompt has {actual_seq_len}")
+            self._mc_start_workers(self._prefill_worker_addrs)   # workers before the primary
         self.start_execute_from_dram(preamble_addr)
         wall_s = self._wait_with_heartbeat(lambda: self.wait_queue(180.0), label="prefill")
+        if mc:
+            self._mc_wait_workers(180.0)
         latency_us = self._corrected_hw_latency_us(wall_s)
         print(f"    Prefill executed: actual_seq_len={actual_seq_len}, q_seq_len={q_seq_len}, aligned_seq_len={aligned_seq_len}")
 
@@ -3153,8 +3664,14 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 return
         _original_print("\n  No decode-layer NaN found (?!) — check final-norm/lm_head wiring.")
 
-    def _emit_decoder_program(self, layer_size: int) -> int:
+    def _emit_decoder_program(self, layer_size: int, sched=None) -> int:
         """Emit ONE decode-position-agnostic decoder program (PBI single-bin pattern).
+
+        With ``sched`` (``--engines`` > 1) every projection and the LM head run
+        column-sharded over the engines (rounds per layer: qkv, o, gate+up, down;
+        the LM head once); norms, RoPE, the KV-cache writes, attention and the
+        residual/SwiGLU element-wise work stay on the primary. ``sched=None``
+        emits exactly the single-engine program.
 
         Caller wraps this in start_capture()/stop_capture(). The emitted program
         ends with ADD_INC gf_seq_len + halt so it can be jumped to via a runtime
@@ -3194,14 +3711,37 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         self.generate_instruction_add_set(gf_one, 1)
         # gf_rope_cos_abs is primed per-step by run_decoder's preamble (depends on _rope_offset).
 
+        if sched is not None:
+            # Each engine's own M = 1 register for the gpr_M_reg kernels (v, down);
+            # allocated after begin_program(), which reset the workers' counters.
+            ones = [gf_one]
+            for w in sched.workers:
+                r = w.alloc_isa_reg()
+                w.generate_instruction_add_set(r, 1)
+                ones.append(r)
+            sd = self._dec_shards
+            d = self.vector_length
+
+            def _qmm(op, li, K, A, out, bias=None, **act):
+                """(shard, emit) for a column-sharded IF4 GEMV (quantized_matmat_core,
+                as single-engine); bias slice starts at the block's first column."""
+                def emit(eng, sh, e):
+                    c = {} if bias is None else dict(C_DRAM_ADDR=bias + sh.col_offset * bpe,
+                                                      bias_mode="broadcast_N")
+                    return eng.quantized_matmat_core(
+                        M=1, K=K, N=sh.cols, A_DRAM_ADDR=A, B_DRAM_ADDR=sh.weight_addr,
+                        OUTPUT_DRAM_ADDR=out + sh.col_offset * bpe, SCALE_DRAM_ADDR=sh.scale_addr,
+                        data_type=TYPE.IF4, **c, **act)
+                return sd[(op, li)], emit
+
         total_flops = 0
         LAYER_WEIGHT_SIZE = self.weight_defs["LAYER_WEIGHT_SIZE"]
         for layer_idx in range(layer_size):
             layer_off = layer_idx * LAYER_WEIGHT_SIZE
             la = self.lm_layer_addrs[layer_idx]
             if layer_idx != 0:
-                self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, sram_address=0x10000, element_size=self.vector_length)
-                self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_INPUT_DRAM, element_size=self.vector_length)
+                self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, sram_address=sram(0x10000), element_size=self.vector_length)
+                self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_INPUT_DRAM, element_size=self.vector_length)
 
             # Pre-norm — M=1 via gf_one
             total_flops += (self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
@@ -3210,7 +3750,21 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
 
             # Q, K, V projections with bias
             # Q/K (IF4, K=2048<8192) use quantized_matmat_core M=1 GEMV (fused dequant+dot ~2×)
-            if 'q_slabs' in la:
+            if sched is not None:
+                # Round 1: q, k (IF4) and v (bf16), each engine its own output columns.
+                PN = self.LAYER0_PRE_NORM_DRAM
+
+                def _v(eng, sh, e, la=la):
+                    return eng.matmat_mul_core(
+                        M=1, K=d, N=sh.cols, A_DRAM_ADDR=PN, B_DRAM_ADDR=sh.weight_addr,
+                        OUTPUT_DRAM_ADDR=self.LAYER0_V_PROJ_TEMP + sh.col_offset * bpe,
+                        C_DRAM_ADDR=la['v_bias'] + sh.col_offset * bpe, bias_mode="broadcast_N",
+                        gpr_M_reg=ones[e])
+                total_flops += self._dec_round([
+                    _qmm('q', layer_idx, d, PN, self.LAYER0_Q_DRAM, bias=la['q_bias']),
+                    _qmm('k', layer_idx, d, PN, self.LAYER0_K_DRAM, bias=la['k_bias']),
+                    (sd[('v', layer_idx)], _v)])
+            elif 'q_slabs' in la:
                 total_flops += self._lm_mv('q', la, self.vector_length, hd * qpkv, self.LAYER0_PRE_NORM_DRAM,
                                            self.LAYER0_Q_DRAM, bias=la['q_bias'])
             else:
@@ -3218,13 +3772,14 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=la['q_data'], OUTPUT_DRAM_ADDR=self.LAYER0_Q_DRAM,
                 SCALE_DRAM_ADDR=la['q_scale'], data_type=TYPE.IF4,
                 C_DRAM_ADDR=la['q_bias']) or 0)
-            total_flops += (self.quantized_matmat_core(M=1, K=self.vector_length, N=hd,
-                A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=la['k_data'], OUTPUT_DRAM_ADDR=self.LAYER0_K_DRAM,
-                SCALE_DRAM_ADDR=la['k_scale'], data_type=TYPE.IF4,
-                C_DRAM_ADDR=la['k_bias']) or 0)
-            total_flops += (self.matmat_mul_core(M=1, K=self.vector_length, N=hd,
-                A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=la['v_weight'], OUTPUT_DRAM_ADDR=self.LAYER0_V_PROJ_TEMP,
-                C_DRAM_ADDR=la['v_bias'], gpr_M_reg=gf_one) or 0)
+            if sched is None:
+                total_flops += (self.quantized_matmat_core(M=1, K=self.vector_length, N=hd,
+                    A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=la['k_data'], OUTPUT_DRAM_ADDR=self.LAYER0_K_DRAM,
+                    SCALE_DRAM_ADDR=la['k_scale'], data_type=TYPE.IF4,
+                    C_DRAM_ADDR=la['k_bias']) or 0)
+                total_flops += (self.matmat_mul_core(M=1, K=self.vector_length, N=hd,
+                    A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=la['v_weight'], OUTPUT_DRAM_ADDR=self.LAYER0_V_PROJ_TEMP,
+                    C_DRAM_ADDR=la['v_bias'], gpr_M_reg=gf_one) or 0)
 
             # Qwen2.5-VL: NO QK norm — Q/K used directly
 
@@ -3257,13 +3812,13 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                                 + kv_h * self.MAX_CONTEXT_SIZE * ahd * bpe)
 
                 # K cache write: TMP_REG = k_cache_base + gf_seq_len * (ahd*bpe)
-                self.accelerator_memory_to_sram(self.LAYER0_K_DRAM + kv_h * ahd * bpe, 0x10000, ahd)
+                self.accelerator_memory_to_sram(self.LAYER0_K_DRAM + kv_h * ahd * bpe, sram(0x10000), ahd)
                 self.generate_instruction_reg_mul_imm(
                     self.TMP_REG, self.gf_seq_len, ue_35bit_addr_shifter(ahd * bpe))
                 self.generate_instruction_add_imm(
                     self.TMP_REG, ue_35bit_addr_shifter(k_cache_base), self.TMP_REG)
                 self.sram_to_accelerator_memory(
-                    sram_address=0x10000, accelerator_dram_address=0,
+                    sram_address=sram(0x10000), accelerator_dram_address=0,
                     element_size=ahd, general_reg_src=self.TMP_REG)
 
                 # Gather valid K history (incl. just-written token) from cache → FLASH_K.
@@ -3271,20 +3826,20 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     read_base=k_cache_base,
                     read_stride_bytes=ahd * bpe,
                     write_specs=[(self.LAYER0_FLASH_K_DRAM, ahd * bpe)],
-                    sram_byte_addr=0x10000,
+                    sram_byte_addr=sram(0x10000),
                     element_count=ahd,
                     gf_seq_len=self.gf_q_seq_len,
                     template_seq_len=self.MAX_CONTEXT_SIZE,
                 )
 
                 # V cache write
-                self.accelerator_memory_to_sram(self.LAYER0_V_PROJ_TEMP + kv_h * ahd * bpe, 0x20000, ahd)
+                self.accelerator_memory_to_sram(self.LAYER0_V_PROJ_TEMP + kv_h * ahd * bpe, sram(0x20000), ahd)
                 self.generate_instruction_reg_mul_imm(
                     self.TMP_REG, self.gf_seq_len, ue_35bit_addr_shifter(ahd * bpe))
                 self.generate_instruction_add_imm(
                     self.TMP_REG, ue_35bit_addr_shifter(v_cache_base), self.TMP_REG)
                 self.sram_to_accelerator_memory(
-                    sram_address=0x20000, accelerator_dram_address=0,
+                    sram_address=sram(0x20000), accelerator_dram_address=0,
                     element_size=ahd, general_reg_src=self.TMP_REG)
 
                 # Gather valid V history from cache → FLASH_V.
@@ -3292,7 +3847,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     read_base=v_cache_base,
                     read_stride_bytes=ahd * bpe,
                     write_specs=[(self.LAYER0_FLASH_V_DRAM, ahd * bpe)],
-                    sram_byte_addr=0x20000,
+                    sram_byte_addr=sram(0x20000),
                     element_count=ahd,
                     gf_seq_len=self.gf_q_seq_len,
                     template_seq_len=self.MAX_CONTEXT_SIZE,
@@ -3302,8 +3857,8 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 for q in range(qpkv):
                     q_src = self.LAYER0_Q_DRAM + (kv_h * qpkv + q) * ahd * bpe
                     flash_q_addr = self.LAYER0_FLASH_Q_DRAM + q * ahd * bpe
-                    self.accelerator_memory_to_sram(q_src, 0x30000, ahd)
-                    self.sram_to_accelerator_memory(0x30000, flash_q_addr, ahd)
+                    self.accelerator_memory_to_sram(q_src, sram(0x30000), ahd)
+                    self.sram_to_accelerator_memory(sram(0x30000), flash_q_addr, ahd)
 
                 total_flops += (self.unified_attention_core(
                     batch=qpkv,
@@ -3319,12 +3874,15 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     gpr_aligned_seq_len_reg=self.gf_aligned_seq_len) or 0)
 
                 # Copy attention output (FLASH_OUT_HEAD) → this head's slot in FLASH_OUTPUT.
-                self.accelerator_memory_to_sram(self.LAYER0_FLASH_OUT_HEAD_DRAM, 0x40000, qpkv * ahd)
+                self.accelerator_memory_to_sram(self.LAYER0_FLASH_OUT_HEAD_DRAM, sram(0x40000), qpkv * ahd)
                 self.sram_to_accelerator_memory(
-                    0x40000, self.LAYER0_FLASH_OUTPUT_DRAM + kv_h * qpkv * ahd * bpe, qpkv * ahd)
+                    sram(0x40000), self.LAYER0_FLASH_OUTPUT_DRAM + kv_h * qpkv * ahd * bpe, qpkv * ahd)
 
             # o_proj (IF4, K=hd*qpkv=2048<8192 → quantized_matmat_core M=1 GEMV)
-            if 'o_slabs' in la:
+            if sched is not None:
+                total_flops += self._dec_round([_qmm('o', layer_idx, hd * qpkv, self.LAYER0_FLASH_OUTPUT_DRAM,
+                                                     self.LAYER0_ATTN_PROJ_OUTPUT_DRAM)])
+            elif 'o_slabs' in la:
                 total_flops += self._lm_mv('o', la, hd * qpkv, self.vector_length, self.LAYER0_FLASH_OUTPUT_DRAM,
                                            self.LAYER0_ATTN_PROJ_OUTPUT_DRAM)
             else:
@@ -3333,10 +3891,10 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 SCALE_DRAM_ADDR=la['o_scale'], data_type=TYPE.IF4) or 0)
 
             # Qwen2.5-VL: no post-attention norm; residual direct on o_proj output
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_INPUT_DRAM, sram_address=0x10000, element_size=self.vector_length)
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, sram_address=0x90000, element_size=self.vector_length)
-            self.eltwise_add_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.vector_length)
-            self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, element_size=self.vector_length)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_INPUT_DRAM, sram_address=sram(0x10000), element_size=self.vector_length)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, sram_address=sram(0x90000), element_size=self.vector_length)
+            self.eltwise_add_core(vector_A_sram_start_addr=sram(0x10000), vector_B_sram_start_addr=sram(0x90000), vector_C_sram_wb_addr=sram(0x10000), element_size=self.vector_length)
+            self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, element_size=self.vector_length)
 
             # Qwen2.5-VL: post_attention_layernorm IS the pre-FFN norm
             total_flops += (self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
@@ -3344,14 +3902,21 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                           gpr_M_reg=gf_one) or 0)
 
             # MLP: SwiGLU (gate/up IF4, K=2048<8192 → quantized_matmat_core M=1 GEMV)
-            if 'gate_slabs' in la:
+            if sched is not None:
+                PM = self.LAYER0_PRE_MLP_NORM_DRAM
+                total_flops += self._dec_round([
+                    _qmm('gate', layer_idx, d, PM, self.LAYER0_MLP_GATE_DRAM, silu_enable=True),
+                    _qmm('up', layer_idx, d, PM, self.LAYER0_MLP_UP_DRAM)])
+            elif 'gate_slabs' in la:
                 total_flops += self._lm_mv('gate', la, self.vector_length, self.mlp_elements, self.LAYER0_PRE_MLP_NORM_DRAM,
                                            self.LAYER0_MLP_GATE_DRAM, act={"silu_enable": True})
             else:
                 total_flops += (self.quantized_matmat_core(M=1, K=self.vector_length, N=self.mlp_elements,
                 A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=la['gate_data'], OUTPUT_DRAM_ADDR=self.LAYER0_MLP_GATE_DRAM,
                 SCALE_DRAM_ADDR=la['gate_scale'], data_type=TYPE.IF4, silu_enable=True) or 0)
-            if 'up_slabs' in la:
+            if sched is not None:
+                pass                            # up ran in the gate round above
+            elif 'up_slabs' in la:
                 total_flops += self._lm_mv('up', la, self.vector_length, self.mlp_elements, self.LAYER0_PRE_MLP_NORM_DRAM,
                                            self.LAYER0_MLP_UP_DRAM)
             else:
@@ -3360,15 +3925,57 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 SCALE_DRAM_ADDR=la['up_scale'], data_type=TYPE.IF4) or 0)
 
             # gate x up (M=1: mlp_elements fits in SRAM in one shot)
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_GATE_DRAM, sram_address=0x10000, element_size=self.mlp_elements)
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_UP_DRAM, sram_address=0x90000, element_size=self.mlp_elements)
-            self.eltwise_mul_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.mlp_elements)
-            self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_MLP_MULT_DRAM, element_size=self.mlp_elements)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_GATE_DRAM, sram_address=sram(0x10000), element_size=self.mlp_elements)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_UP_DRAM, sram_address=sram(0x90000), element_size=self.mlp_elements)
+            self.eltwise_mul_core(vector_A_sram_start_addr=sram(0x10000), vector_B_sram_start_addr=sram(0x90000), vector_C_sram_wb_addr=sram(0x10000), element_size=self.mlp_elements)
+            self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_MLP_MULT_DRAM, element_size=self.mlp_elements)
 
             # down_proj (if4-quantized)
-            if 'down_slabs' in la:              # slabs of K = 2752 fit the 1-pass GEMV (K < 8192)
+            lanes = self._down_lanes()
+            if sched is not None and lanes > 1:
+                # Reduced bank: one K lane per op, lane 0 into DOWN and the rest into
+                # PART (column blocks per engine), then the primary sums them.
+                kc = self.mlp_elements // lanes
+
+                def _down_lane(ln):
+                    def _emit(eng, sh, e):
+                        return eng.matmat_mul_core(
+                            is_B_quantized=True, M=1, K=kc, N=sh.cols,
+                            A_DRAM_ADDR=self.LAYER0_MLP_MULT_DRAM + ln * kc * bpe, B_DRAM_ADDR=sh.weight_addr,
+                            OUTPUT_DRAM_ADDR=(self.LAYER0_MLP_DOWN_DRAM if ln == 0 else self.LAYER0_MLP_DOWN_PART_DRAM)
+                            + sh.col_offset * bpe,
+                            SCALE_DRAM_ADDR=sh.scale_addr, data_type=TYPE.IF4, gpr_M_reg=ones[e])
+                    return _emit
+                for ln in range(lanes):
+                    total_flops += self._dec_round([(sd[('down', layer_idx, ln)], _down_lane(ln))])
+                    if ln:
+                        self.eltwise_core_dram(M=1, N=self.vector_length,
+                            dram_a=self.LAYER0_MLP_DOWN_DRAM, dram_b=self.LAYER0_MLP_DOWN_PART_DRAM,
+                            dram_out=self.LAYER0_MLP_DOWN_DRAM, mode=UE_MODE.ELTWISE_ADD)
+            elif sched is not None:
+                # K = 11008: same dequantizing matmat_mul_core as single-engine, per column block.
+                def _down(eng, sh, e):
+                    return eng.matmat_mul_core(
+                        is_B_quantized=True, M=1, K=self.mlp_elements, N=sh.cols,
+                        A_DRAM_ADDR=self.LAYER0_MLP_MULT_DRAM, B_DRAM_ADDR=sh.weight_addr,
+                        OUTPUT_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM + sh.col_offset * bpe,
+                        SCALE_DRAM_ADDR=sh.scale_addr, data_type=TYPE.IF4, gpr_M_reg=ones[e])
+                total_flops += self._dec_round([(sd[('down', layer_idx)], _down)])
+            elif 'down_slabs' in la:              # slabs of K = 2752 fit the 1-pass GEMV (K < 8192)
                 total_flops += self._lm_mv('down', la, self.mlp_elements, self.vector_length, self.LAYER0_MLP_MULT_DRAM,
                                            self.LAYER0_MLP_DOWN_DRAM)
+            elif lanes > 1:
+                kc = self.mlp_elements // lanes
+                for ln in range(lanes):
+                    dd, ds = self._down_lane(la, ln, lanes)
+                    total_flops += (self.matmat_mul_core(is_B_quantized=True, M=1, K=kc, N=self.vector_length,
+                        A_DRAM_ADDR=self.LAYER0_MLP_MULT_DRAM + ln * kc * bpe, B_DRAM_ADDR=dd,
+                        OUTPUT_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM if ln == 0 else self.LAYER0_MLP_DOWN_PART_DRAM,
+                        SCALE_DRAM_ADDR=ds, data_type=TYPE.IF4, gpr_M_reg=gf_one) or 0)
+                    if ln:
+                        self.eltwise_core_dram(M=1, N=self.vector_length,
+                            dram_a=self.LAYER0_MLP_DOWN_DRAM, dram_b=self.LAYER0_MLP_DOWN_PART_DRAM,
+                            dram_out=self.LAYER0_MLP_DOWN_DRAM, mode=UE_MODE.ELTWISE_ADD)
             else:
                 total_flops += (self.matmat_mul_core(is_B_quantized=True, M=1, K=self.mlp_elements, N=self.vector_length,
                 A_DRAM_ADDR=self.LAYER0_MLP_MULT_DRAM, B_DRAM_ADDR=la['down_data'], OUTPUT_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM,
@@ -3376,10 +3983,10 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 gpr_M_reg=gf_one) or 0)
 
             # Qwen2.5-VL: no post-FFN norm; residual direct on down_proj output
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, sram_address=0x10000, element_size=self.vector_length)
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_DOWN_DRAM, sram_address=0x90000, element_size=self.vector_length)
-            self.eltwise_add_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.vector_length)
-            self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, element_size=self.vector_length)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, sram_address=sram(0x10000), element_size=self.vector_length)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_DOWN_DRAM, sram_address=sram(0x90000), element_size=self.vector_length)
+            self.eltwise_add_core(vector_A_sram_start_addr=sram(0x10000), vector_B_sram_start_addr=sram(0x90000), vector_C_sram_wb_addr=sram(0x10000), element_size=self.vector_length)
+            self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, element_size=self.vector_length)
 
         # Final norm + LM head (only when running full model)
         if layer_size == self.LAYER_SIZE:
@@ -3390,11 +3997,25 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
             # (bias_mode="broadcast_N"). HW argmax of (logits + bias) returns the penalized
             # token directly — no logit readback. write_back_disable=True always (no 304 KB
             # LOGITS_DRAM writeback needed). Bias buffer all-zero = pure greedy.
-            total_flops += (self.quantized_matmat_core(M=1, K=self.vector_length, N=self.EMBEDDING_ELEMENTS,
-                A_DRAM_ADDR=self.OUTPUT_NORM_DRAM, B_DRAM_ADDR=self.lm_head_data, OUTPUT_DRAM_ADDR=self.LOGITS_DRAM,
-                SCALE_DRAM_ADDR=self.lm_head_scale, data_type=TYPE.IF4,
-                C_DRAM_ADDR=self.PENALTY_BIAS_DRAM, bias_mode="broadcast_N",
-                write_back_disable=True) or 0)
+            if sched is not None:
+                # Column-sharded: each engine's argmax register indexes ITS block, so the
+                # logits must be written back for the host's global_argmax compare.
+                lm = self._dec_lm_shard
+
+                def _lm(eng, sh, e):
+                    return eng.quantized_matmat_core(
+                        M=1, K=d, N=sh.cols, A_DRAM_ADDR=self.OUTPUT_NORM_DRAM, B_DRAM_ADDR=sh.weight_addr,
+                        OUTPUT_DRAM_ADDR=self.LOGITS_DRAM + sh.col_offset * bpe,
+                        SCALE_DRAM_ADDR=sh.scale_addr, data_type=TYPE.IF4,
+                        C_DRAM_ADDR=self.PENALTY_BIAS_DRAM + sh.col_offset * bpe, bias_mode="broadcast_N",
+                        write_back_disable=False)
+                total_flops += self._dec_round([(lm, _lm)])
+            else:
+                total_flops += (self.quantized_matmat_core(M=1, K=self.vector_length, N=self.EMBEDDING_ELEMENTS,
+                    A_DRAM_ADDR=self.OUTPUT_NORM_DRAM, B_DRAM_ADDR=self.lm_head_data, OUTPUT_DRAM_ADDR=self.LOGITS_DRAM,
+                    SCALE_DRAM_ADDR=self.lm_head_scale, data_type=TYPE.IF4,
+                    C_DRAM_ADDR=self.PENALTY_BIAS_DRAM, bias_mode="broadcast_N",
+                    write_back_disable=True) or 0)
 
         # End-of-body: bump gf_seq_len for next decode step, then halt.
         self.generate_instruction_add_inc(self.gf_seq_len)
@@ -3416,6 +4037,8 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         """
         if layer_size is None:
             layer_size = self.LAYER_SIZE
+        if self._sched is not None:
+            return self._compile_decoder_mc(layer_size)
         # Cache key: "penalty_bias_argmax" identifies the on-FPGA penalty LM head
         # (C_DRAM_ADDR=PENALTY_BIAS_DRAM, write_back_disable=True). A stale bin from
         # the old host-side repetition-penalty build (missing or different key) is recompiled.
@@ -3469,6 +4092,41 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
         # Allocate a small preamble slot (5 instructions × 32 B = 160 B; round up to 256 B).
         self._decoder_preamble_addr = self.get_program_dram_addr()
         self.allocate_program_dram(256)
+        return decoder_program_addr, total_flops
+
+    def _compile_decoder_mc(self, layer_size: int) -> tuple[int, int]:
+        """--engines > 1: compile the column-sharded decoder (primary + one program per
+        worker). Never cached: programs.bin holds single-engine images only."""
+        global _SILENT_MODE
+        self._ensure_decode_shards()
+        _original_print(f"  Compiling PBI decoder ({layer_size} layers, {self.num_engines} engines)...")
+        _SILENT_MODE = True
+        self.clear_inst_id()
+        self.start_capture()
+        try:
+            self._mc_begin()
+            total_flops = self._emit_decoder_program(layer_size, sched=self._sched)
+            self.stop_capture()
+            self._decoder_worker_addrs = self._mc_finalize("decode")
+        except BaseException:
+            self._mc_abort()
+            if self.is_capture_on:
+                self.stop_capture()
+            self.clear_capture_buffer()
+            raise
+        finally:
+            _SILENT_MODE = False
+        decoder_program_addr = self.get_program_dram_addr()
+        size = self.get_capture_instruction_size_bytes()
+        self.write_captured_instructions_to_dram(decoder_program_addr)
+        self.allocate_program_dram(size)
+        self.clear_capture_buffer()
+        self._decoder_preamble_addr = self.get_program_dram_addr()
+        self.allocate_program_dram(256)
+        self._mc_check_program_end("decoder")
+        self._decoder_mc_addr = decoder_program_addr
+        _original_print(f"  Decoder program: 0x{decoder_program_addr:X} ({size} bytes), "
+                        f"total_flops={total_flops}")
         return decoder_program_addr, total_flops
 
     # ---- On-FPGA repetition penalty ----
@@ -3604,12 +4262,20 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
             if fpga_penalty and (len(self._generated_tokens) - prefill_seq_start) > greedy_until:
                 self._write_penalty_bias(self._generated_tokens)
 
+            mc = self._sched is not None and decoder_program_addr == getattr(self, "_decoder_mc_addr", None)
+            if mc:
+                self._mc_start_workers(self._decoder_worker_addrs)   # workers before the primary
             self.start_execute_from_dram(preamble_addr)
             self.wait_queue(10.0)
             self._report_decode_lats_us.append(self.report_latency_in_us())   # accounting only
+            if mc:
+                self._mc_wait_workers(10.0)
 
             # Token selection: HW argmax already has penalty folded in on chip.
-            token_id = self.get_arg_max_index()
+            # Sharded LM head: each engine's argmax is local to its column block;
+            # compare the N candidates' (logit + bias) values read back from LOGITS_DRAM.
+            token_id = (self._sched.global_argmax(self._dec_lm_shard, self.LOGITS_DRAM) if mc
+                        else self.get_arg_max_index())
             self._generated_tokens.append(token_id)
             token_char = self.tokenizer.decode([token_id])
             _SILENT_MODE = False
@@ -3735,7 +4401,6 @@ def _remap_boxes_to_original(text, xform):
     normalized [0,1000] frame. Identity when xform is None (no letterbox)."""
     if not xform:
         return text
-    import re
     S = xform["side"]; px = xform["pad_x"]; py = xform["pad_y"]
     cw = xform["cw"]; ch = xform["ch"]
 
@@ -3855,7 +4520,7 @@ def _cpu_bf16_compare(args, hw_answer, prep):
     so the honest metric is token-sequence agreement + per-box coordinate delta."""
     import locateanything_3b_cpu_test as la
     from transformers import AutoTokenizer
-    import torch, re
+    import torch
     device = "cpu"
     cfg = prep["cfg"]
     model = la.LocateAnything(cfg).eval()
@@ -3948,7 +4613,7 @@ def _quant_compare(args, prep):
     clean logit MSE/cos/argmax; free greedy runs give exact-match + box deltas."""
     import locateanything_3b_cpu_test as la
     from transformers import AutoTokenizer
-    import torch, re
+    import torch
     import torch.nn.functional as F
 
     model = prep.get("model")
@@ -4069,7 +4734,7 @@ def _run_decode_only():
         print("  LM region missing from params.bin -> generating ...")
         hf_dir = os.path.join(LA_DIR, "locateanything_3b_bin", "LocateAnything-3B")
         if not os.path.exists(os.path.join(hf_dir, "config.json")):
-            print(f"  Downloading HF model nvidia/LocateAnything-3B ...")
+            print("  Downloading HF model nvidia/LocateAnything-3B ...")
             snapshot_download(repo_id="nvidia/LocateAnything-3B", local_dir=hf_dir, local_dir_use_symlinks=False)
         gen_lm_bin()
 
@@ -4091,7 +4756,7 @@ def _run_decode_only():
     global _load_config
     _load_config = _la_load_config
 
-    ue = LADecoderTextOnly(script_dir=LA_DIR)
+    ue = LADecoderTextOnly(script_dir=LA_DIR, num_engines=ENGINES)
     ue._rope_offset = 0
 
     # Use tokenizer from HF dir
@@ -4107,7 +4772,7 @@ def _run_decode_only():
 
     print("\n--- Prefill compile ---")
     t0 = time.perf_counter()
-    pa, pre, gflops = ue.compile_prefill()
+    pa, pre, gflops = ue.compile_prefill(seq_len=len(token_ids) - 1)
     print(f"  {time.perf_counter()-t0:.2f}s")
 
     print(f"--- Prefill run ({len(token_ids)} tokens) ---")
@@ -4120,7 +4785,7 @@ def _run_decode_only():
     t0 = time.perf_counter()
     da, gpt = ue.compile_decoder()
     t_dc = time.perf_counter() - t0
-    _dec_cached = programs_bin_load(LA_DIR, ue._decoder_key())
+    _dec_cached = programs_bin_load(LA_DIR, ue._decoder_key()) if ue.num_engines == 1 else None
     _dec_kb = (len(_dec_cached[0]) / 1024) if _dec_cached else 0
     print(f"  {t_dc:.2f}s  (decoder size: {_dec_kb:.0f} KB)")
 
@@ -4192,6 +4857,10 @@ def main():
                     help="skip compiling: load every program (MoonViT, connector, prefill, decoder) "
                          "from locateanything_3b_bin/programs.bin (error if an entry is missing or "
                          "fails its check). Default: compile all and overwrite their entries.")
+    ap.add_argument("--engines", default="1",
+                    help="engines to run on: N or 'max' (every engine HW_INFO reports). Default 1 = "
+                         "the original single-engine programs. N > 1 row-shards the MoonViT encoder, "
+                         "connector and LM prefill and column-shards the LM decode projections + LM head")
     args = ap.parse_args()
     global RUN_FROM_BIN
     RUN_FROM_BIN = bool(args.run_from_bin)
@@ -4200,6 +4869,35 @@ def main():
     global DMA_DEVICE_H2C
     DMA_DEVICE_H2C = user_dma_core.DMA_DEVICE_H2C
     user_dma_core.configure_clock_from_hardware()
+
+    global ENGINES
+    _cores = user_dma_core.ANDROMEDA_CORE_COUNT or 1
+    if args.engines == "max":
+        _n = _cores
+    elif args.engines.isdigit():
+        _n = int(args.engines)
+    else:
+        ap.error(f"--engines takes a number or 'max', got {args.engines!r}")
+    if not 1 <= _n <= _cores:
+        ap.error(f"--engines {_n}: HW_INFO reports {_cores} engine(s)")
+    if _n > 1:
+        try:
+            _la_multicore_map(_n)
+        except ValueError as e:
+            _original_print(f"WARNING: --engines {_n} does not fit this board's DRAM "
+                            f"({user_dma_core.AVAILABLE_DRAM_SIZE_GB} GiB: {e}); "
+                            f"RUNNING ON ONE ENGINE")
+            _n = 1
+    if _n > 1 and args.run_from_bin:
+        ap.error(f"--run-from-bin replays single-engine programs only; programs.bin holds no "
+                 f"worker programs, so it cannot run at --engines {_n} (drop one of the two)")
+    if _n > 1 and (args.lm_strassen or args.strassen_only == "lm"):
+        ap.error("LM Strassen (--lm-strassen / --strassen-only lm) is single-engine only")
+    ENGINES = _n
+    if ENGINES > 1:
+        # Clear any queue a previous run left busy, before the engines are built.
+        reset_engine_queues(ENGINES)
+        _original_print(f"  engines: {ENGINES} of {_cores}")
 
     # ==================================================================
     # DEBUG CONFIG (no flags needed). Flip these in code.
@@ -4297,6 +4995,8 @@ def main():
             Cin = self._conn_in
             IN  = self.VIS_MERGED_DRAM
             LN  = self.VIS_MERGER_INTER_DRAM
+            if self._sched is not None:
+                return self._compile_connector_mc(N)
 
             conn_key = f"connector_N{N}"
             cache_hit = False
@@ -4353,18 +5053,81 @@ def main():
                                          "flops": self._connector_flops})
                 _original_print(f"  Connector compiled ({len(prog_bytes)} bytes) at 0x{self._connector_program_addr:X}")
 
+        def _compile_connector_mc(self, N):
+            """--engines > 1: the connector over N vision-token rows split across the
+            engines. Single-engine writes the hidden layer back over its own input
+            (VIS_MERGED_DRAM, at a narrower row pitch), which another engine may still
+            be reading, so here it goes to its own buffer. Not cached in programs.bin."""
+            global _SILENT_MODE
+            sched, Cin, H = self._sched, self._conn_in, self._conn_hidden
+            if N < sched.num_engines:
+                raise ValueError(f"connector of {N} rows cannot be split over {sched.num_engines} engines")
+            if getattr(self, "_conn_hidden_N", None) != N:
+                self.CONN_HIDDEN_DRAM = self.allocate_tensor_dram(N * H * 2, align_bytes=128)
+                self.dma_to_accelerator_memory(self.CONN_HIDDEN_DRAM, torch.zeros(N * H, dtype=torch.bfloat16))
+                self._conn_hidden_N = N
+                assert self.get_tensor_dram_addr() < self._program_dram_base, "connector hidden buffer overruns the program base"
+            IN, LN, HID = self.VIS_MERGED_DRAM, self.VIS_MERGER_INTER_DRAM, self.CONN_HIDDEN_DRAM
+            flops = _FlopSum()
+
+            def _body(ctx):
+                eng, r0, rows = ctx.unsafe_ue, ctx.row_offset, ctx.rows
+                ln = LN + r0 * Cin * 2
+                hid = HID + r0 * H * 2
+                flops.add(eng.layer_norm_core_dram(M=rows, N=Cin, A_DRAM_ADDR=IN + r0 * Cin * 2, OUTPUT_DRAM_ADDR=ln,
+                                                   GAMMA_DRAM_ADDR=self.conn_ln_g, BETA_DRAM_ADDR=self.conn_ln_b))
+                flops.add(eng.matmat_mul_core(M=rows, K=Cin, N=H, A_DRAM_ADDR=ln, B_DRAM_ADDR=self.conn_w0,
+                                              OUTPUT_DRAM_ADDR=hid, C_DRAM_ADDR=self.conn_b0,
+                                              bias_mode="broadcast_N", gelu_enable=True))
+                flops.add(eng.matmat_mul_core(M=rows, K=H, N=self._conn_out, A_DRAM_ADDR=hid, B_DRAM_ADDR=self.conn_w2,
+                                              OUTPUT_DRAM_ADDR=self.VIS_ENCODER_OUT_DRAM + r0 * self._conn_out * 2,
+                                              C_DRAM_ADDR=self.conn_b2, bias_mode="broadcast_N"))
+
+            _original_print(f"  Compiling connector program (N={N}, {sched.num_engines} engines)...")
+            _SILENT_MODE = True
+            self.clear_inst_id()
+            self.start_capture()
+            try:
+                self._mc_begin()
+                sched.sharded_region(N, _body, join=True)
+                self.generate_instruction_halt()
+                self.stop_capture()
+                worker_addrs = self._mc_finalize("connector")
+            except BaseException:
+                self._mc_abort()
+                if self.is_capture_on:
+                    self.stop_capture()
+                self.clear_capture_buffer()
+                raise
+            finally:
+                _SILENT_MODE = False
+            self._connector_flops = flops.value
+            self._connector_program_addr = self.get_program_dram_addr()
+            size = self.get_capture_instruction_size_bytes()
+            self.write_captured_instructions_to_dram(self._connector_program_addr)
+            self.allocate_program_dram(size)
+            self.clear_capture_buffer()
+            self._mc_check_program_end("connector")
+            self._connector_compiled_N = N
+            self._connector_worker_addrs = worker_addrs
+            _original_print(f"  Connector compiled ({size} bytes) at 0x{self._connector_program_addr:X}")
+
         def run_connector(self, vit):
             """Compile (once per N) and execute the connector program."""
             N, Cin = vit.shape
             assert Cin == self._conn_in, f"connector in {Cin} != {self._conn_in}"
             self.compile_connector(N)
             self.dma_to_accelerator_memory(self.VIS_MERGED_DRAM, vit.contiguous().flatten())
+            if self._sched is not None:
+                self._mc_start_workers(self._connector_worker_addrs)   # workers before the primary
             self.start_execute_from_dram(self._connector_program_addr)
             self.wait_queue(120.0)
+            if self._sched is not None:
+                self._mc_wait_workers(120.0)
             self._connector_hw_us = self.report_latency_in_us()   # device latency (accounting)
             self._vis_num_tokens = N
 
-    ue = LADecoder(script_dir=LA_DIR)
+    ue = LADecoder(script_dir=LA_DIR, num_engines=ENGINES)
     ue._debug_logits = bool(os.environ.get("LA_DEBUG_LOGITS")) or FORCE_DEBUG_LOGITS
 
     if PROBE_ADDR_MAP:
@@ -4438,7 +5201,7 @@ def main():
     _tb = ue._tensor_dram_base; _pb = ue._program_dram_base
     _original_print(f"  [dram] params_end=0x{_pe:09X} ({_pe/2**30:.2f}GB)  "
                     f"tensor_base=0x{_tb:09X}  tensor_end=0x{_te:09X} ({(_te-_tb)/2**20:.0f}MB)  "
-                    f"program_base=0x{_pb:09X}  ceil=0x100000000")
+                    f"program_base=0x{_pb:09X}  ceil=0x{ue.DRAM_END:X}")
     assert _pe <= _tb, f"OVERLAP: params_end 0x{_pe:X} overruns tensor_base 0x{_tb:X} (raise tensor_dram_base)"
     assert _te <= _pb, f"OVERLAP: tensor_end 0x{_te:X} overruns program_base 0x{_pb:X} (raise program_dram_base)"
 
@@ -4464,7 +5227,7 @@ def main():
     _original_print("\n=== Prefill ===")
     _original_print("--- Prefill compile ---")
     timer = time.perf_counter()
-    pa, pre, gflops = ue.compile_prefill()
+    pa, pre, gflops = ue.compile_prefill(seq_len=len(prefill_seq) - 1)
     t_prefill_compile = time.perf_counter() - timer
     _original_print(f"  {t_prefill_compile:.2f}s")
 
@@ -4488,7 +5251,9 @@ def main():
     _original_print(f"  {t_decode_compile:.2f}s")
     ue._rope_offset = 0  # plain 1D rope, sequential positions (no mRoPE)
     # Tee decode stdout: stream to the terminal live AND capture it for the overlay.
-    import io, sys, contextlib
+    import io
+    import sys
+    import contextlib
 
     class _Tee(io.TextIOBase):
         def __init__(self, *streams):
@@ -4515,7 +5280,6 @@ def main():
           f"{tok_s:.2f} tok/s)")
     _original_print("\nOUTPUT:", answer.strip())
 
-    import re
     n_boxes = len(re.findall(r"<box><(\d+)><(\d+)><(\d+)><(\d+)></box>", answer))
     boxes_s = n_boxes / max(t_decode_run, 1e-9)
 
@@ -4530,7 +5294,7 @@ def main():
     _original_print(f"  Prefill run:              {t_prefill_run:.2f}s  ({len(prefill_seq)} tokens)")
     _original_print(f"  Decode compile:           {t_decode_compile:.2f}s")
     _original_print(f"  Decode run:               {t_decode_run:.2f}s  ({n_new} tokens)")
-    _original_print(f"  ──────────────────────────")
+    _original_print("  ──────────────────────────")
     _original_print(f"  Total (FPGA):             {total:.2f}s")
     _original_print(f"  Throughput:               {tok_s:.2f} tok/s, {boxes_s:.2f} boxes/s "
           f"({n_boxes} boxes in {t_decode_run:.2f}s decode)")
@@ -4589,6 +5353,11 @@ def main():
                                                         (_rope_end, ue.get_params_dram_addr())])]
     except Exception:
         _dram_weight_regions = None
+    if _dram_weight_regions is not None and ue.mc_arena is not None:
+        # --engines > 1: the decode weight shards in the private windows (each engine's
+        # contiguous block from its window base; includes the workers' constant blocks).
+        _dram_weight_regions += [[int(_r.weight_base), int(_r.weight_base + _u)]
+                                 for _r, _u in zip(ue.mc_arena.regions, ue.mc_arena.usage()) if _u]
     _original_print("TEST_RESULT:" + json.dumps({
         # the decode loop's own "Stop token N reached." status line is not model output
         "decoded_text":        re.sub(r"\n?Stop token \d+ reached\.\s*$", "", answer.strip()).strip(),
@@ -4608,7 +5377,7 @@ def main():
         **_shared_report(
             {"prompt": la.PROMPTS[args.prompt_kind].format(q=args.query),
              "image": os.path.abspath(args.image)},
-            1, _stages,
+            ue.num_engines, _stages,
             prefill_tokens=len(prefill_seq), decoded_tokens=n_new,
             decode_first_tok_s=(1e6 / _dec_lats_us[0]) if (_dec_lats_us and _dec_lats_us[0]) else None,
             decode_avg_tok_s=tok_s if _dec_lats_us else None),
@@ -4928,6 +5697,18 @@ def moonvit_load_weights(ue, model, cfg, precision="if4", strassen=True, rows=No
     strassen: the o / fc0 / fc1 that pay at `rows` patch tokens (MV_ST_MIN_ROWS) stored as
     Strassen cells (see MV_ST_LEVEL); rows None = all three."""
     ue.mv_precision = precision
+    if strassen and getattr(ue, "_sched", None) is not None:
+        # Row shards (N / engines rows each) fall under ST_MIN_ROWS, and the Strassen
+        # cells are one-engine programs; the sharded encoder runs the plain matmuls.
+        print("  MoonViT Strassen: off with --engines > 1 (row shards below ST_MIN_ROWS)")
+        strassen = False
+    from nn_lib import strassen_piece_elements
+    if strassen and 2 * strassen_piece_elements() * 2 > user_dma_core.URAM_BANK_BYTES:
+        # nn_lib's weight-sum pieces follow the live bank depth, so this only guards a layout
+        # that cannot hold two pieces per bank.
+        print(f"  MoonViT Strassen: off on a {user_dma_core.URAM_BANK_BYTES // 1024} KiB SRAM bank "
+              f"(nn_lib sum pieces need two {strassen_piece_elements() * 2 // 1024} KiB slots per bank)")
+        strassen = False
     ue.mv_st_ops = (_mv_st_ops(rows) if rows is not None else tuple(MV_ST_MIN_ROWS)) if strassen else ()
     ue.mv_strassen = bool(ue.mv_st_ops)
     os.makedirs(_BIN_DIR, exist_ok=True)
@@ -5055,6 +5836,18 @@ def moonvit_setup_dram(ue, N, cfg):
             if op in ue.mv_st_ops and getattr(ue, attr) % 128:
                 setattr(ue, attr, ue.allocate_tensor_dram(elems * bpe, align_bytes=128))
         print(f"  MoonViT Strassen scratch: {(ue.get_tensor_dram_addr() - t0) / 1048576:.1f} MB at tensor 0x{t0:X}")
+    if getattr(ue, "_sched", None) is not None:
+        # --engines > 1: every engine runs attention for its own query rows, so each
+        # needs its own V^T | P | scaled-Q scratch. Zero-filled: fresh HBM reads as NaN
+        # and the kernels over-read into slack.
+        scr_bytes = ((VD_PAD + N) * N + N * VD_PAD) * bpe
+        zeros_scr = torch.zeros(scr_bytes // bpe, dtype=torch.bfloat16)
+        ue.dma_to_accelerator_memory(ue.MV_ATTN_SCRATCH, zeros_scr)
+        ue.MV_ATTN_SCRATCHES = [ue.MV_ATTN_SCRATCH]
+        for _ in range(1, ue.num_engines):
+            addr = ue.allocate_tensor_dram(scr_bytes, align_bytes=128)
+            ue.dma_to_accelerator_memory(addr, zeros_scr)
+            ue.MV_ATTN_SCRATCHES.append(addr)
     assert ue.get_tensor_dram_addr() < ue._program_dram_base, \
         f"tensor end 0x{ue.get_tensor_dram_addr():X} overruns the program base 0x{ue._program_dram_base:X}"
     print(f"  MoonViT DRAM allocated for N={N} (N_merged={N_merged}, merge_dim={merge_dim})")
@@ -5210,6 +6003,8 @@ def moonvit_compile_encoder(ue, cfg, grid_hw):
 
     from user_dma_core import TYPE
     prec = getattr(ue, "mv_precision", "if4")
+    if getattr(ue, "_sched", None) is not None:
+        return _moonvit_compile_encoder_mc(ue, cfg, grid_hw)
 
     # --- program (instruction) cache: keyed on seq + precision; bakes in the (deterministic)
     # weight/tensor addresses + absolute jumps, so reload is valid only when load_weights/
@@ -5375,11 +6170,184 @@ def moonvit_compile_encoder(ue, cfg, grid_hw):
     return program_addr
 
 
+def _moonvit_compile_encoder_mc(ue, cfg, grid_hw):
+    """--engines > 1: moonvit_compile_encoder's op chain, row-sharded over the engines.
+
+    Per layer: [rows] norm0 + q/k/v -> join -> primary: the three head-major permutes
+    -> [rows of VN*N] RoPE on Q/K -> join -> [query rows] attention, all 16 heads, each
+    engine reading the full K/V and writing its own rows of the token-major result
+    (rows are 2304 B = whole 128 B lines, so no line is shared by two engines) -> join
+    -> [rows] o-proj, residual + norm1, fc0+GELU, fc1, residual -> join. Then the final
+    norm over rows and the 2x2 merge permute on the primary. Same ops, same order per
+    row as the single-engine program; nothing is cached in programs.bin."""
+    d = _vis_dims(cfg)
+    depth, VN, VD, VH, VI, merge = d["depth"], d["VN"], d["VD"], d["VH"], d["VI"], d["merge"]
+    VIS_MLP_PAD = ((VI + 63) // 64) * 64
+    bpe = 2
+    N = ue.MV_N
+    sched = ue._sched
+    head_stride_pad = N * VD_PAD * bpe
+    VN_VD_PAD, VN_VD = VN * VD_PAD, VN * VD
+    prec = getattr(ue, "mv_precision", "if4")
+    assert not getattr(ue, "mv_strassen", False), "the sharded encoder has no Strassen path"
+    if N < sched.num_engines:
+        raise ValueError(f"MoonViT N={N} rows cannot be split over {sched.num_engines} engines")
+    scratches = ue.MV_ATTN_SCRATCHES
+    hb, qkvb, attb, mlpb = VH * bpe, VN_VD_PAD * bpe, VN_VD * bpe, VIS_MLP_PAD * bpe
+
+    def _mm(eng, m, M, K, Nn, A, name, la, OUT, bias=None, gelu=False,
+            strip_cols=None, strip_out_stride=None, out_stride_reg=None):
+        strip = dict(strip_cols=strip_cols, strip_out_stride=strip_out_stride,
+                     gpr_out_row_stride_reg=out_stride_reg)
+        if prec == "if4":
+            return eng.matmat_mul_core(M=M, K=K, N=Nn, A_DRAM_ADDR=A, B_DRAM_ADDR=la[f'{name}_data'],
+                                       OUTPUT_DRAM_ADDR=OUT, C_DRAM_ADDR=bias, bias_mode="broadcast_N",
+                                       is_B_quantized=True, data_type=TYPE.IF4,
+                                       SCALE_DRAM_ADDR=la[f'{name}_scale'], gelu_enable=gelu,
+                                       gpr_M_reg=m, **strip)
+        return eng.matmat_mul_core(M=M, K=K, N=Nn, A_DRAM_ADDR=A, B_DRAM_ADDR=la[f'{name}_weight'],
+                                   OUTPUT_DRAM_ADDR=OUT, C_DRAM_ADDR=bias, bias_mode="broadcast_N",
+                                   gelu_enable=gelu, gpr_M_reg=m, **strip)
+
+    global _SILENT_MODE
+    _SILENT_MODE = True
+    _original_print(f"  Compiling MoonViT encoder (N={N}, {depth} layers, {sched.num_engines} engines)...")
+    flops = _FlopSum()
+    ue.start_capture()
+    try:
+        ue.reset_isa_reg_counter()
+        ue._mc_begin()
+        m_regs = ue._mc_row_regs()                      # per-engine row count, set per region
+        s_regs = ue._mc_row_regs(prime=VN_VD_PAD)       # q/k/v strip write-back row pitch
+
+        def region(M, body):
+            def _b(ctx):
+                eng, m = ctx.unsafe_ue, m_regs[ctx.engine_idx]
+                eng.generate_instruction_add_set(m, ctx.rows)
+                flops.add(body(ctx, eng, m, ctx.row_offset, ctx.rows).value)
+            sched.sharded_region(M, _b, join=True)
+
+        for li in range(depth):
+            la = ue.mv_layer_addrs[li]
+            h_in = ue.MV_IO_A if li % 2 == 0 else ue.MV_IO_B
+            h_out = ue.MV_IO_B if li % 2 == 0 else ue.MV_IO_A
+
+            def _qkv(ctx, eng, m, r0, rows, la=la, h_in=h_in):
+                f = _FlopSum()
+                f += eng.layer_norm_core_dram(M=rows, N=VH, A_DRAM_ADDR=h_in + r0 * hb,
+                                             OUTPUT_DRAM_ADDR=ue.MV_NORM_OUT + r0 * hb,
+                                             GAMMA_DRAM_ADDR=la['norm0_w'], BETA_DRAM_ADDR=la['norm0_b'])
+                for proj, dst in (('q', ue.MV_Q), ('k', ue.MV_K)):
+                    f += _mm(eng, m, rows, VH, VN_VD, ue.MV_NORM_OUT + r0 * hb, proj, la, dst + r0 * qkvb,
+                             bias=la[f'{proj}_bias'], strip_cols=VD // 2, strip_out_stride=VD_PAD // 2,
+                             out_stride_reg=s_regs[ctx.engine_idx])
+                f += _mm(eng, m, rows, VH, VN_VD, ue.MV_NORM_OUT + r0 * hb, 'v', la, ue.MV_V + r0 * qkvb,
+                         bias=la['v_bias'], strip_cols=VD, strip_out_stride=VD_PAD,
+                         out_stride_reg=s_regs[ctx.engine_idx])
+                return f
+            region(N, _qkv)
+
+            # head-major permutes read every engine's rows: primary only, after the join
+            for src, dst in ((ue.MV_Q, ue.MV_Q_PAD), (ue.MV_K, ue.MV_K_PAD), (ue.MV_V, ue.MV_V_PAD)):
+                ue._vis_transpose_10(src, dst, d0=N, d1=VN, last=VD_PAD)
+
+            def _rope(ctx, eng, m, r0, rows):
+                f = _FlopSum()
+                for buf in (ue.MV_Q_PAD, ue.MV_K_PAD):
+                    f += eng.rope_hf_core_dram(M=rows, N=VD_PAD,
+                                               input_dram_addr=buf + r0 * VD_PAD * bpe,
+                                               output_dram_addr=buf + r0 * VD_PAD * bpe,
+                                               cos_dram_addr=ue.MV_ROPE_COS + r0 * 2 * VD_PAD * bpe,
+                                               sin_dram_addr=ue.MV_ROPE_SIN + r0 * 2 * VD_PAD * bpe,
+                                               gpr_M_reg=m)
+                return f
+            region(VN * N, _rope)
+
+            def _attn(ctx, eng, m, r0, rows):
+                f = _FlopSum()
+                for h in range(VN):
+                    f += moonvit_attention_split_hd(
+                        eng, rows, N, VD_PAD, VD,
+                        ue.MV_Q_PAD + h * head_stride_pad + r0 * VD_PAD * bpe,
+                        ue.MV_K_PAD + h * head_stride_pad,
+                        ue.MV_V_PAD + h * head_stride_pad,
+                        ue.MV_ATTN_BIAS + r0 * N * bpe,
+                        ue.MV_ATTN_RESULT + r0 * attb + h * VD * bpe,
+                        scratches[ctx.engine_idx], ue.IDENTITY_DRAM_ADDR,
+                        out_row_stride=VN_VD)
+                return f
+            region(N, _attn)
+
+            def _post(ctx, eng, m, r0, rows, la=la, h_in=h_in, h_out=h_out):
+                f = _FlopSum()
+                f += _mm(eng, m, rows, VN_VD, VH, ue.MV_ATTN_RESULT + r0 * attb, 'o', la,
+                        ue.MV_O_PROJ + r0 * hb, bias=la['o_bias'])
+                f += layer_norm_core_dram_post_add(eng, M=rows, N=VH,
+                                                   A_DRAM_ADDR=h_in + r0 * hb, B_DRAM_ADDR=ue.MV_O_PROJ + r0 * hb,
+                                                   ADDOUTPUT_DRAM_ADDR=ue.MV_RESIDUAL + r0 * hb,
+                                                   NORMOUTPUT_DRAM_ADDR=ue.MV_NORM_OUT + r0 * hb,
+                                                   GAMMA_DRAM_ADDR=la['norm1_w'], BETA_DRAM_ADDR=la['norm1_b'])
+                f += _mm(eng, m, rows, VH, VIS_MLP_PAD, ue.MV_NORM_OUT + r0 * hb, 'fc0', la,
+                         ue.MV_MLP_INTER + r0 * mlpb, bias=la['fc0_bias'], gelu=True)
+                f += _mm(eng, m, rows, VIS_MLP_PAD, VH, ue.MV_MLP_INTER + r0 * mlpb, 'fc1', la,
+                         ue.MV_MLP_OUT + r0 * hb, bias=la['fc1_bias'])
+                f += eltwise_add_core_dram(eng, size=rows * VH, A_DRAM_ADDR=ue.MV_RESIDUAL + r0 * hb,
+                                           B_DRAM_ADDR=ue.MV_MLP_OUT + r0 * hb, OUTPUT_DRAM_ADDR=h_out + r0 * hb)
+                return f
+            region(N, _post)
+
+        final_vis = ue.MV_IO_A if depth % 2 == 0 else ue.MV_IO_B
+
+        def _final(ctx, eng, m, r0, rows):
+            f = _FlopSum()
+            f += eng.layer_norm_core_dram(M=rows, N=VH, A_DRAM_ADDR=final_vis + r0 * hb,
+                                          OUTPUT_DRAM_ADDR=ue.MV_POST_NORM + r0 * hb,
+                                          GAMMA_DRAM_ADDR=ue.mv_final_ln_w, BETA_DRAM_ADDR=ue.mv_final_ln_b)
+            return f
+        region(N, _final)
+
+        # 2x2 patch merge on the primary (reads every engine's rows; joined above)
+        nh, nw = grid_hw[0] // merge, grid_hw[1] // merge
+        smart_bf16_permute_core(ue, dims=[nh, merge, nw, merge, VH], permute_indices=[0, 2, 1, 3, 4],
+                                input_dram_addr=ue.MV_POST_NORM, output_dram_addr=ue.MV_MERGED,
+                                params_dram_addr=ue.VIS_PERMUTE_PARAMS_DRAM,
+                                temp_dram_start=ue.MV_PERM_TEMP)
+        ue.generate_instruction_halt()
+        ue.stop_capture()
+        worker_addrs = ue._mc_finalize("vision")
+    except BaseException:
+        ue._mc_abort()
+        if ue.is_capture_on:
+            ue.stop_capture()
+        ue.clear_capture_buffer()
+        raise
+    finally:
+        _SILENT_MODE = False
+    ue._moonvit_flops = flops.value
+    prog = bytearray()
+    for inst in ue.capture_buffer:
+        prog.extend(inst.get_bytes())
+    program_addr = ue.get_program_dram_addr()
+    ue.dma_write(DMA_DEVICE_H2C, program_addr, prog, len(prog))
+    ue.allocate_program_dram(len(prog))
+    ue.clear_capture_buffer()
+    ue._mc_check_program_end("MoonViT encoder")
+    ue._mv_worker_addrs, ue._mv_mc_addr = worker_addrs, program_addr
+    _original_print(f"  MoonViT encoder compiled: {len(prog) / 2**20:.1f} MiB primary "
+                    f"({len(prog) // 32} instructions, {depth} layers, {sched.num_engines} engines)")
+    return program_addr
+
+
 def moonvit_run_encoder(ue, program_addr, timeout_s=300.0):
     """Execute the compiled MoonViT program. Output [N_merged, 4608] lands in
     ue.VIS_MERGED_DRAM, ready for run_connector."""
+    mc = getattr(ue, "_sched", None) is not None and program_addr == getattr(ue, "_mv_mc_addr", None)
+    if mc:
+        ue._mc_start_workers(ue._mv_worker_addrs)          # workers before the primary
     ue.start_execute_from_dram(program_addr)
     wall_s = ue._wait_with_heartbeat(lambda: ue.wait_queue(timeout_s), label="moonvit")
+    if mc:
+        ue._mc_wait_workers(timeout_s)
     latency_us = ue._corrected_hw_latency_us(wall_s)
     ue._last_moonvit_latency_us = latency_us
     print(f"  MoonViT encoder executed -> VIS_MERGED_DRAM 0x{ue.VIS_MERGED_DRAM:X}  "

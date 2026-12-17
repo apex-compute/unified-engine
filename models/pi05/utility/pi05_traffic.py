@@ -28,7 +28,6 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))))
 
-import user_dma_core
 from user_dma_core import UnifiedEngine, URAM_NEAR_FULL_ELEMENTS, UE_VECTOR_SIZE, TYPE
 
 # ---------------------------------------------------------------- state ----
@@ -405,9 +404,9 @@ def report(peak_gflops_per_engine, n_engines, stage_seconds=None, out=sys.stdout
             tot = [by_stage_eng[stage][e]["read"] + by_stage_eng[stage][e]["write"]
                    for e in engs]
             fl = [by_stage_eng[stage][e]["flops"] for e in engs]
-            p(f"  per-engine traffic MB: " +
+            p("  per-engine traffic MB: " +
               " ".join(f"{t/1e6:.0f}" for t in tot))
-            p(f"  per-engine GFLOP     : " +
+            p("  per-engine GFLOP     : " +
               " ".join(f"{f/1e9:.1f}" for f in fl))
             if max(fl) > 0:
                 p(f"  compute imbalance    : busiest/lightest = {max(fl)/max(min(fl),1e-9):.2f}x"
@@ -416,7 +415,6 @@ def report(peak_gflops_per_engine, n_engines, stage_seconds=None, out=sys.stdout
 
 
 def main():
-    import argparse
     here = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, os.path.dirname(here))
     import pi05_test

@@ -37,7 +37,8 @@ import numpy as np
 import torch
 
 import user_dma_core
-from program_heartbeat import program_heartbeat
+from models.program_heartbeat import program_heartbeat
+from ue_sram import sram
 from user_dma_core import (
     DMA_DEVICE_H2C, INSTRUCTION_SIZE_BYTES, TYPE, UE_MODE, UE_VECTOR_SIZE,
     ue_35bit_addr_shifter)
@@ -1605,9 +1606,9 @@ class Qwen25OmniLMMixin:
                         gpr_M_reg=m_reg) or 0
             # One token: write at row gf_seq_len, computed at runtime.
             for h in range(KVH):
-                for src, base, sram in ((self.LM_K, k_base, 0x10000),
-                                        (self.LM_V, v_base, 0x20000)):
-                    self.accelerator_memory_to_sram(src + h * AHD * bpe, sram, AHD)
+                for src, base, sram_addr in ((self.LM_K, k_base, sram(0x10000, AHD * bpe)),
+                                             (self.LM_V, v_base, sram(0x20000, AHD * bpe))):
+                    self.accelerator_memory_to_sram(src + h * AHD * bpe, sram_addr, AHD)
                     self.generate_instruction_reg_mul_imm(
                         self.TMP_REG, self.gf_seq_len,
                         ue_35bit_addr_shifter(AHD * bpe))
@@ -1616,7 +1617,7 @@ class Qwen25OmniLMMixin:
                         ue_35bit_addr_shifter(base + h * self.KV_STRIDE_HEAD),
                         self.TMP_REG)
                     self.sram_to_accelerator_memory(
-                        sram_address=sram, accelerator_dram_address=0,
+                        sram_address=sram_addr, accelerator_dram_address=0,
                         element_size=AHD, general_reg_src=self.TMP_REG)
         else:
             self.bf16_permute_dram_core(

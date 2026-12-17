@@ -32,7 +32,6 @@ import builtins
 import json
 import math
 import os
-import struct
 from typing import Callable
 
 import numpy as np
@@ -58,6 +57,11 @@ except ImportError:
     # A pre-#1527 user_dma_core.py (64 lanes only) has neither name. Its values,
     # until every user_dma_core.py this file runs next to exports them.
     UE_ROW_BYTES, URAM_B_BASE = 128, 0x80000
+try:
+    # Rows in use per bank: 2048 under half_uram_size, else 4096.
+    from user_dma_core import URAM_ROWS
+except ImportError:
+    URAM_ROWS = 4096
 
 # Standard URAM section bases used across all _core_dram helpers.
 URAM_A_BASE = 0x00000
@@ -127,6 +131,22 @@ def eltwise_mul_core_dram(ue, size: int, A_DRAM_ADDR: int, B_DRAM_ADDR: int,
 # =============================================================================
 # §2b Unified ND permute (DMA gather + batched transpose)
 # =============================================================================
+def _permute_gather_chunk(last_dim: int, near_full: int, lanes: int) -> int:
+    """Elements one gather round of smart_bf16_permute_core stages in URAM_A.
+
+    A round copies whole last_dim blocks (each starts on a row: last_dim is a lane multiple).
+    Prefer a multiple of lanes blocks (the full-bank chunk, unchanged); on a reduced bank, where
+    even lanes blocks do not fit, take as many single blocks as fit. Zero would loop forever.
+    """
+    aligned = (near_full // (lanes * last_dim)) * lanes * last_dim
+    if aligned == 0:
+        aligned = (near_full // last_dim) * last_dim
+    if aligned == 0:
+        raise ValueError(f"smart_bf16_permute_core: one {last_dim}-element row does not fit URAM_A "
+                         f"({near_full} elements)")
+    return aligned
+
+
 def smart_bf16_permute_core(ue, dims, permute_indices, input_dram_addr, output_dram_addr,
                             params_dram_addr=0, temp_dram_start=0):
     """ND permute via DMA gather + batched identity-dot-product transpose.
@@ -138,9 +158,8 @@ def smart_bf16_permute_core(ue, dims, permute_indices, input_dram_addr, output_d
     Subsumes the 3-D ``bf16_permute_core`` on ``UnifiedEngine`` (lands in Case 1
     fast gather) and handles non-``UE_VECTOR_SIZE``-aligned last dims.
     """
-    from user_dma_core import (UE_VECTOR_SIZE, UE_MODE, URAM_NEAR_FULL_ELEMENTS,
-                               URAM_HALF_ELEMENTS, URAM_SECTION, URAM_WRITE_SRC,
-                               URAM_START_ADDR, LALU_MODE)
+    from user_dma_core import (UE_VECTOR_SIZE, URAM_NEAR_FULL_ELEMENTS,
+                               URAM_HALF_ELEMENTS, URAM_SECTION, URAM_START_ADDR)
     bpe = 2
 
     # Peel identity prefix → outer batch loop.
@@ -196,7 +215,7 @@ def smart_bf16_permute_core(ue, dims, permute_indices, input_dram_addr, output_d
 
         out_addr = output_dram_addr
         remaining = total_elements
-        aligned = (URAM_NEAR_FULL_ELEMENTS // (UE_VECTOR_SIZE * last_dim)) * UE_VECTOR_SIZE * last_dim
+        aligned = _permute_gather_chunk(last_dim, URAM_NEAR_FULL_ELEMENTS, UE_VECTOR_SIZE)
         i = 0
         while remaining > 0:
             cur = min(aligned, remaining)
@@ -241,16 +260,13 @@ def smart_bf16_permute_core(ue, dims, permute_indices, input_dram_addr, output_d
         p2_in = input_dram_addr
     else:
         p2_in = safe_temp; safe_temp += total_elements * bpe
-    if q3_is_identity:
-        p2_out = output_dram_addr
-    else:
-        p2_out = safe_temp
+    p2_out = output_dram_addr if q3_is_identity else safe_temp
 
     if not q1_is_identity:
         q1_pa = torch.arange(total_elements, dtype=torch.int32).reshape(*dims).permute(*q1).contiguous().flatten()
         last_dim = dims[n]
         out_addr = p2_in; remaining = total_elements
-        aligned = (URAM_NEAR_FULL_ELEMENTS // (UE_VECTOR_SIZE * last_dim)) * UE_VECTOR_SIZE * last_dim
+        aligned = _permute_gather_chunk(last_dim, URAM_NEAR_FULL_ELEMENTS, UE_VECTOR_SIZE)
         i = 0
         while remaining > 0:
             cur = min(aligned, remaining); n_blocks = cur // last_dim
@@ -270,7 +286,13 @@ def smart_bf16_permute_core(ue, dims, permute_indices, input_dram_addr, output_d
     ue.wait_queue()
 
     max_N_chunk = min(((URAM_NEAR_FULL_ELEMENTS // N_transpose) // UE_VECTOR_SIZE) * UE_VECTOR_SIZE, M_aligned)
+    if max_N_chunk == 0:
+        raise ValueError(f"smart_bf16_permute_core: a {UE_VECTOR_SIZE}-row tile of {N_transpose} columns "
+                         f"does not fit URAM_B ({URAM_NEAR_FULL_ELEMENTS} elements)")
     max_M_chunk = min(N_transpose, URAM_HALF_ELEMENTS // N_transpose, URAM_HALF_ELEMENTS // max_N_chunk)
+    if max_M_chunk == 0:
+        raise ValueError(f"smart_bf16_permute_core: N={N_transpose} leaves no output rows in half of URAM_A "
+                         f"({URAM_HALF_ELEMENTS} elements)")
     in_stride = M_transpose * N_transpose * bpe
     out_stride = M_aligned * N_transpose * bpe
 
@@ -312,7 +334,7 @@ def smart_bf16_permute_core(ue, dims, permute_indices, input_dram_addr, output_d
         q3_pa = torch.arange(transposed_total, dtype=torch.int32).reshape(*dims_after_transpose).permute(*q3).contiguous().flatten()
         last_dim = M_aligned
         out_addr = output_dram_addr; remaining = transposed_total
-        aligned = (URAM_NEAR_FULL_ELEMENTS // (UE_VECTOR_SIZE * last_dim)) * UE_VECTOR_SIZE * last_dim
+        aligned = _permute_gather_chunk(last_dim, URAM_NEAR_FULL_ELEMENTS, UE_VECTOR_SIZE)
         i = 0
         while remaining > 0:
             cur = min(aligned, remaining); n_blocks = cur // last_dim
@@ -815,12 +837,12 @@ def decode_flash_attention_core(ue, head_dim: int, kv_len: int,
     N_chunk = min(N, (usable_uram_b_elements // K) // UE_VECTOR_SIZE * UE_VECTOR_SIZE)
     N_chunk_aligned = None
     if N_chunk < UE_VECTOR_SIZE:
-        if (K * 32) <= usable_uram_b_elements:
+        if usable_uram_b_elements >= (K * 32):
             N_chunk = 32
-        elif (K * 16) <= usable_uram_b_elements:
+        elif usable_uram_b_elements >= (K * 16):
             N_chunk = 16
         else:
-            assert False, f"K={K} too large for usable URAM={usable_uram_b_elements}"
+            raise AssertionError(f"K={K} too large for usable URAM={usable_uram_b_elements}")
         N_chunk_aligned = UE_VECTOR_SIZE
     usable_uram_a_elements = URAM_FULL_ELEMENTS - UE_VECTOR_SIZE * UE_VECTOR_SIZE
     output_N_size = N_chunk_aligned if N_chunk_aligned is not None else N_chunk
@@ -872,12 +894,12 @@ def decode_flash_attention_core(ue, head_dim: int, kv_len: int,
     N_chunk = min(N, (usable_uram_b_elements // K) // UE_VECTOR_SIZE * UE_VECTOR_SIZE)
     N_chunk_aligned = None
     if N_chunk < UE_VECTOR_SIZE:
-        if (K * 32) <= usable_uram_b_elements:
+        if usable_uram_b_elements >= (K * 32):
             N_chunk = 32
-        elif (K * 16) <= usable_uram_b_elements:
+        elif usable_uram_b_elements >= (K * 16):
             N_chunk = 16
         else:
-            assert False, f"K={K} too large for usable URAM={usable_uram_b_elements}"
+            raise AssertionError(f"K={K} too large for usable URAM={usable_uram_b_elements}")
         N_chunk_aligned = UE_VECTOR_SIZE
 
     usable_uram_a_elements = URAM_FULL_ELEMENTS
@@ -973,7 +995,7 @@ def decode_flash_attention_core(ue, head_dim: int, kv_len: int,
                 elif kv_len * 16 <= URAM_NEAR_FULL_ELEMENTS:
                     v_tr_row_chunk_size = 16
                 else:
-                    assert False, "v_tr_row_chunk_size too large for URAM"
+                    raise AssertionError("v_tr_row_chunk_size too large for URAM")
 
             v_t_sram_start_addr = URAM_B_BASE
             output_sram_wb_addr = uram_a_start_addr + m_take_chunk_size * kv_len * bytes_per_element
@@ -1046,12 +1068,12 @@ def prefill_flash_attention_core(ue, head_dim: int, seq_len: int,
     N_chunk = min(N, (usable_b_elements // K) // UE_VECTOR_SIZE * UE_VECTOR_SIZE)
     N_chunk_aligned = None
     if N_chunk < UE_VECTOR_SIZE:
-        if (K * 32) <= usable_b_elements:
+        if usable_b_elements >= (K * 32):
             N_chunk = 32
-        elif (K * 16) <= usable_b_elements:
+        elif usable_b_elements >= (K * 16):
             N_chunk = 16
         else:
-            assert False, f"V^T: K={K} too large for URAM"
+            raise AssertionError(f"V^T: K={K} too large for URAM")
         N_chunk_aligned = UE_VECTOR_SIZE
 
     usable_a_elements = URAM_FULL_ELEMENTS - UE_VECTOR_SIZE * UE_VECTOR_SIZE
@@ -1094,7 +1116,7 @@ def prefill_flash_attention_core(ue, head_dim: int, seq_len: int,
         elif (K_q * 16) <= usable_b_elements:
             N_chunk = 16
         else:
-            assert False, f"Q@K^T: K={K_q} too large"
+            raise AssertionError(f"Q@K^T: K={K_q} too large")
         N_chunk_aligned = UE_VECTOR_SIZE
 
     out_N = N_chunk_aligned if N_chunk_aligned is not None else N_chunk
@@ -1160,7 +1182,7 @@ def prefill_flash_attention_core(ue, head_dim: int, seq_len: int,
                     elif seq_len * 16 <= URAM_NEAR_FULL_ELEMENTS:
                         vt_chunk = 16
                     else:
-                        assert False, "vt_chunk too small"
+                        raise AssertionError("vt_chunk too small")
                 vt_sram = URAM_B_BASE
                 sm_out_sram = a_sram + s_take * seq_len * bpe
 
@@ -1388,7 +1410,18 @@ def _strassen_bias_shares(b: torch.Tensor | None, form: str) -> list:
         return [b[:h], None, None, None, b[h:] - b[:h], None, None]
     return [b[:h] + b[h:], b[:h], None, None, b[h:], None, None]
 
-STRASSEN_PIECE_ELEMENTS = 65536     # weights per sum piece (on-chip dequant holds 1024 x 64-weight scales)
+STRASSEN_PIECE_ELEMENTS = 65536     # weights per sum piece on a full bank (on-chip dequant holds 1024 x 64-weight scales)
+
+
+def strassen_piece_elements() -> int:
+    """Weights per Strassen sum piece on the live activation-SRAM depth.
+
+    The online sums keep three pieces in URAM_A and two in URAM_B, and the activation pass loads a
+    piece below the bank midpoint: a full bank (4096 rows) holds 65536-weight pieces, a half or
+    quarter bank (HW_INFO / ANDROMEDA_SRAM_SIZE) the same layout scaled by its depth (32768, 16384).
+    """
+    import user_dma_core as _udc
+    return STRASSEN_PIECE_ELEMENTS * _udc.URAM_ROWS // _udc.engine_config.URAM_HW_ROWS
 STRASSEN_SHARE_OPS = 1              # 0 = all ops inline; 1 = distinct ops emitted once, jumped to (bit-identical)
 STRASSEN_SUMS_LOOPED = 0            # 1 = hw-loop sum pieces (only runs >= STRASSEN_SUMS_LOOP_MIN)
 STRASSEN_SUMS_LOOP_MIN = 64         # shorter runs measured slower for < 3 KB saved
@@ -1437,7 +1470,7 @@ def strassen_matmat_mul_core(ue, M: int, K: int, N: int, A_DRAM_ADDR: int, st: d
     """Capture, every call: weight sums (items: this engine's share; make_sums=False: built earlier),
     then the matmul. Other args: strassen_matmul_core_dram."""
     L = st["levels"]
-    assert (N >> L, K >> L) == (st["n"], st["k"]), f"Strassen: a {N} x {K} call on cells of {st['n']} x {st['k']} at level {L}"
+    assert (st["n"], st["k"]) == (N >> L, K >> L), f"Strassen: a {N} x {K} call on cells of {st['n']} x {st['k']} at level {L}"
     if make_sums:                   # the sums the tree was built for
         strassen_online_sums_core(ue, st["cells"], st["n"], st["k"], st["sums"], L, items, shared,
                                   form=st["tree"].get("form", "strassen"))
@@ -1796,8 +1829,9 @@ def strassen_online_items(n: int, k: int, levels: int, form: str | None = None) 
     """Every piece of work of one weight's sums, [(group index, first weight, weights)], n x k being
     a cell; a group makes one sum (strassen) or a chain of them (strassen_wino). The pieces are
     independent: deal them out over the engines."""
-    return [(gi, e0, min(STRASSEN_PIECE_ELEMENTS, n * k - e0)) for gi in range(len(_strassen_sum_programs(levels, form)))
-            for e0 in range(0, n * k, STRASSEN_PIECE_ELEMENTS)]
+    P = strassen_piece_elements()
+    return [(gi, e0, min(P, n * k - e0)) for gi in range(len(_strassen_sum_programs(levels, form)))
+            for e0 in range(0, n * k, P)]
 
 
 def strassen_leaf_cells(levels: int, form: str | None = None) -> list[list[tuple[tuple[int, int], int]]]:
@@ -1824,7 +1858,8 @@ def _strassen_sum_programs(levels: int, form: str | None = None) -> list[list[tu
     V4' = o01 - V2, V3 = o11 - o10, plus o00, o11, o01 when they are sums.
     Per piece at level 1: strassen 8 loads, 4 adds, 4 stores; strassen_wino 5 loads, 4 subs, 4 stores."""
     form = _strassen_form(form)
-    key = (levels, form, STRASSEN_PIECE_ELEMENTS)
+    P = strassen_piece_elements()
+    key = (levels, form, P)
     if key in _STRASSEN_PROGRAMS:
         return _STRASSEN_PROGRAMS[key]
     leaves = strassen_leaf_cells(levels, form)
@@ -1832,8 +1867,10 @@ def _strassen_sum_programs(levels: int, form: str | None = None) -> list[list[tu
     for li, terms in enumerate(leaves):
         if len(terms) > 1:
             index[li] = len(index)
-    S = STRASSEN_PIECE_ELEMENTS * 2                             # bytes per slot; 3 slots per URAM half at most
-    assert 3 * S <= URAM_B_BASE - URAM_A_BASE, f"Strassen sums: {STRASSEN_PIECE_ELEMENTS}-weight pieces leave no room for 3 slots"
+    S = P * 2                                                   # bytes per slot; 3 slots per URAM bank at most
+    import user_dma_core as _udc
+    assert 3 * S <= _udc.URAM_BANK_BYTES, \
+        f"Strassen sums: {P}-weight pieces leave no room for 3 slots in a {_udc.URAM_BANK_BYTES}-byte bank"
     A0, A1, A2, B0, B1 = URAM_A_BASE, URAM_A_BASE + S, URAM_A_BASE + 2 * S, URAM_B_BASE, URAM_B_BASE + S
     progs = []
     if form == "strassen":
@@ -1883,8 +1920,11 @@ def _strassen_activate(ue, addr: int, elements: int, activation: dict, identity_
         activation.get("gelu_enable", False), activation.get("silu_enable", False), activation.get("sigmoid_enable", False),
         activation.get("clamp_enable", False), activation.get("log_enable", False),
         activation.get("clamp_min", 0.0), activation.get("clamp_max", float("inf")), formats=fm)
-    P, V, U = STRASSEN_PIECE_ELEMENTS, UE_VECTOR_SIZE, STRASSEN_ACTIVATE_UNROLL
-    out_sram = URAM_A_BASE + 0x40000                            # the results, clear of the 1024 rows loaded below
+    P, V, U = strassen_piece_elements(), UE_VECTOR_SIZE, STRASSEN_ACTIVATE_UNROLL
+    # The results at the bank midpoint, clear of the P // V rows loaded below (a piece is a
+    # quarter of the bank): row 2048 of a full bank, 1024 of a half, 512 of a quarter bank.
+    # 128-byte rows, as out_row.
+    out_sram = URAM_A_BASE + (URAM_ROWS // 2) * 128
     assert elements % V == 0 and (P // V) % U == 0
     out_row = out_sram >> 7
     dot = ue.alloc_inst_ptr()
@@ -1936,13 +1976,15 @@ def _strassen_activate(ue, addr: int, elements: int, activation: dict, identity_
     ue.release_inst_ptr(dot)
 
 
-def _strassen_rows(ue, src: int, dst: int, pitch: int, cols: int, rows: int, scatter: bool, hop: int = 131072) -> None:
+def _strassen_rows(ue, src: int, dst: int, pitch: int, cols: int, rows: int, scatter: bool, hop: int | None = None) -> None:
     """Gather: `cols` lanes of each of `rows` rows at row pitch `pitch` -> contiguous [rows, cols].
     Scatter: the reverse (whole 128-byte lines only: a strided write chunk that starts or ends
     inside a line corrupts silently or hangs)."""
     if scatter:
         assert dst % 128 == 0 and (cols * 2) % 128 == 0 and (pitch * 2) % 128 == 0, \
             f"strided write not line-aligned: dst 0x{dst:X}, {cols} lanes at pitch {pitch}"
+    if hop is None:
+        hop = min(131072, URAM_FULL_ELEMENTS)                   # elements through URAM_A: 131072 unless the bank is smaller
     step = max(1, hop // cols)
     for r0 in range(0, rows, step):
         take = min(step, rows - r0)

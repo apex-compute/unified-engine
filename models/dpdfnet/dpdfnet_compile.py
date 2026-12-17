@@ -7,7 +7,6 @@ import argparse
 import contextlib
 import hashlib
 import io
-import itertools
 import json
 import math
 import os
@@ -827,7 +826,7 @@ class GraphCompiler:
                     "kind": "dense",
                     "plan": shared._prepare_conv_plan(
                         operation, encoded, packed_source, packed_output,
-                        self.emitter.image, allow_half_vector_output=True),
+                        self.emitter.image, min_oc_chunk=32),
                 }
                 continue
 
@@ -835,8 +834,10 @@ class GraphCompiler:
             if (group != channels or weight.shape[0] != channels
                     or weight.shape[1] != 1 or weight.shape[2] != 1):
                 raise RuntimeError(f"node {index}: unsupported grouped Conv")
-            chunk_width = min(32, packed_output_layout.shape[1])
             cpad = packed_source_layout.padded_last
+            chunk_width = min(32, packed_output_layout.shape[1], udc.URAM_BANK_BYTES // (4 * cpad))
+            if not chunk_width:
+                raise ValueError(f"node {index}: one depthwise pixel exceeds activation SRAM")
             padded_bias = torch.zeros(cpad, dtype=torch.bfloat16)
             if bias is not None:
                 padded_bias[:channels] = bias.to(torch.bfloat16)
@@ -1476,10 +1477,6 @@ class GraphCompiler:
 
     def emit_reduce_sum(self, index, node):
         source, output = self.layout(node.input[0]), self.layout(node.output[0])
-        attrs = {
-            value.name: self.onnx.helper.get_attribute_value(value)
-            for value in node.attribute
-        }
         axes = (self._integer_initializer(node.input[1]).tolist()
                 if len(node.input) > 1 else list(range(len(source.shape))))
         axes = sorted(int(axis) % len(source.shape) for axis in axes)
@@ -1635,7 +1632,6 @@ class GraphCompiler:
         aux = self.conv_aux[index]
         packed_input, packed_output, attrs = (
             aux["input"], aux["output"], aux["attrs"])
-        channels = packed_input.logical_last
         cpad = packed_input.padded_last
         input_width = packed_input.shape[1]
         output_width = packed_output.shape[1]
@@ -1645,10 +1641,13 @@ class GraphCompiler:
         if packed_input.shape[0] != 1 or packed_output.shape[0] != 1:
             raise RuntimeError(f"node {index}: depthwise H must be one")
         chunk_width = resource["chunk_width"]
-        a_sram = 0x10000
-        temporary_sram = 0x40000
-        weight_sram = 0x80000
-        accumulator_sram = 0xC0000
+        # Two disjoint regions in each bank hold the input and accumulated products.
+        a_sram = 0
+        temporary_sram = udc.URAM_BANK_BYTES // 2
+        weight_sram = udc.URAM_B_BASE
+        accumulator_sram = udc.URAM_B_BASE + udc.URAM_BANK_BYTES // 2
+        if a_sram + chunk_width * cpad * 2 > temporary_sram:
+            raise RuntimeError(f"node {index}: depthwise chunk does not fit the URAM bank")
         for output_start in range(0, output_width, chunk_width):
             take = min(chunk_width, output_width - output_start)
             elements = take * cpad
@@ -1749,19 +1748,20 @@ class GraphCompiler:
             "hg": (0x11000, 192 * 2),
             "temporary": (0x12000, 64 * 2),
             "candidate_a": (0x13000, 64 * 2),
-            "hidden": (0x20000, 64 * 2),
+            "hidden": (0x14000, 64 * 2),
             "xg": (0x88000, 192 * 2),
             "z": (0x89000, 64 * 2),
             "r": (0x89100, 64 * 2),
             "candidate_b": (0x89200, 64 * 2),
             "identity": (0x90000, 64 * 64 * 2),
-            "recurrent": (0xA0000, 192 * 64 * 2),
+            "recurrent": (0x92000, 192 * 64 * 2),
         }
         previous_end = 0
         for address, size in sorted(regions.values()):
             if (address % 128 or address < previous_end
                     or address // 0x80000 != (address + size - 1) // 0x80000
-                    or address + size > 0x100000):
+                    or address % udc.URAM_B_BASE + size > udc.URAM_BANK_BYTES
+                    or address + size > 2 * udc.URAM_B_BASE):
                 raise RuntimeError("GRU SRAM regions overlap or exceed a bank")
             previous_end = address + size
         hg, temporary, candidate_a, hidden, xg, z, r, candidate_b, identity, recurrent = (
@@ -1923,6 +1923,7 @@ class GraphCompiler:
                 for index, resource in self.conv_resources.items()
                 if resource["kind"] == "dense_bf16"
             ],
+            "activation_bank_rows": udc.URAM_ROWS,
             "full_graph": True,
             "one_halt": True,
             "stateful": True,

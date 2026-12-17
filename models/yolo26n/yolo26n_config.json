@@ -1,9 +1,9 @@
 {
   "model": "yolo26n",
   "bundle_sha256": {
-    "native": "5ba75812944678340d7994fbfe2b24de4c4a2132f7db5577bf53deeedb424483",
-    "winograd": "947fe3415cf791b4281b6553bfb50041e3bb941300a5680bd7c785a35baff97b",
-    "optimized": "4acd2e47344f48dd43b8bb08557def7a6003e2d798f9d5759eb4aa39994d4a0e"
+    "native": "d771c00aff360a35a4f58e56a0b023ae3b1f2854070b9b8dd76fdf88cab80c3a",
+    "winograd": "1e3c71e70e89320860a61541fa7052f542d6f03c5be254cefda278488640d22a",
+    "optimized": "80015492df79cd2bc4bdf7094965eae6ceed8d9d339cba719ddb48b708282bb5"
   },
   "task": "detect",
   "head": "one2one",

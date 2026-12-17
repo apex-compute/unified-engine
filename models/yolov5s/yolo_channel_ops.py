@@ -9,8 +9,14 @@ from dataclasses import replace
 import torch
 
 
-def copy_channels(engine, source, destination, *, start, count, zero_address, zero_bytes):
-    """Copy contiguous physical channel ranges with complete 64-byte DMA beats."""
+def copy_channels(engine, source, destination, *, start, count, zero_address, zero_bytes,
+                  pixel_range=None):
+    """Copy contiguous physical channel ranges with complete 64-byte DMA beats.
+
+    ``pixel_range`` (a ``range`` of pixels, default all) restricts both the
+    zero fill and the copy to one engine's pixels. Destination pixels are whole
+    128-byte lines, so engines owning disjoint pixel ranges never share a line.
+    """
     pixel_bytes = count * 2
     if count <= 0 or start < 0 or pixel_bytes % 64 or start * 2 % 8:
         raise ValueError('Channel copy requires 32-channel chunks and ISA-aligned starts')
@@ -18,15 +24,20 @@ def copy_channels(engine, source, destination, *, start, count, zero_address, ze
         raise ValueError('Channel copy requires equal spatial dimensions')
     if start + count > source.physical_channels or count > destination.physical_channels:
         raise ValueError('Channel copy exceeds the physical map')
+    pixels = source.height * source.width
+    first_pixel, stop_pixel = (0, pixels) if pixel_range is None else (
+        pixel_range.start, pixel_range.stop)
     if count < destination.physical_channels:
-        for offset in range(0, destination.size_bytes, zero_bytes):
-            size = min(zero_bytes, destination.size_bytes - offset)
+        destination_pixel_bytes = destination.physical_channels * 2
+        zero_begin = first_pixel * destination_pixel_bytes
+        zero_end = stop_pixel * destination_pixel_bytes
+        for offset in range(zero_begin, zero_end, zero_bytes):
+            size = min(zero_bytes, zero_end - offset)
             engine.accelerator_memory_to_sram(zero_address, 0, 0, memcpy_length_bytes=size)
             engine.sram_to_accelerator_memory(0, destination.address + offset, 0, memcpy_length_bytes=size)
-    pixels = source.height * source.width
     batch = max(1, zero_bytes // pixel_bytes)
-    for first in range(0, pixels, batch):
-        size = min(batch, pixels - first) * pixel_bytes
+    for first in range(first_pixel, stop_pixel, batch):
+        size = min(batch, stop_pixel - first) * pixel_bytes
         read_stride = {} if count == source.physical_channels else dict(
             stride_bytes_per_chunk=pixel_bytes, stride_jump_bytes=source.physical_channels * 2)
         write_stride = {} if count == destination.physical_channels else dict(
@@ -37,7 +48,8 @@ def copy_channels(engine, source, destination, *, start, count, zero_address, ze
                                          0, memcpy_length_bytes=size, **write_stride)
 
 
-def emit_select(engine, operation, source, destination, zero_address, zero_bytes):
+def emit_select(engine, operation, source, destination, zero_address, zero_bytes,
+                pixel_range=None):
     start, count = operation['start'], operation['count']
     mapping = source.channel_map[start:start + count]
     if len(mapping) != count or mapping != tuple(range(mapping[0], mapping[0] + count)):
@@ -45,7 +57,18 @@ def emit_select(engine, operation, source, destination, zero_address, zero_bytes
     if destination.channel_map != tuple(range(destination.channels)):
         raise ValueError('Channel selection output must be contiguous')
     copy_channels(engine, source, destination, start=mapping[0], count=count,
-                  zero_address=zero_address, zero_bytes=zero_bytes)
+                  zero_address=zero_address, zero_bytes=zero_bytes, pixel_range=pixel_range)
+
+
+def shard_select(group, operation, source, destination, zero_address, zero_bytes):
+    """Channel selection split by pixel ranges (each engine zero-fills and copies its own)."""
+    if group.single:
+        emit_select(group.primary, operation, source, destination, zero_address, zero_bytes)
+        return
+    group.parallel(source.height * source.width,
+                   lambda engine, _index, pixels: emit_select(
+                       engine, operation, source, destination, zero_address, zero_bytes,
+                       pixel_range=pixels))
 
 
 def prepare_depthwise(operation, weight, source, destination, image, scratch, *, unpack_codes, prepare_conv):
@@ -90,3 +113,23 @@ def emit_depthwise(engine, plan, zero_address, zero_bytes, *, emit_conv):
         copy_channels(engine, plan['source'], packed_source, start=first, count=64,
                       zero_address=zero_address, zero_bytes=zero_bytes)
         emit_conv(engine, convolution, zero_address)
+
+
+def shard_depthwise(group, plan, zero_address, zero_bytes, *, emit_conv, shard_conv):
+    """Per 64-channel block: pack the block into the shared scratch map split by
+    pixels (one round), then its conv split by tiles (the next round). The round
+    boundary is also the write-after-read fence before the next block repacks
+    the same scratch."""
+    if group.single:
+        emit_depthwise(group.primary, plan, zero_address, zero_bytes, emit_conv=emit_conv)
+        return
+    source = plan['source']
+    for first, packed_source, convolution in plan['groups']:
+        group.parallel(source.height * source.width,
+                       lambda engine, _index, pixels, first=first, packed=packed_source:
+                       copy_channels(engine, source, packed, start=first, count=64,
+                                     zero_address=zero_address, zero_bytes=zero_bytes,
+                                     pixel_range=pixels))
+        shard_conv(group, convolution,
+                   lambda engine, _index, select, convolution=convolution:
+                   emit_conv(engine, convolution, zero_address, select))

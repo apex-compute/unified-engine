@@ -21,13 +21,18 @@ for search_path in (HERE, ROOT / "models" / "dpdfnet", ROOT, ROOT / "models" / "
         sys.path.insert(0, str(search_path))
 
 from dpdfnet_precompiled import (
-    MODEL_BASE, MODEL_LIMIT, INPUT_BASE, INPUT_LIMIT, TENSOR_BASE, TENSOR_LIMIT,
-    STATE_ALIGNMENT, TENSOR_ALIGNMENT, TensorLayout, DeviceEmitter, align_up,
-    build_layout_plan, tensor_manifest, physical_indices, make_layout,
-    pack_tensor, unpack_tensor, manifest_sha256, transform_source_indices,
+    MODEL_BASE, MODEL_LIMIT, INPUT_BASE, INPUT_LIMIT as INPUT_LIMIT,
+    TENSOR_BASE, TENSOR_LIMIT, STATE_ALIGNMENT as STATE_ALIGNMENT,
+    TENSOR_ALIGNMENT as TENSOR_ALIGNMENT, TensorLayout,
+    DeviceEmitter as DeviceEmitter, align_up as align_up,
+    build_layout_plan as build_layout_plan, tensor_manifest as tensor_manifest,
+    physical_indices as physical_indices, make_layout as make_layout,
+    pack_tensor as pack_tensor, unpack_tensor as unpack_tensor, manifest_sha256,
+    transform_source_indices as transform_source_indices,
     WholeGraphBackend as _FrameBackend, shared, udc,
 )
 from dpdfnet8khz_common import load_config
+from models.engine_geometry import validate_64_lane_artifact, validate_activation_bank_rows
 
 # v1 included the inherited IF4 policy and an unvalidated N=1 transpose.
 # Require a rebuild so older bins cannot silently bypass the native fixes.
@@ -45,6 +50,7 @@ def validate_hardware(payload: dict) -> None:
     hardware = payload.get("hardware")
     if not isinstance(hardware, dict):
         raise RuntimeError("DPDFNet8K artifact has no hardware image")
+    validate_64_lane_artifact(hardware, model="DPDFNet8K")
     if hardware.get("axi_data_width_bits") != 256:
         raise RuntimeError("DPDFNet8K artifact must declare its compiled AXI-256 target; rebuild it")
     if not hardware.get("full_graph") or not hardware.get("one_halt") \
@@ -149,6 +155,7 @@ class WholeGraphBackend(_FrameBackend):
                  axi_data_width_bits: int, timeout_s: float = 300.0,
                  trace_tail_path: str | Path | None = None):
         validate_hardware(payload)
+        validate_activation_bank_rows(payload["hardware"], udc.URAM_ROWS, model="DPDFNet8K")
         validate_runtime_hardware(payload, axi_data_width_bits)
         if getattr(engine, "conv_geometry_mode", None) != \
                 udc.CONV_GEOMETRY_QUEUE_CONFIG:

@@ -46,6 +46,7 @@ import time
 import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODELS_DIR = os.path.dirname(HERE)
@@ -62,6 +63,9 @@ IMAGE_EXT = {e: e for e in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif")}
 AUDIO_EXT = {e: e for e in AUDIO_NATIVE + (".mp3", ".m4a", ".webm", ".aac", ".opus", ".mp4")}
 
 sys.path.insert(0, os.path.join(MODELS_DIR, "flux2_klein_4b"))
+sys.path.append(ROOT)
+import hardware
+import bonsai_models
 import tp_models
 import flux2_klein_4b_server as flux  # noqa: E402  (FLUX.2 configs, runner and job)
 
@@ -104,8 +108,16 @@ for _id, _spec in tp_models.MODELS.items():
                         "blurb": "Tensor-parallel chat on five Apex FPGA cards (ten engines)."}
 
 
-def chat_static(model: str) -> dict:
+for _id, (_title, _) in bonsai_models.MODELS.items():
+    CHAT_MODELS[_id] = {"title": _title, "modalities": ["text"],
+                        "blurb": "Tensor-parallel INT2 decoder on FPGA." if _id in bonsai_models.PARALLEL
+                                 else "INT2 text chat on one FPGA card."}
+
+
+def chat_static(model: str, bonsai_devices=(), dev="xdma0") -> dict:
     """Geometry, weight and program-image figures from the files on disk (no board access)."""
+    if model in bonsai_models.MODELS:
+        return bonsai_models.static(model, bonsai_devices, dev)
     if model in tp_models.MODELS:
         return tp_models.static(model)
     spec = CHAT_MODELS[model]
@@ -390,9 +402,11 @@ class DetectionJob:
 class Board(threading.Thread):
     """The single scheduler: FLUX jobs and chat jobs, one at a time, one resident process at most."""
 
-    def __init__(self, python: str, dev: str, engines: int, tp_devices: str = ""):
+    def __init__(self, python: str, dev: str, engines: int, tp_devices: str = "", bonsai_devices: tuple = ()):
         super().__init__(daemon=True)
         self.tp_devices = tp_devices
+        self.bonsai_devices = bonsai_devices
+        self.inventory = hardware.Inventory()
         self.python, self.dev, self.engines = python, dev, engines
         self.q: "queue.Queue" = queue.Queue()
         self.jobs: dict[str, object] = {}
@@ -404,6 +418,17 @@ class Board(threading.Thread):
         self.loading: dict | None = None             # model being brought up
 
     # -- bookkeeping --------------------------------------------------------
+    def hardware_devices(self, model):
+        if model is None:
+            return self.bonsai_devices or (self.dev,)
+        if model in tp_models.MODELS:
+            return hardware.tp_devices(self.tp_devices)
+        if model in bonsai_models.PARALLEL:
+            return self.bonsai_devices[:bonsai_models.PARALLEL[model]]
+        if model in bonsai_models.MODELS and self.bonsai_devices:
+            return self.bonsai_devices[:1]
+        return (self.dev,)
+
     def submit(self, job) -> None:
         with self.lock:
             self.jobs[job.id] = job
@@ -448,6 +473,8 @@ class Board(threading.Thread):
             self.loading = {"model": job.model, "since": time.time()}
             cmd = [self.python, WORKER, "--model", job.model, "--engines", str(job.engines),
                                     "--dev", self.dev]
+            if job.model in bonsai_models.MODELS and self.bonsai_devices:
+                cmd += ["--bonsai-devices", ",".join(self.bonsai_devices)]
             if job.model in tp_models.MODELS and self.tp_devices:
                 cmd += ["--tp-devices", self.tp_devices]
             try:
@@ -714,12 +741,18 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(got[0])
             return
+        if path == "/api/hardware":
+            model = parse_qs(urlsplit(self.path).query).get("model", [None])[0]
+            if model is not None and model not in CHAT_MODELS and model not in ("flux2_klein_4b", "yolo26_obb"):
+                return self._json({"error": "unknown model"}, HTTPStatus.BAD_REQUEST)
+            return self._json({"cards": b.inventory.snapshot(b.hardware_devices(model))})
         if path == "/api/models":
             fboard = flux.load_board()
             fboard["weights"] = flux.weight_files()
             fboard["worker"] = b.flux.worker_state()
             models = [{"id": k, "kind": "chat", "title": v["title"], "modalities": v["modalities"],
-                       "blurb": v["blurb"], "static": chat_static(k)} for k, v in CHAT_MODELS.items()]
+                       "blurb": v["blurb"], "static": chat_static(k, b.bonsai_devices, b.dev)}
+                      for k, v in CHAT_MODELS.items()]
             models.append({"id": "yolo26_obb", "kind": "detection", "title": "YOLO26s-OBB",
                            "modalities": ["image"], "blurb": "Detect oriented objects in an image on one Apex engine."})
             models.append({"id": "flux2_klein_4b", "kind": "image", "title": "FLUX.2 [klein] 4B",
@@ -839,14 +872,21 @@ class Handler(BaseHTTPRequestHandler):
             msgs.append({"role": role, "content": str(m.get("content", ""))})
         if not msgs or msgs[-1]["role"] != "user":
             return self._json({"error": "the last message must be the user's"}, HTTPStatus.BAD_REQUEST)
-        if sum(len(m["content"]) for m in msgs) > MAX_PROMPT_CHARS:
+        # Bonsai validates the rendered token count, including history and template tokens.
+        if model not in bonsai_models.MODELS and sum(len(m["content"]) for m in msgs) > MAX_PROMPT_CHARS:
             return self._json({"error": f"conversation longer than {MAX_PROMPT_CHARS} characters"},
                               HTTPStatus.BAD_REQUEST)
+        required = bonsai_models.PARALLEL.get(model, 0)
+        if required and len(self.board.bonsai_devices) < required:
+            return self._json({"error": f"Configure {required} INT2 cards with --bonsai-devices"}, HTTPStatus.CONFLICT)
+        if model in bonsai_models.MODELS:
+            limit = bonsai_models.static(model)["max_context"]
+        else:
+            limit = tp_models.MODELS[model][3] if model in tp_models.MODELS else 8192
         try:
-            max_new = int(body.get("max_new_tokens", 8192))       # each model caps it at its context
+            max_new = int(body.get("max_new_tokens", limit if model in bonsai_models.MODELS else 8192))
         except (TypeError, ValueError):
             return self._json({"error": "max_new_tokens must be an integer"}, HTTPStatus.BAD_REQUEST)
-        limit = tp_models.MODELS[model][3] if model in tp_models.MODELS else 8192
         if not 1 <= max_new <= limit:
             return self._json({"error": f"max_new_tokens must be in [1, {limit}]"}, HTTPStatus.BAD_REQUEST)
         mods = CHAT_MODELS[model]["modalities"]
@@ -871,6 +911,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "empty message"}, HTTPStatus.BAD_REQUEST)
         conversation = str(body.get("conversation") or "")[:64]
         engines = 10 if model in tp_models.MODELS else self.board.engines
+        if model in bonsai_models.MODELS:
+            engines = bonsai_models.PARALLEL.get(model, 1)
         job = ChatJob(model, engines, msgs, image, audio, max_new, att, conversation)
         self.board.submit(job)
         self._json({"id": job.id, "position": self.board.position(job)}, HTTPStatus.ACCEPTED)
@@ -912,9 +954,12 @@ def main(argv=None) -> int:
                     help="FLUX: untick 'keep the board loaded' by default (reload the weights for every image)")
     ap.add_argument("--tp-devices", default=os.environ.get("APEX_TP_DEVICES", ""),
                     help="five comma-separated XDMA names for the ten-shard models; default: first five in PCI order")
+    ap.add_argument("--bonsai-devices", type=bonsai_models.device_group, default=os.environ.get("BONSAI_DEVICES", ""),
+                    help="two comma-separated INT2 XDMA names or PCI addresses")
     args = ap.parse_args(argv)
 
-    board = Board(args.python, args.dev, args.engines, args.tp_devices)
+    board = Board(args.python, args.dev, args.engines, args.tp_devices, args.bonsai_devices)
+    board.inventory.snapshot(board.hardware_devices(None))
     board.start()
     Handler.board = board
     Handler.no_reload_default = "" if args.reload_per_image else "checked"

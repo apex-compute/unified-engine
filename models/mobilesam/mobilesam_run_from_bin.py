@@ -9,7 +9,6 @@ Save phase (run from mobilesam_test.py): see dump_bins() in that file.
 """
 import argparse
 import json
-import math
 import os
 import sys
 import time
@@ -26,9 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))
 
 import user_dma_core
 from user_dma_core import (
-    DMA_DEVICE_H2C, DMA_DEVICE_C2H, DRAM_INSTRUCTION_ADDR,
-    UE_VECTOR_SIZE, URAM_NEAR_FULL_ELEMENTS,
-    set_dma_device, UnifiedEngine,
+    DMA_DEVICE_H2C, DMA_DEVICE_C2H, set_dma_device, UnifiedEngine,
 )
 
 BIN_DIR = os.path.join(SCRIPT_DIR, "mobilesam_bin")
@@ -117,6 +114,10 @@ class MobileSAM_UE_Run(UnifiedEngine):
             manifest = json.load(f)
         if manifest.get("artifact_version") != MOBILESAM_ARTIFACT_VERSION:
             raise RuntimeError("MobileSAM program artifact is stale; rebuild it with mobilesam_test.py")
+        if manifest.get("engines", 1) != 1:
+            raise RuntimeError(
+                f"MobileSAM programs.bin was built for {manifest['engines']} engines; the run-from-bin "
+                f"image is single-engine only. Rebuild it with mobilesam_test.py --engines 1")
         with open(bin_path, "rb") as f:
             all_bytes = f.read()
         addrs = {}
@@ -143,7 +144,9 @@ class MobileSAM_UE_Run(UnifiedEngine):
         img_pad = torch.zeros(ENC_IN_H * ENC_IN_W, 64, dtype=torch.bfloat16)
         img_pad[:, :3] = img_hwc.reshape(-1, 3)
         self.dma_to_accelerator_memory(self.pe_in_dram, img_pad.reshape(-1))
-        import time, threading, sys
+        import time
+        import threading
+        import sys
         _t0 = time.perf_counter()
         _stop_timer = False
         def _roll_timer():
@@ -366,7 +369,6 @@ def main():
 
     # Save overlay images
     def _save_overlay(mask_256, path, color):
-        from PIL import ImageDraw
         mask_1024 = np.array(_PIL_Image.fromarray(mask_256).resize((1024, 1024), _PIL_Image.NEAREST))
         img_np = image_t[0].float().permute(1, 2, 0).numpy()
         img_np = ((img_np - img_np.min()) / (img_np.max() - img_np.min() + 1e-6) * 255).astype(np.uint8)

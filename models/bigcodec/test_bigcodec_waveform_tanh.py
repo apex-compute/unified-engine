@@ -12,7 +12,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bigcodec_compile import (Graph, Operation, Tensor, WAVEFORM_ROW_LANES,
     _prepare_operation, emit_operation, emit_waveform_tanh, plan_memory, shared)
-from bigcodec_lstm import TANH_CHUNK_ELEMENTS, pade_tanh, tanh_identity, tanh_scratch_bytes, udc
+from bigcodec_lstm import TANH_CHUNK_ELEMENTS, pade_tanh, tanh_identity, udc
 from test_bigcodec_lstm import MemoryEngine as LSTMMemoryEngine, MemoryImage
 
 

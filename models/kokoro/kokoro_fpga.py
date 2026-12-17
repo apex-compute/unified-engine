@@ -76,8 +76,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))  # repo root, f
 # so those two must be read through the module at call time, never imported by value.
 import user_dma_core as _udc
 from user_dma_core import (UnifiedEngine, UE_MODE, UE_VECTOR_SIZE, set_dma_device,
-                           ue_35bit_addr_shifter, INSTRUCTION_SIZE_BYTES,
-                           DRAM_ACTIVATION_ADDR, DRAM_INSTRUCTION_ADDR)
+                           ue_35bit_addr_shifter, INSTRUCTION_SIZE_BYTES)
 
 # Model dims / ISA register assignment / DRAM map / capacity caps, externalized so retuning any
 # of them is a JSON edit, not a source edit. Loaded once at import; every module-level constant
@@ -1178,7 +1177,7 @@ class PLBertFPGA:
             head_stride = TC * HD * 2
             for h in range(NH):
                 off = h * head_stride
-                _dyn_attention(ue, 
+                _dyn_attention(ue,
                     batch=T_pad, aligned_seq_len=T_pad, head_dim=HD,
                     Q_DRAM_ADDR=q_heads_dram + off, K_DRAM_ADDR=k_heads_dram + off, V_DRAM_ADDR=v_heads_dram + off,
                     BIAS_DRAM_ADDR=bias_dram, OUTPUT_DRAM_ADDR=attn_heads_out_dram + off,
@@ -1870,7 +1869,7 @@ class F0NPredictionFPGA:
             prev_acc = acc_a if k % 2 == 0 else acc_b
             cur_acc = acc_b if k % 2 == 0 else acc_a
             bias_addr = self._up(b) if (b is not None and k == 0) else None
-            _dyn_matmul(ue, 
+            _dyn_matmul(ue,
                 M=T, K=Cin, N=Cout, A_DRAM_ADDR=A_DRAM_ADDR, B_DRAM_ADDR=w_tap_dram[k], OUTPUT_DRAM_ADDR=cur_acc,
                 C_DRAM_ADDR=(bias_addr if k == 0 else (prev_acc if k > 0 else None)),
                 bias_mode=("broadcast_N" if (k == 0 and bias_addr is not None) else "full_matrix"),
@@ -2819,7 +2818,16 @@ def _dyn_attention(ue, **kw):
 # downstream ops re-zero, exactly as with the 64-row padding elsewhere in this file.
 # ---------------------------------------------------------------------------------------------
 _SRAM_A, _SRAM_B = 0x00000, 0x80000
-_SRAM_BANK_ROWS = 4096          # URAM rows per bank (128 B each)
+
+
+def _sram_bank_rows():
+    """Usable URAM rows per bank (128 B each) on this board: 4096 full, 2048 half, 1024 quarter.
+    Read at call time (HW_INFO / ANDROMEDA_SRAM_SIZE), never cached at import."""
+    return _udc.URAM_ROWS
+
+
+class _OutOfSlots(AssertionError):
+    pass
 
 
 class _ChainOp:
@@ -2899,12 +2907,14 @@ class SramChain:
                     last_use[n] = i
         for n in self.outputs:
             last_use[n] = len(self.ops)          # live until the store
-        n_slots = _SRAM_BANK_ROWS // self.slot_rows
+        n_slots = _sram_bank_rows() // self.slot_rows       # slots of the LIVE bank depth
         free = {0: list(range(n_slots)), 1: list(range(n_slots))}
         where = {}                                          # name -> (bank, slot)
 
         def take(bank):
-            assert free[bank], f"SramChain: out of URAM slots in bank {bank} (tile {self.TE} elems)"
+            if not free[bank]:
+                raise _OutOfSlots(f"SramChain: out of URAM slots in bank {bank} "
+                                  f"(tile {self.TE} elems, {n_slots} slots per bank)")
             return (bank, free[bank].pop(0))
 
         def release(name, at):
@@ -2990,7 +3000,22 @@ class SramChain:
         # depend on whatever the previous program left in URAM.)
         if "__zero__" not in self.consts:
             self.consts["__zero__"] = _upload_const(ue, torch.zeros(TE, dtype=torch.bfloat16))
-        plan, where = self._plan()
+        # Slots are carved from the live bank depth. The full-depth plan needs at most 16 slots of
+        # the default tile per bank; a reduced bank (half/quarter) has fewer, so when a chain's
+        # peak live tiles do not fit, halve the tile height (more tile-loop trips, same math)
+        # until they do. On a full bank the first plan fits, so the program is unchanged. The
+        # __zero__ const above was uploaded at the original (largest) tile size; loading only TE
+        # elements of it is still a zero tile.
+        while True:
+            try:
+                plan, where = self._plan()
+                break
+            except _OutOfSlots:
+                if self.tile_rows <= 1:
+                    raise
+                self.tile_rows //= 2
+                TE = self.TE = self.tile_rows * self.N
+                self.slot_rows = self.TE // UE_VECTOR_SIZE
         slot_bytes = self.slot_rows * 128
 
         def sram(loc):
@@ -5699,7 +5724,7 @@ def run_fpga_forward(model, phonemes: str, ref_s: torch.FloatTensor, speed: floa
                        f"{calculate_snr(audio_cpu.reshape(-1), audio.reshape(-1)):.2f} dB")
 
         _CUR[0] = None
-        report(f"[fpga] Pipeline complete: sections 1-5d on hardware -- phonemes in, samples out.")
+        report("[fpga] Pipeline complete: sections 1-5d on hardware -- phonemes in, samples out.")
         _report_timings()
         _dump_program_fingerprints()
         # Freeze the image after every compiling run so a later --run-from-bin skips emission.

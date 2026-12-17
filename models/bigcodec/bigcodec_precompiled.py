@@ -19,7 +19,8 @@ from bigcodec_quantizer import decode_split_tokens
 path = ROOT / 'models/dpdfnet8khz'
 if str(path) not in sys.path:
     sys.path.insert(0, str(path))
-from dpdfnet8khz_engine import StreamingEngine
+from dpdfnet8khz_engine import StreamingEngine as StreamingEngine
+from models.engine_geometry import validate_64_lane_artifact, validate_activation_bank_rows
 
 FORMAT = 'andromeda.bigcodec.whole-utterance-v1'
 DEFAULT_BIN = Path(__file__).resolve().parent / 'bigcodec_bin/bigcodec-andromeda.bin'
@@ -114,6 +115,7 @@ def validate_artifact(payload):
     h = payload.get('hardware')
     if not isinstance(h, dict) or h.get('axi_data_width_bits') != 256:
         raise ValueError('BigCodec bin must target AXI256')
+    validate_64_lane_artifact(h, model='BigCodec', error_type=ValueError)
     integer_fields = (
         'model_base', 'model_limit', 'program_address', 'program_offset', 'program_size',
         'parameter_bytes', 'instructions', 'halt_index', 'axi_data_width_bits',
@@ -219,7 +221,27 @@ def validate_artifact(payload):
                                 name='BigCodec whole utterance')
     if issues:
         raise ValueError('Invalid BigCodec instruction jumps: ' + '; '.join(issues))
+    _validate_engines(h, layout, raw, program, kinds)
     return h
+
+
+def _validate_engines(h, layout, raw, program, kinds):
+    """One engine: no rendezvous flags. N engines: every worker image and its
+    rounds, with worker programs/scratch clear of the input waveform, the model
+    image (weights + primary program) and the live tensors."""
+    multi = h.get('multi_engine')
+    if multi is None:
+        if udc.INSTRUCTION_FLAG in kinds:
+            raise ValueError('Single-engine BigCodec program contains engine flags')
+        return
+    reserved = [(h['input_address'], h['input_address'] + h['input_bytes'], 'BigCodec input'),
+                (layout.model_base, layout.model_base + len(raw), 'BigCodec model image'),
+                (layout.tensor_base, h['tensor_end'], 'BigCodec tensor arena')]
+    try:
+        shared.validate_engine_programs(multi, program, h['program_address'], model='BigCodec',
+                                        arena_floor=layout.input_base, reserved=reserved)
+    except RuntimeError as error:
+        raise ValueError(str(error)) from error
 
 
 def load_artifact(path=DEFAULT_BIN):
@@ -231,6 +253,7 @@ def load_artifact(path=DEFAULT_BIN):
 class WholeGraphBackend:
     def __init__(self, engine, payload, *, axi_data_width_bits, timeout_s=300.0):
         self.h = dict(validate_artifact(payload))
+        validate_activation_bank_rows(self.h, udc.URAM_ROWS, model="BigCodec")
         if axi_data_width_bits != 256 or engine.conv_geometry_mode != udc.CONV_GEOMETRY_QUEUE_CONFIG:
             raise ValueError('BigCodec requires the AXI256 queue-CONFIG FPGA')
         if not math.isfinite(timeout_s) or timeout_s <= 0:
@@ -241,6 +264,11 @@ class WholeGraphBackend:
         self.model_upload_writes = self.input_upload_writes = self.program_kicks = 0
         self.halts = self.output_reads = 0
         self.failed = False
+        # Worker engines are built (no DRAM self-test) before any upload, so
+        # their construction cannot touch the model image.
+        self.workers = shared.wge.WorkerRuntime(engine, self.h.get('multi_engine'),
+                                                timeout_s=timeout_s)
+        self.engines = self.workers.engines
         started = time.perf_counter()
         count = engine.dma_write(engine.h2c_device, self.h['model_base'],
                                  self.h['model_image'], self.h['model_image'].numel())
@@ -248,6 +276,7 @@ class WholeGraphBackend:
             raise RuntimeError('Short BigCodec model upload')
         self.model_upload_writes = 1
         self.model_upload_s = time.perf_counter() - started
+        self.workers.load()
         self.last_metrics = {}
 
     def execute(self, padded_audio):
@@ -270,6 +299,10 @@ class WholeGraphBackend:
             if count != self.h['input_bytes']:
                 raise RuntimeError('Short audio upload')
             self.input_upload_writes += 1
+            # Workers first: pre-clearing flags runs a HALT stub on every engine
+            # (the primary included), so the HALT cause is reset after it.
+            starts_before = self.workers.worker_starts
+            self.workers.start()
             engine.write_reg32(udc.UE_INT_REG, 1)
             engine.start_execute_from_dram(self.h['program_address'])
             self.program_kicks += 1
@@ -282,6 +315,11 @@ class WholeGraphBackend:
                 if time.monotonic() >= deadline:
                     raise TimeoutError('BigCodec queue remained busy after HALT')
                 time.sleep(0.0001)
+            # The primary's HALT follows its last rendezvous, but a worker may
+            # still be finishing its final CLEAR: wait before any readback.
+            self.workers.wait(deadline)
+            if self.workers.worker_starts - starts_before != self.engines - 1:
+                raise RuntimeError('BigCodec did not start every worker engine')
             self.halts += 1
             cycles = engine.read_latency_cycles()
             output = torch.empty(self.h['output_bytes'] // 2, dtype=torch.bfloat16)
@@ -304,7 +342,12 @@ class WholeGraphBackend:
                                  'halts': self.halts, 'output_reads': self.output_reads,
                                  'waveform_padding_finite': bool(torch.isfinite(wave_rows[:, 1:]).all()),
                                  'waveform_padding_nonzero': int((wave_rows[:, 1:] != 0).sum()),
-                                 'cpu_neural_ops': 0}
+                                 'cpu_neural_ops': 0, 'engines': self.engines}
+            if self.engines > 1:
+                self.last_metrics.update(worker_starts=self.workers.worker_starts,
+                                         worker_upload_writes=self.workers.upload_writes,
+                                         worker_upload_bytes=self.workers.upload_bytes,
+                                         worker_scratch_zero_writes=self.workers.scratch_zero_writes)
             return waveform, tokens
         except BaseException:
             self.failed = True

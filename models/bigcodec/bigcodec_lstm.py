@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 import user_dma_core as udc
+from bigcodec_device import bf16_output_strip
 
 TANH_ARGUMENT_LIMIT = 4.0
 TANH_CHUNK_ELEMENTS = 4096
@@ -155,8 +156,8 @@ def prepare_lstm(lstm_module, image, *, input_shape: tuple[int, int],
         raise ValueError("Paired sigmoid requires a 1536-wide BF16 fused LSTM with compensated cell and tanh")
     if recurrent_precision == "if8" and padded > TANH_CHUNK_ELEMENTS:
         raise ValueError("IF8 recurrent streaming requires padded hidden width <=4096")
-    if (compensated_cell or compensated_tanh or fused_projection) and recurrent_precision == "bf16" and padded * 64 > udc.URAM_NEAR_FULL_ELEMENTS:
-        raise ValueError("Fused/compensated BF16 arithmetic requires an SRAM recurrent projection with a pad64 weight tile")
+    if (compensated_cell or compensated_tanh or fused_projection) and recurrent_precision == "bf16" and not _recurrent_tile(padded):
+        raise ValueError("Fused/compensated BF16 arithmetic requires an SRAM recurrent projection with a word-aligned weight tile")
     regions_to_check = {
         "input": (input_address, sequence * padded * 2),
         "output": (output_address, sequence * padded * 2),
@@ -250,7 +251,7 @@ def _identity_sram(engine, source, output, count, identity, mode, *, lower=0., u
     """Apply one native LALU operation without spilling the vector to DRAM."""
     if mode == udc.LALU_MODE.CLAMP and count >= 1024:
         from bigcodec_device import sram_clamp
-        sram_clamp(engine, source, output, count, scratch_address=0x20000,
+        sram_clamp(engine, source, output, count, scratch_address=_arithmetic_slot(8),
                    lo=lower, hi=upper)
         return
     kwargs = {}
@@ -326,6 +327,10 @@ def tanh_identity(engine, source: int, output: int, count: int,
         engine.sram_to_accelerator_memory(0, output_chunk, take)
 
 
+def _recurrent_tile(width):
+    return bf16_output_strip(width, 4 * width)
+
+
 def _recurrent_projection_sram(engine, plan, layer, hidden, projection):
     """Read each recurrent weight once, retaining all gate outputs in URAM_A."""
     width = plan.padded_width
@@ -335,8 +340,8 @@ def _recurrent_projection_sram(engine, plan, layer, hidden, projection):
         tile = min(4 * width, udc.SCALE_BRAM_ELEMENTS // width * 64,
                    udc.BIAS_BRAM_ELEMENTS)
     else:
-        tile = min(4 * width, (udc.URAM_NEAR_FULL_ELEMENTS // width) // 64 * 64)
-    if width > TANH_CHUNK_ELEMENTS or tile < 64:
+        tile = min(4 * width, _recurrent_tile(width))
+    if width > TANH_CHUNK_ELEMENTS or not tile:
         raise ValueError("Recurrent SRAM projection exceeds its bounded workspace")
     if plan.fused_projection:
         if projection < plan.regions["input_gates"][0] or projection % 128:
@@ -351,6 +356,10 @@ def _recurrent_projection_sram(engine, plan, layer, hidden, projection):
         tiles = ((first, min(4 * width - first, tile), None)
                  for first in range(0, 4 * width, tile))
     engine.accelerator_memory_to_sram(hidden, 0, width)
+    # Sub-row BF16 results land at lane zero. Pack the strips in the existing
+    # DRAM gate buffer and read the complete vector back at an aligned row.
+    staged = tile < 64
+    gate_buffer = plan.regions["gates"][0]
     for first, take, gate in tiles:
         kwargs = {}
         if plan.fused_projection:
@@ -375,17 +384,43 @@ def _recurrent_projection_sram(engine, plan, layer, hidden, projection):
         engine.start_queue_for_bf16_matvec_operation(
             max_clear_en=0, fmax_context_addr=0,
             vector_sram_start_addr=0, matrix_sram_start_addr=0x80000,
-            output_sram_wb_addr=0x8000 + first * 2,
+            output_sram_wb_addr=0x8000 if staged else 0x8000 + first * 2,
             K=width, N=take, bias_enable=True, **kwargs)
+        if staged:
+            engine.sram_to_accelerator_memory(0x8000, gate_buffer + first * 2, take)
+    if staged:
+        engine.accelerator_memory_to_sram(gate_buffer, 0x8000, 4 * width)
+
+
+# The gate and recurrent state vectors occupy the first 64 KiB of bank A.
+# The paired polynomial and error-free transforms share 43 row-aligned slots.
+def _arithmetic_slot_bytes():
+    row = udc.UE_ROW_BYTES
+    return min(TANH_CHUNK_ELEMENTS * 2, (udc.URAM_NEAR_FULL_SIZE - 0x10000) // (43 * row) * row)
+
+
+def _arithmetic_slot(index):
+    return 0x10000 + index * _arithmetic_slot_bytes()
+
+
+def _operand_mirror():
+    return udc.URAM_B_BASE + udc.URAM_BANK_BYTES * 7 // 8
+
+
+def _arithmetic_tiles(count, *, reverse=False):
+    limit = _arithmetic_slot_bytes() // 2
+    offsets = range(0, count, limit)
+    for first in reversed(offsets) if reverse else offsets:
+        yield first * 2, min(limit, count - first)
 
 
 def _check_compensated_vectors(count, inputs, outputs):
-    """Keep user vectors below the fixed A[0x50000:] arithmetic workspace."""
+    """Keep user vectors below the arithmetic scratch slots."""
     if not isinstance(count, int) or count <= 0 or count % 64 or count > TANH_CHUNK_ELEMENTS:
         raise ValueError("Compensated arithmetic requires 64..4096 pad64 elements")
     size = count * 2
     for address in (*inputs, *outputs):
-        if not isinstance(address, int) or address < 0 or address % 128 or address + size > 0x50000:
+        if not isinstance(address, int) or address < 0 or address % 128 or address + size > _arithmetic_slot(32):
             raise ValueError("Compensated arithmetic vectors must be aligned in low URAM_A")
     for index, output in enumerate(outputs):
         for other in (*inputs, *outputs[:index]):
@@ -395,7 +430,7 @@ def _check_compensated_vectors(count, inputs, outputs):
 
 def _binary_a(engine, mode, left, right, output, count):
     """A op A -> A, using a disjoint B mirror for the second operand."""
-    mirror = 0xF0000
+    mirror = _operand_mirror()
     engine.broadcast_mul(1., right, mirror, count)
     operation = {"add": engine.eltwise_add_core, "sub": engine.eltwise_sub_core,
                  "mul": engine.eltwise_mul_core}[mode]
@@ -412,8 +447,13 @@ def _two_product_sram(engine, left, right, high, low, count):
     Scratch: A[0x50000:0x5E000], B[0xF0000:0xF2000] at width4096.
     """
     _check_compensated_vectors(count, (left, right), (high, low))
+    if count * 2 > _arithmetic_slot_bytes():
+        for offset, take in _arithmetic_tiles(count):
+            vectors = (address + offset for address in (left, right, high, low))
+            _two_product_sram(engine, *vectors, take)
+        return
     z, a_high, a_low, b_high, b_low, temporary, error = (
-        0x50000 + index * 0x2000 for index in range(7))
+        _arithmetic_slot(32 + index) for index in range(7))
     _binary_a(engine, "mul", left, right, high, count)
     for source, upper, lower in ((left, a_high, a_low), (right, b_high, b_low)):
         engine.broadcast_mul(17., source, z, count)
@@ -438,7 +478,12 @@ def _two_sum_sram(engine, left, right, high, low, count):
     Scratch: A[0x60000:0x66000], plus the common B operand mirror.
     """
     _check_compensated_vectors(count, (left, right), (high, low))
-    b_virtual, temporary, a_error = 0x60000, 0x62000, 0x64000
+    if count * 2 > _arithmetic_slot_bytes():
+        for offset, take in _arithmetic_tiles(count):
+            vectors = (address + offset for address in (left, right, high, low))
+            _two_sum_sram(engine, *vectors, take)
+        return
+    b_virtual, temporary, a_error = (_arithmetic_slot(i) for i in (40, 41, 42))
     _binary_a(engine, "add", left, right, high, count)
     _binary_a(engine, "sub", high, left, b_virtual, count)
     _binary_a(engine, "sub", high, b_virtual, temporary, count)
@@ -460,11 +505,16 @@ def _compensated_cell_sram(engine, input_gate, forget_gate, candidate, cell, cel
     """
     outputs = (cell, cell_low) if preserve_residual else (cell,)
     _check_compensated_vectors(count, (input_gate, forget_gate, candidate), outputs)
-    if any(address + count * 2 > 0x30000
+    if any(address + count * 2 > _arithmetic_slot(16)
            for address in (input_gate, forget_gate, candidate, *outputs)):
         raise ValueError("Compensated cell inputs overlap product workspace")
+    if count * 2 > _arithmetic_slot_bytes():
+        for offset, take in _arithmetic_tiles(count):
+            vectors = (address + offset for address in (input_gate, forget_gate, candidate, cell, cell_low))
+            _compensated_cell_sram(engine, *vectors, take, preserve_residual=preserve_residual)
+        return
     p0, e0, p1, e1, total, error, correction, temporary = (
-        0x30000 + index * 0x2000 for index in range(8))
+        _arithmetic_slot(16 + index) for index in range(8))
     _two_product_sram(engine, forget_gate, cell, p0, e0, count)
     _two_product_sram(engine, input_gate, candidate, p1, e1, count)
     _two_sum_sram(engine, p0, p1, total, error, count)
@@ -503,7 +553,7 @@ def _lstm_step_sram(engine, plan, projection, previous_cell, output):
         for gate in (input_gate, forget_gate, output_gate):
             _identity_sram(engine, gate, gate, width, 0x80000, udc.LALU_MODE.ACT_NO_X)
     _lstm_tanh_sram(engine, plan, candidate, candidate, width)
-    cell_a, cell_b, temporary_b = 0xC000, 0xA0000, 0xB0000
+    cell_a, cell_b, temporary_b = 0xC000, udc.URAM_B_BASE + 0x2000, udc.URAM_B_BASE + 0x4000
     if plan.compensated_cell:
         cell_low_a = 0xE000
         engine.accelerator_memory_to_sram(previous_cell, cell_a, width)
@@ -532,7 +582,7 @@ def emit_lstm(engine, plan: LSTMPlan) -> None:
     """Emit all recurrence into the device program; no host tensor computation."""
     width = plan.padded_width
     if (width <= TANH_CHUNK_ELEMENTS
-            and (plan.recurrent_precision == "if8" or width * 64 <= udc.URAM_NEAR_FULL_ELEMENTS)):
+            and (plan.recurrent_precision == "if8" or _recurrent_tile(width) > 0)):
         from bigcodec_lstm_loop import emit_lstm as emit_loop
         return emit_loop(engine, plan)
     _emit_lstm_unrolled(engine, plan)
@@ -560,7 +610,7 @@ def _emit_lstm_unrolled(engine, plan: LSTMPlan) -> None:
                                C_DRAM_ADDR=layer.input_bias, bias_mode="broadcast_N")
         for timestep in range(plan.sequence):
             sram_fusion = (width <= TANH_CHUNK_ELEMENTS
-                and (plan.recurrent_precision == "if8" or width * 64 <= udc.URAM_NEAR_FULL_ELEMENTS))
+                and (plan.recurrent_precision == "if8" or _recurrent_tile(width) > 0))
             previous_hidden = (destination + (timestep - 1) * width * 2
                                if sram_fusion and timestep else address["hidden"])
             if sram_fusion:

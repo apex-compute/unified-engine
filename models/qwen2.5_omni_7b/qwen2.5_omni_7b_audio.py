@@ -36,7 +36,7 @@ if _PROJECT_ROOT not in sys.path:
 
 import torch
 
-from program_heartbeat import program_heartbeat
+from models.program_heartbeat import program_heartbeat
 from user_dma_core import (
     DMA_DEVICE_C2H,
     DMA_DEVICE_H2C,

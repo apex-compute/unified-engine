@@ -15,10 +15,14 @@ import torch
 from bigcodec_device import (channels, channel_mul, clamp, copy, elementwise,
                              gather_rows, gather_rows_to_sram, scale, scatter_rows,
                              shift, sram_copy, sram_maximum, sram_scale, sram_shift,
-                             shared, udc)
+                             shared, udc, vector_slot_bytes)
 
 SNAKE_ARGUMENT_LIMIT = 32 * math.pi
 ACTIVATION_TILE_ELEMENTS = 32768
+
+
+def _activation_slot():
+    return vector_slot_bytes(5, ACTIVATION_TILE_ELEMENTS)
 
 
 def _snake_coefficients(polynomial):
@@ -116,7 +120,7 @@ def _activation_geometry(input_shape):
         raise ValueError('Activation shape must contain positive integer dimensions')
     rows, logical_channels = int(rows), int(logical_channels)
     width = channels(logical_channels)
-    if width > ACTIVATION_TILE_ELEMENTS:
+    if width > _activation_slot() // 2:
         raise ValueError('Activation channel width exceeds the SRAM tile budget')
     return rows, logical_channels, width
 
@@ -197,7 +201,7 @@ def prepare_activation(module, image, *, input_shape, input_address,
         raise ValueError('Only official factor-two alias-free activation is supported')
     if not module.act.alpha_logscale or module.act.alpha.numel() != logical_channels:
         raise ValueError('Expected the official log-scale SnakeBeta activation')
-    count = max(1, min(2 * rows, ACTIVATION_TILE_ELEMENTS // width))
+    count = max(1, min(2 * rows, _activation_slot() // (2 * width)))
     alpha = torch.zeros(count, width, dtype=torch.bfloat16)
     beta = torch.zeros_like(alpha)
     alpha[:, :logical_channels] = module.act.alpha.detach().exp()
@@ -282,16 +286,16 @@ def emit_activation_dram(engine, plan):
 
 
 def _sine_polynomial_sram(engine, elements, snake_polynomial='legacy'):
-    """Reduce folded A0 values to sine-squared in A10000, before clamping.
+    """Evaluate sine-squared from A slot zero into slot one before clamping.
 
-    At most 32768 elements occupy each 64 KiB slot. Preserve the original
-    signal in B80000 and zeros in A30000.
+    The original signal in B slot zero and zeros in A slot three stay live.
     """
     coefficients = _snake_coefficients(snake_polynomial)
     if (not isinstance(elements, int) or isinstance(elements, bool)
-            or elements < 64 or elements > ACTIVATION_TILE_ELEMENTS or elements % 64):
+            or elements < 64 or elements > _activation_slot() // 2 or elements % 64):
         raise ValueError('Snake polynomial needs 64-aligned elements within one SRAM tile')
-    a, p, square = 0, 0x10000, 0x90000
+    slot = _activation_slot()
+    a, p, square = 0, slot, udc.URAM_B_BASE + slot
     sram_copy(engine, a, square, elements)
     engine.eltwise_mul_core(a, square, a, elements)
     sram_copy(engine, a, square, elements)
@@ -301,7 +305,27 @@ def _sine_polynomial_sram(engine, elements, snake_polynomial='legacy'):
         engine.eltwise_mul_core(p, square, p, elements)
 
 
-def emit_activation(engine, plan):
+ACTIVATION_STAGES = ('up', 'snake', 'down')
+
+
+def activation_tiles(plan):
+    """Row tiles per stage, in emission order: ``{stage: [rows, ...]}``.
+
+    'up' lists phase 0's tiles then phase 1's; 'snake' tiles the 2T-row
+    upsampled tensor; 'down' tiles the T output rows. Matrix-FIR stages are
+    not tiled here (they stay whole, see :func:`emit_activation`).
+    """
+    t, c = plan.rows, plan.width
+    tile_rows = min(plan.constant_rows, _activation_slot() // (2 * c))
+    if tile_rows <= 0:
+        raise ValueError('Activation channel width exceeds the SRAM tile budget')
+    base = [min(tile_rows, t - first) for first in range(0, t, tile_rows)]
+    return {'up': base + base,
+            'snake': [min(tile_rows, 2 * t - first) for first in range(0, 2 * t, tile_rows)],
+            'down': list(base)}
+
+
+def emit_activation(engine, plan, *, stage=None, select=None):
     """Keep FIR accumulators and the complete folded Snake polynomial in SRAM.
 
     Legacy FIR multiplications/additions write BF16 after each operation;
@@ -309,6 +333,11 @@ def emit_activation(engine, plan):
     Wide MAXPOOL compare/select implements finite-value clamps, avoiding the
     scalar identity-dot path. Full tensors cross DRAM only between upsample,
     Snake and downsample stages; FIR taps load directly into the tile buffer.
+
+    ``stage`` (one of ACTIVATION_STAGES) emits only that stage and
+    ``select(tile_index)`` only some of its :func:`activation_tiles` (multi-
+    engine). Each stage reads rows other tiles of the previous stage wrote, so
+    the caller fences between stages. ``None`` emits everything, as before.
     """
     t, c = plan.rows, plan.width
     _snake_coefficients(plan.snake_polynomial)
@@ -321,17 +350,29 @@ def emit_activation(engine, plan):
     elif plan.up_fir is not None or plan.down_fir is not None:
         raise ValueError('Legacy activation cannot contain matrix FIR plans')
     legacy_order = 'serial' if plan.filter_accumulation == 'matrix' else plan.filter_accumulation
-    tile_rows = min(plan.constant_rows, ACTIVATION_TILE_ELEMENTS // c)
+    tile_rows = min(plan.constant_rows, _activation_slot() // (2 * c))
     if tile_rows <= 0:
         raise ValueError('Activation channel width exceeds the SRAM tile budget')
-    # Fixed disjoint vector slots permit up to32768 BF16 elements each.
-    a, p, temporary, zeros, limit = 0, 0x10000, 0x20000, 0x30000, 0x40000
-    original, square, constant = 0x80000, 0x90000, 0xA0000
+    slot = _activation_slot()
+    a, p, temporary, zeros, limit = (i * slot for i in range(5))
+    original, square, constant = (udc.URAM_B_BASE + i * slot for i in range(3))
+
+    if stage is not None and stage not in ACTIVATION_STAGES:
+        raise ValueError('Unknown activation stage')
+    if select is not None and (stage is None or plan.filter_accumulation == 'matrix'):
+        raise ValueError('Tile selection needs one legacy-FIR activation stage')
+    counter = [-1]
+
+    def chosen():
+        counter[0] += 1
+        return select is None or select(counter[0])
 
     def filter_phase(source, destination, *, source_rows, start, stride,
                      taps, output_start=0, output_stride=1):
         taps = _ordered_filter_taps(taps, legacy_order)
         for first in range(0, t, tile_rows):
+            if not chosen():
+                continue
             count = min(tile_rows, t - first)
             elements = count * c
             for index, (tap_offset, coefficient) in enumerate(taps):
@@ -347,16 +388,19 @@ def emit_activation(engine, plan):
                 destination=destination + (output_start + first * output_stride) * c * 2,
                 total=elements * 2, chunk=c * 2, jump=output_stride * c * 2)
 
-    if plan.up_fir is not None:
-        emit_fir(engine, plan.up_fir)
-    else:
-        for phase in range(2):
-            taps = [((phase + 5 - tap) // 2, 2 * plan.up_filter[tap])
-                    for tap in range(12) if (phase + 15 - tap) % 2 == 0]
-            filter_phase(plan.source, plan.scratch, source_rows=t, start=0,
-                         stride=1, taps=taps, output_start=phase, output_stride=2)
+    if stage in (None, 'up'):
+        if plan.up_fir is not None:
+            emit_fir(engine, plan.up_fir)
+        else:
+            for phase in range(2):
+                taps = [((phase + 5 - tap) // 2, 2 * plan.up_filter[tap])
+                        for tap in range(12) if (phase + 15 - tap) % 2 == 0]
+                filter_phase(plan.source, plan.scratch, source_rows=t, start=0,
+                             stride=1, taps=taps, output_start=phase, output_stride=2)
 
     for first in range(0, 2 * t, tile_rows):
+        if stage not in (None, 'snake') or not chosen():
+            continue
         count = min(tile_rows, 2 * t - first)
         elements = count * c
         address = plan.scratch + first * c * 2
@@ -389,8 +433,9 @@ def emit_activation(engine, plan):
         engine.eltwise_add_core(p, original, a, elements)
         engine.sram_to_accelerator_memory(a, address, elements)
 
-    if plan.down_fir is not None:
-        emit_fir(engine, plan.down_fir)
-    else:
-        filter_phase(plan.scratch, plan.destination, source_rows=2 * t, start=-5,
-                     stride=2, taps=list(enumerate(plan.down_filter)))
+    if stage in (None, 'down'):
+        if plan.down_fir is not None:
+            emit_fir(engine, plan.down_fir)
+        else:
+            filter_phase(plan.scratch, plan.destination, source_rows=2 * t, start=-5,
+                         stride=2, taps=list(enumerate(plan.down_filter)))

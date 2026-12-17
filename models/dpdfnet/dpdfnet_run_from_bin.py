@@ -137,6 +137,8 @@ def main(argv=None, *, default_bin=None, expected_precision=None) -> None:
     except ValueError as exc:
         parser.error(str(exc))
     artifact_load_s = time.perf_counter() - load_started
+    clock, hw_info, detected_clock = configure_hardware_runtime(
+        device=args.device, dev=args.dev, cycle_override_ns=args.cycle)
     preprocess_started = time.perf_counter()
     input_digest = sha256(args.input)
     audio_input = None
@@ -148,8 +150,6 @@ def main(argv=None, *, default_bin=None, expected_precision=None) -> None:
     else:
         frames = _load_frames(args.input)
     preprocess_s = time.perf_counter() - preprocess_started
-    clock, hw_info, detected_clock = configure_hardware_runtime(
-        device=args.device, dev=args.dev, cycle_override_ns=args.cycle)
     compiled_width, target_source = validate_runtime_hardware(payload, hw_info.axi_data_width_bits)
     print(
         f"DPDFNet2 16 kHz FPGA neural inference, frames={frames.shape[0]}, "

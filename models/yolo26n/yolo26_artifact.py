@@ -15,6 +15,7 @@ from yolov5_common import (fold_conv_bn, gather_if8_is_profitable, quantize_conv
                            QuantizedConv)
 from yolov5_artifact import ArtifactCompileBackend, _pack_codes, _unpack_codes
 from yolov5_precompiled import compile_precompiled_hardware, validate_precompiled_hardware, _tensor_bytes
+from whole_graph_engines import engine_count
 import quant_lib
 import user_dma_core as core
 
@@ -112,7 +113,15 @@ def select_profile(payload, resolution=None):
     return result
 
 
-def compile_artifact(model, output, *, winograd=False, optimize=False):
+def artifact_engines(payload):
+    """Engines every profile was compiled for (1 = the historical bin)."""
+    counts = {engine_count(profile['hardware']) for profile in payload['profiles'].values()}
+    if len(counts) != 1:
+        raise RuntimeError('YOLO26 profiles were compiled for different engine counts')
+    return counts.pop()
+
+
+def compile_artifact(model, output, *, winograd=False, optimize=False, engines=1):
     variant = getattr(model, '_andromeda_variant', 'n')
     config, _, _ = variant_paths(variant)
     weights = {}
@@ -130,13 +139,16 @@ def compile_artifact(model, output, *, winograd=False, optimize=False):
         selected = dict(model=dict(input_shape=[3, h, w]), operations=backend.operations,
                         head_outputs=[head.key for head in heads], weights=weights)
         with contextlib.redirect_stdout(io.StringIO()):
-            hardware = compile_precompiled_hardware(selected, winograd=winograd)
+            hardware = compile_precompiled_hardware(selected, winograd=winograd, engines=engines)
         selected.pop('weights')
         selected['hardware'] = hardware
         payload['profiles'][resolution] = selected
+        multi = hardware.get('multi_engine')
         print(f'{resolution}: {len(backend.operations)} operations, '
               f'{hardware["program_size"]} program bytes, '
-              f'{len(hardware.get("winograd_layers", []))} Winograd layers', flush=True)
+              f'{len(hardware.get("winograd_layers", []))} Winograd layers'
+              + (f', {engines} engines ({multi["regions"]} sharded rounds, '
+                 f'{multi["primary_only_ops"]} primary-only ops)' if multi else ''), flush=True)
     payload['bundle_sha256'] = bundle_digest(payload)
     validate_artifact(payload)
     output = Path(output).expanduser().resolve()
@@ -181,7 +193,12 @@ def validate_artifact(payload):
     if not isinstance(payload['winograd'], bool):
         raise RuntimeError('YOLO26 convolution strategy must be boolean')
     strategy = 'optimized' if payload.get('optimized') else ('winograd' if payload['winograd'] else 'native')
-    if payload['bundle_sha256'] != config['bundle_sha256'].get(strategy):
+    # The pinned bundle digest covers the single-engine programs. A multi-engine
+    # bin has its own primary/worker programs (digest-checked per image by
+    # validate_precompiled_hardware); its weights are still checked below by
+    # the shared graph/weight validation of every profile.
+    if artifact_engines(payload) == 1 and \
+            payload['bundle_sha256'] != config['bundle_sha256'].get(strategy):
         raise RuntimeError('YOLO26 artifact differs from the canonical compiled model: ' + payload['bundle_sha256'])
     for resolution in config['resolutions']:
         selected = select_profile(payload, resolution)

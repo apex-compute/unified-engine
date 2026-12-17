@@ -55,6 +55,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))
 import user_dma_core
 from user_dma_core import DMA_DEVICE_H2C, UE_MODE, UE_FMAX_CONTEXT_SIZE, UE_VECTOR_SIZE, set_dma_device, ue_35bit_addr_shifter, INSTRUCTION_SIZE_BYTES
 from user_dma_core import UnifiedEngine
+from ue_sram import sram
 
 # --- BROAD PRINT SUPPRESSION FOR LIBRARIES ---
 import builtins
@@ -499,7 +500,7 @@ class GPT2_UnifiedEngine(UnifiedEngine):
                     read_base=self.LAYER0_OUTPUT_DRAM,
                     read_stride_bytes=self.vector_length * bpe,
                     write_specs=[(self.LAYER0_INPUT_DRAM, self.vector_length * bpe)],
-                    sram_byte_addr=0x10000,
+                    sram_byte_addr=sram(0x10000),
                     element_count=self.vector_length,
                     gpr_seq_len=self.gpr_seq_len,
                     template_seq_len=seq_len,
@@ -546,7 +547,7 @@ class GPT2_UnifiedEngine(UnifiedEngine):
                     read_stride_bytes=hd * bpe,
                     write_specs=[(k_cache_base, ahd * bpe),
                                  (self.LAYER0_FLASH_K_DRAM, ahd * bpe)],
-                    sram_byte_addr=0x10000,
+                    sram_byte_addr=sram(0x10000),
                     element_count=ahd,
                     gpr_seq_len=self.gpr_seq_len,
                     template_seq_len=seq_len,
@@ -557,7 +558,7 @@ class GPT2_UnifiedEngine(UnifiedEngine):
                     read_stride_bytes=hd * bpe,
                     write_specs=[(v_cache_base, ahd * bpe),
                                  (self.LAYER0_FLASH_V_DRAM, ahd * bpe)],
-                    sram_byte_addr=0x20000,
+                    sram_byte_addr=sram(0x20000),
                     element_count=ahd,
                     gpr_seq_len=self.gpr_seq_len,
                     template_seq_len=seq_len,
@@ -567,7 +568,7 @@ class GPT2_UnifiedEngine(UnifiedEngine):
                     read_base=self.LAYER0_Q_DRAM + kv_h * ahd * bpe,
                     read_stride_bytes=hd * bpe,
                     write_specs=[(self.LAYER0_FLASH_Q_DRAM, ahd * bpe)],
-                    sram_byte_addr=0x30000,
+                    sram_byte_addr=sram(0x30000),
                     element_count=ahd,
                     gpr_seq_len=self.gpr_seq_len,
                     template_seq_len=seq_len,
@@ -597,7 +598,7 @@ class GPT2_UnifiedEngine(UnifiedEngine):
                     read_base=self.LAYER0_FLASH_OUT_HEAD_DRAM,
                     read_stride_bytes=ahd * bpe,
                     write_specs=[(self.LAYER0_FLASH_OUTPUT_DRAM + kv_h * ahd * bpe, hd * bpe)],
-                    sram_byte_addr=0x40000,
+                    sram_byte_addr=sram(0x40000),
                     element_count=ahd,
                     gpr_seq_len=self.gpr_seq_len,
                     template_seq_len=seq_len,
@@ -687,8 +688,8 @@ class GPT2_UnifiedEngine(UnifiedEngine):
         for layer_idx in range(layer_size):
             layer_off = layer_idx * LAYER_WEIGHT_SIZE
             if layer_idx != 0:
-                self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, sram_address=0x10000, element_size=self.vector_length)
-                self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_INPUT_DRAM, element_size=self.vector_length)
+                self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, sram_address=sram(0x10000), element_size=self.vector_length)
+                self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_INPUT_DRAM, element_size=self.vector_length)
 
             # LayerNorm 1
             total_flops += self.layer_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
@@ -724,10 +725,10 @@ class GPT2_UnifiedEngine(UnifiedEngine):
 
                 # Scatter K_h (contiguous 64-dim) → KV cache at decode position
                 self.accelerator_memory_to_sram(
-                    self.LAYER0_K_DRAM + kv_h * ahd * bpe, 0x10000, ahd)
+                    self.LAYER0_K_DRAM + kv_h * ahd * bpe, sram(0x10000), ahd)
                 self.generate_instruction_add_imm(
                     self.V_CACHE_SIZE_REG, ue_35bit_addr_shifter(k_cache_base), self.TMP_REG)
-                self.sram_to_accelerator_memory(0x10000, 0, ahd, general_reg_src=self.TMP_REG)
+                self.sram_to_accelerator_memory(sram(0x10000), 0, ahd, general_reg_src=self.TMP_REG)
 
                 # Copy valid K history → FLASH_K; loop count = gpr_bucket_idx so only
                 # aligned_seq_len tokens are copied, not the full MAX_CONTEXT_SIZE.
@@ -742,10 +743,10 @@ class GPT2_UnifiedEngine(UnifiedEngine):
 
                 # Scatter V_h (contiguous 64-dim) → V cache at decode position
                 self.accelerator_memory_to_sram(
-                    self.LAYER0_V_PROJ_DRAM + kv_h * ahd * bpe, 0x20000, ahd)
+                    self.LAYER0_V_PROJ_DRAM + kv_h * ahd * bpe, sram(0x20000), ahd)
                 self.generate_instruction_add_imm(
                     self.V_CACHE_SIZE_REG, ue_35bit_addr_shifter(v_cache_base), self.TMP_REG)
-                self.sram_to_accelerator_memory(0x20000, 0, ahd, general_reg_src=self.TMP_REG)
+                self.sram_to_accelerator_memory(sram(0x20000), 0, ahd, general_reg_src=self.TMP_REG)
 
                 # Copy valid V history → FLASH_V; same dynamic size.
                 self._emit_pbi_scatter_per_token(
@@ -759,8 +760,8 @@ class GPT2_UnifiedEngine(UnifiedEngine):
 
                 # Q_h (contiguous 64-dim) → FLASH_Q base
                 self.accelerator_memory_to_sram(
-                    self.LAYER0_Q_DRAM + kv_h * ahd * bpe, 0x30000, ahd)
-                self.sram_to_accelerator_memory(0x30000, self.LAYER0_FLASH_Q_DRAM, ahd)
+                    self.LAYER0_Q_DRAM + kv_h * ahd * bpe, sram(0x30000), ahd)
+                self.sram_to_accelerator_memory(sram(0x30000), self.LAYER0_FLASH_Q_DRAM, ahd)
 
                 # Inline single-query attention for this head. batch=1 (one decode token);
                 # the 64-aligned KV length is dynamic via gpr_aligned_seq_len. FLASH_K/V hold
@@ -782,9 +783,9 @@ class GPT2_UnifiedEngine(UnifiedEngine):
 
                 # Copy per-head output to its slot in FLASH_OUTPUT_DRAM.
                 self.accelerator_memory_to_sram(
-                    self.LAYER0_FLASH_OUT_HEAD_DRAM, 0x40000, self.group_size * ahd)
+                    self.LAYER0_FLASH_OUT_HEAD_DRAM, sram(0x40000), self.group_size * ahd)
                 self.sram_to_accelerator_memory(
-                    0x40000, self.LAYER0_FLASH_OUTPUT_DRAM + kv_h * self.group_size * ahd * bpe, self.group_size * ahd)
+                    sram(0x40000), self.LAYER0_FLASH_OUTPUT_DRAM + kv_h * self.group_size * ahd * bpe, self.group_size * ahd)
 
             # Output projection with bias
             total_flops += self.matmat_mul_core(M=1, K=self.head_dim, N=self.vector_length,
@@ -792,10 +793,10 @@ class GPT2_UnifiedEngine(UnifiedEngine):
                 C_DRAM_ADDR=self.DRAM_ADDR_LAYER0_ATTN_PROJ_BIAS + layer_off, bias_mode="broadcast_N")
 
             # Residual add
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_INPUT_DRAM, sram_address=0x10000, element_size=self.vector_length)
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, sram_address=0x90000, element_size=self.vector_length)
-            self.eltwise_add_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.vector_length)
-            self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, element_size=self.vector_length)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_INPUT_DRAM, sram_address=sram(0x10000), element_size=self.vector_length)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, sram_address=sram(0x90000), element_size=self.vector_length)
+            self.eltwise_add_core(vector_A_sram_start_addr=sram(0x10000), vector_B_sram_start_addr=sram(0x90000), vector_C_sram_wb_addr=sram(0x10000), element_size=self.vector_length)
+            self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, element_size=self.vector_length)
 
             # LayerNorm 2
             total_flops += self.layer_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
@@ -814,10 +815,10 @@ class GPT2_UnifiedEngine(UnifiedEngine):
                 C_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_PROJ_BIAS + layer_off, bias_mode="broadcast_N")
 
             # Residual add
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, sram_address=0x10000, element_size=self.vector_length)
-            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_PROJ_DRAM, sram_address=0x90000, element_size=self.vector_length)
-            self.eltwise_add_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.vector_length)
-            self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, element_size=self.vector_length)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, sram_address=sram(0x10000), element_size=self.vector_length)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_PROJ_DRAM, sram_address=sram(0x90000), element_size=self.vector_length)
+            self.eltwise_add_core(vector_A_sram_start_addr=sram(0x10000), vector_B_sram_start_addr=sram(0x90000), vector_C_sram_wb_addr=sram(0x10000), element_size=self.vector_length)
+            self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, element_size=self.vector_length)
 
         if layer_size == self.LAYER_SIZE:
             # Final LayerNorm with gamma + beta

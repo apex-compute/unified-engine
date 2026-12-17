@@ -14,7 +14,7 @@
 set -euo pipefail
 
 if ! { [[ -n "${PCIE_LOCK_ALL_HOLDER:-}" ]] && kill -0 "$PCIE_LOCK_ALL_HOLDER" 2>/dev/null; }; then
-    exec python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pcie_lock.py" all -- "$0" "$@"
+    exec python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../pcie_lock.py" all -- "$0" "$@"
 fi
 
 # Setuid helper installed on the lab hosts (andromeda's rescan_xilinx.sh uses

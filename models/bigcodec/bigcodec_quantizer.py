@@ -68,6 +68,30 @@ def quantizer_scratch_bytes(frames: int) -> int:
     return _scratch_layout(frames)[1]
 
 
+# Buffers indexed by frame row; every other scratch buffer is per-frame work
+# that one engine reuses for each frame it scores.
+FRAME_ROW_BUFFERS = ("projected", "norm_work", "normalized")
+
+
+def quantizer_frame_scratch_bytes() -> int:
+    """Bytes of the per-frame work buffers (an engine's private quantizer scratch)."""
+    offsets, total = _scratch_layout(1)
+    return total - offsets["ping"]
+
+
+def private_quantizer_scratch(plan, base: int) -> dict[str, int]:
+    """``plan.scratch`` with the per-frame work buffers moved to ``base``.
+
+    Frame-row buffers stay shared: an engine only touches its own frames' rows.
+    """
+    offsets, _ = _scratch_layout(plan.frames)
+    if base % 128:
+        raise ValueError("private quantizer scratch must be 128-byte aligned")
+    return {name: (address if name in FRAME_ROW_BUFFERS
+                   else int(base) + offsets[name] - offsets["ping"])
+            for name, address in plan.scratch.items()}
+
+
 def bit_reversed_indices(count: int = CODEBOOK_SIZE) -> torch.Tensor:
     if count < 2 or count & (count - 1):
         raise ValueError("codebook size must be a power of two")
@@ -234,30 +258,37 @@ def emit_positive_mask(engine, *, source: int, destination: int, elements: int,
     # Keep every rounding boundary, but load/store each tile only once. The
     # native wide MAXPOOL comparator replaces the three identity-matrix dots.
     # identity_address remains part of the public interface for existing plans.
-    for offset in range(0, elements, 32768):
-        take = min(32768, elements - offset)
+    from bigcodec_device import vector_slot_bytes
+    tile = vector_slot_bytes(3, 32768) // 2
+    for offset in range(0, elements, tile):
+        take = min(tile, elements - offset)
         engine.accelerator_memory_to_sram(source + offset * 2, 0, take)
-        _sram_positive_mask(engine, 0, take, scratch_address=0x20000)
+        _sram_positive_mask(engine, 0, take, scratch_address=tile * 2)
         engine.sram_to_accelerator_memory(0, destination + offset * 2, take)
 
 
-def _emit_sram_tournament(engine, plan):
-    """Reduce 8192 candidates to 64 entirely in SRAM, preserving BF16 choices.
+def _tournament_bytes(count):
+    # One packed payload plus a comparison mask and two clamp temporaries.
+    return count * (2 * PAYLOAD_ROWS + 3)
 
-    The last six rounds retain the existing gather-matrix implementation for
-    sub-vector candidate counts. A/B banks and all temporary ranges are fixed
-    and disjoint; each multiply and addition still writes BF16 independently.
-    """
+
+def _emit_sram_tournament(engine, plan, scratch=None, *, count=CODEBOOK_SIZE, source=None):
+    """Compact winners in place. Each destination precedes the next unread row."""
     from bigcodec_device import sram_copy, sram_scale, sram_shift
-    current, following = 0, 0x30000
-    mask, clamp_work, inverse, work = 0x60000, 0x62000, 0x66000, 0x68000
-    mask_b, inverse_b, product_b = 0x80000, 0x82000, 0x84000
-    engine.accelerator_memory_to_sram(plan.constants['payload'], current,
-                                      (PAYLOAD_ROWS - 1) * CODEBOOK_SIZE)
-    engine.accelerator_memory_to_sram(
-        plan.scratch['ping'] + SCORE_ROW * CODEBOOK_SIZE * 2,
-        current + SCORE_ROW * CODEBOOK_SIZE * 2, CODEBOOK_SIZE)
-    count = CODEBOOK_SIZE
+    scratch = plan.scratch if scratch is None else scratch
+    source = scratch['ping'] if source is None else source
+    current = 0
+    mask = PAYLOAD_ROWS * count * 2
+    clamp_work = mask + count
+    inverse = work = clamp_work
+    mask_b, inverse_b, product_b = (udc.URAM_B_BASE + i * count for i in range(3))
+    if count == CODEBOOK_SIZE:
+        engine.accelerator_memory_to_sram(plan.constants['payload'], current,
+                                          SCORE_ROW * count)
+        engine.accelerator_memory_to_sram(source + SCORE_ROW * count * 2,
+                                          SCORE_ROW * count * 2, count)
+    else:
+        engine.accelerator_memory_to_sram(source, current, PAYLOAD_ROWS * count)
     while count > WIDTH:
         half = count // 2
         left_score = current + SCORE_ROW * count * 2
@@ -275,10 +306,9 @@ def _emit_sram_tournament(engine, plan):
             right = left + half * 2
             engine.eltwise_mul_core(left, inverse_b, product_b, half)
             engine.eltwise_mul_core(right, mask_b, work, half)
-            engine.eltwise_add_core(work, product_b, following + row * half * 2, half)
-        current, following = following, current
+            engine.eltwise_add_core(work, product_b, current + row * half * 2, half)
         count = half
-    engine.sram_to_accelerator_memory(current, plan.scratch['ping'], PAYLOAD_ROWS * WIDTH)
+    engine.sram_to_accelerator_memory(current, source, PAYLOAD_ROWS * WIDTH)
 
 
 def _emit_rsqrt(engine, source: int, destination: int, rows: int, identity: int):
@@ -293,35 +323,50 @@ def _emit_rsqrt(engine, source: int, destination: int, rows: int, identity: int)
         engine.sram_to_accelerator_memory(0, destination + row * WIDTH * 2, WIDTH)
 
 
-def emit_quantizer(engine, plan: QuantizerPlan) -> None:
-    """Append the complete quantizer; caller owns START/HALT and host transfers."""
-    c, s, frames = plan.constants, plan.scratch, plan.frames
+def emit_quantizer(engine, plan: QuantizerPlan, *, frame_range=None, scratch=None) -> None:
+    """Append the complete quantizer; caller owns START/HALT and host transfers.
+
+    Every frame is scored independently. ``frame_range=(first, stop)`` emits
+    only those frames (projection, normalization, tournament, outputs), using
+    ``scratch`` (see :func:`private_quantizer_scratch`) for the per-frame work
+    buffers, so engines with disjoint ranges need no rendezvous. ``None`` emits
+    every frame with ``plan.scratch``, exactly as before.
+    """
+    c = plan.constants
+    s = plan.scratch if scratch is None else scratch
+    first, stop = (0, plan.frames) if frame_range is None else (int(frame_range[0]), int(frame_range[1]))
+    if not 0 <= first <= stop <= plan.frames:
+        raise ValueError("quantizer frame range is outside the plan")
+    frames = stop - first
+    if frames == 0:
+        return
+    row = first * WIDTH * 2
     engine.matmat_mul_core(
-        M=frames, K=FEATURE_DIM, N=WIDTH, A_DRAM_ADDR=plan.source_address,
+        M=frames, K=FEATURE_DIM, N=WIDTH, A_DRAM_ADDR=plan.source_address + first * FEATURE_DIM * 2,
         B_DRAM_ADDR=c["in_weight"], C_DRAM_ADDR=c["in_bias"],
-        OUTPUT_DRAM_ADDR=s["projected"])
+        OUTPUT_DRAM_ADDR=s["projected"] + row)
     engine.eltwise_core_dram(
-        M=frames, N=WIDTH, dram_a=s["projected"], dram_b=s["projected"],
-        dram_out=s["norm_work"], mode=udc.UE_MODE.ELTWISE_MUL)
+        M=frames, N=WIDTH, dram_a=s["projected"] + row, dram_b=s["projected"] + row,
+        dram_out=s["norm_work"] + row, mode=udc.UE_MODE.ELTWISE_MUL)
     # sum_weight includes exactly the original eight logical coordinates:
     # duplicated coordinates, when enabled, do not double the norm. Repeating
     # the sum permits pointwise rsqrt/multiply, including the zero-input epsilon.
     engine.matmat_mul_core(
-        M=frames, K=WIDTH, N=WIDTH, A_DRAM_ADDR=s["norm_work"],
-        B_DRAM_ADDR=c["sum_weight"], OUTPUT_DRAM_ADDR=s["norm_work"],
+        M=frames, K=WIDTH, N=WIDTH, A_DRAM_ADDR=s["norm_work"] + row,
+        B_DRAM_ADDR=c["sum_weight"], OUTPUT_DRAM_ADDR=s["norm_work"] + row,
         clamp_enable=True, clamp_min=1e-24)
-    _emit_rsqrt(engine, s["norm_work"], s["norm_work"], frames, c["identity"])
+    _emit_rsqrt(engine, s["norm_work"] + row, s["norm_work"] + row, frames, c["identity"])
     engine.eltwise_core_dram(
-        M=frames, N=WIDTH, dram_a=s["projected"], dram_b=s["norm_work"],
-        dram_out=s["normalized"], mode=udc.UE_MODE.ELTWISE_MUL)
+        M=frames, N=WIDTH, dram_a=s["projected"] + row, dram_b=s["norm_work"] + row,
+        dram_out=s["normalized"] + row, mode=udc.UE_MODE.ELTWISE_MUL)
 
     def binary(left, right, out, count, mode):
         engine.eltwise_core_dram(M=1, N=count, dram_a=left, dram_b=right,
                                 dram_out=out, mode=mode)
 
-    for frame in range(frames):
+    for frame in range(first, stop):
         current, following = s["ping"], s["pong"]
-        if not plan.use_sram_tournament:
+        if not plan.use_sram_tournament or _tournament_bytes(CODEBOOK_SIZE) > udc.URAM_NEAR_FULL_SIZE:
             engine.accelerator_memcpy(c["payload"], current,
                                       (PAYLOAD_ROWS - 1) * CODEBOOK_SIZE * 2)
         score_bias = {"C_DRAM_ADDR": c["score_bias"]} if plan.center_scores else {}
@@ -332,10 +377,11 @@ def emit_quantizer(engine, plan: QuantizerPlan) -> None:
             OUTPUT_DRAM_ADDR=current + SCORE_ROW * CODEBOOK_SIZE * 2,
             **score_bias)
         count = CODEBOOK_SIZE
-        if plan.use_sram_tournament:
-            _emit_sram_tournament(engine, plan)
-            count = WIDTH
         while count > 1:
+            if (plan.use_sram_tournament and count > WIDTH
+                    and _tournament_bytes(count) <= udc.URAM_NEAR_FULL_SIZE):
+                _emit_sram_tournament(engine, plan, s, count=count, source=current)
+                count = WIDTH
             half = count // 2
             next_stride = max(WIDTH, half)
             if count <= WIDTH:

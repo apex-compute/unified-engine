@@ -15,8 +15,8 @@ from bigcodec_device import udc
 def sigmoid_pair_sram(engine, source, output, count):
     """Emit a sigmoid pair in low A SRAM, allowing source/output aliasing.
 
-    The two outputs must be disjoint. Scratch is A[0x10000:0x66000] and
-    B[0xF0000:0xF2000]. A BF16 64x64 identity must already be at B0x80000.
+    The two outputs must be disjoint. The paired workspace starts at A0x10000.
+    A BF16 64x64 identity must already be at B0x80000.
     The argument is clamped to [-8,8]. No DRAM transfers are emitted.
     """
     if type(count) is not int or count not in (64, 1536):
@@ -29,33 +29,46 @@ def sigmoid_pair_sram(engine, source, output, count):
     if abs(output[0] - output[1]) < count * 2:
         raise ValueError('Paired sigmoid high and low outputs overlap')
 
-    engine.broadcast_mul(.5, source, paired._X[0], count)
-    lstm._identity_sram(engine, paired._X[0], paired._X[0], count, 0x80000,
+    if count * 2 > lstm._arithmetic_slot_bytes() and any(
+            0 < abs(address - source) < count * 2 for address in output):
+        # Either output may straddle later input tiles. Slots 24..30 stay
+        # disjoint from the polynomial and product scratch throughout the call.
+        saved = lstm._arithmetic_slot(24)
+        engine.broadcast_mul(1., source, saved, count)
+        source = saved
+    for offset, take in lstm._arithmetic_tiles(count):
+        _sigmoid_tile(engine, source + offset, tuple(addr + offset for addr in output), take)
+
+
+def _sigmoid_tile(engine, source, output, count):
+    w = paired.workspace()
+    engine.broadcast_mul(.5, source, w.x[0], count)
+    lstm._identity_sram(engine, w.x[0], w.x[0], count, 0x80000,
                         udc.LALU_MODE.CLAMP, lower=-4., upper=4.)
-    engine.broadcast_mul(0., paired._X[0], paired._ZERO, count)
-    lstm._two_product_sram(engine, paired._X[0], paired._X[0], *paired._SQUARE, count)
-    paired._polynomial(engine, paired._NUMERATOR, paired._NUM, count)
-    paired._polynomial(engine, paired._DENOMINATOR, paired._DEN, count)
-    lstm._identity_sram(engine, paired._DEN[0], paired._INVERSE[0], count,
+    engine.broadcast_mul(0., w.x[0], w.zero, count)
+    lstm._two_product_sram(engine, w.x[0], w.x[0], *w.square, count)
+    paired._polynomial(engine, paired._NUMERATOR, w.num, count)
+    paired._polynomial(engine, paired._DENOMINATOR, w.den, count)
+    lstm._identity_sram(engine, w.den[0], w.inverse[0], count,
                         0x80000, udc.LALU_MODE.MODE_RECIP)
-    engine.broadcast_mul(0., paired._ZERO, paired._INVERSE[1], count)
-    paired._multiply_pair(engine, paired._DEN, paired._INVERSE, paired._PRODUCT, count)
-    for source_part, negative_part in zip(paired._PRODUCT, paired._NEGATIVE):
+    engine.broadcast_mul(0., w.zero, w.inverse[1], count)
+    paired._multiply_pair(engine, w.den, w.inverse, w.product, count)
+    for source_part, negative_part in zip(w.product, w.negative):
         engine.broadcast_mul(-1., source_part, negative_part, count)
-    paired._constant_pair(engine, 1., paired._COEFF, count)
-    paired._add_pair(engine, paired._COEFF, paired._NEGATIVE, paired._ERROR, count)
-    lstm._binary_a(engine, 'add', *paired._ERROR, paired._RESULT[0], count)
-    lstm._binary_a(engine, 'mul', paired._INVERSE[0], paired._RESULT[0],
-                    paired._RESULT[0], count)
-    engine.broadcast_mul(0., paired._ZERO, paired._RESULT[1], count)
-    paired._add_pair(engine, paired._INVERSE, paired._RESULT, paired._INVERSE, count)
-    paired._multiply_pair(engine, paired._NUM, paired._INVERSE, paired._PRODUCT, count)
-    paired._multiply_pair(engine, paired._PRODUCT, paired._X, paired._RESULT, count)
-    paired._constant_pair(engine, 1., paired._COEFF, count)
-    paired._add_pair(engine, paired._COEFF, paired._RESULT, paired._RESULT, count)
-    paired._constant_pair(engine, .5, paired._COEFF, count)
-    paired._multiply_pair(engine, paired._RESULT, paired._COEFF, paired._RESULT, count)
-    for source_part, destination in zip(paired._RESULT, output):
+    paired._constant_pair(engine, 1., w.coeff, count)
+    paired._add_pair(engine, w.coeff, w.negative, w.error, count)
+    lstm._binary_a(engine, 'add', *w.error, w.result[0], count)
+    lstm._binary_a(engine, 'mul', w.inverse[0], w.result[0],
+                    w.result[0], count)
+    engine.broadcast_mul(0., w.zero, w.result[1], count)
+    paired._add_pair(engine, w.inverse, w.result, w.inverse, count)
+    paired._multiply_pair(engine, w.num, w.inverse, w.product, count)
+    paired._multiply_pair(engine, w.product, w.x, w.result, count)
+    paired._constant_pair(engine, 1., w.coeff, count)
+    paired._add_pair(engine, w.coeff, w.result, w.result, count)
+    paired._constant_pair(engine, .5, w.coeff, count)
+    paired._multiply_pair(engine, w.result, w.coeff, w.result, count)
+    for source_part, destination in zip(w.result, output):
         engine.broadcast_mul(1., source_part, destination, count)
 
 
@@ -96,12 +109,19 @@ def paired_lstm_step_sram(engine, plan, projection, previous_cell, output):
     cell = (0xC000, 0xE000)
     engine.accelerator_memory_to_sram(previous_cell, cell[0], width)
     engine.accelerator_memory_to_sram(low_cell[0], cell[1], width)
-    paired._multiply_pair(engine, forget_pair, cell, paired._PRODUCT, width)
-    paired._multiply_pair(engine, input_pair, (candidate, paired._ZERO), paired._NEGATIVE, width)
-    paired._add_pair(engine, paired._PRODUCT, paired._NEGATIVE, cell, width)
+    w = paired.workspace()
+    for offset, take in lstm._arithmetic_tiles(width):
+        forget = tuple(a + offset for a in forget_pair)
+        inputs = tuple(a + offset for a in input_pair)
+        state = tuple(a + offset for a in cell)
+        paired._multiply_pair(engine, forget, state, w.product, take)
+        paired._multiply_pair(engine, inputs, (candidate + offset, w.zero), w.negative, take)
+        paired._add_pair(engine, w.product, w.negative, state, take)
     engine.sram_to_accelerator_memory(cell[0], previous_cell, width)
     engine.sram_to_accelerator_memory(cell[1], low_cell[0], width)
     lstm._lstm_tanh_sram(engine, plan, cell[0], cell[0], width)
-    paired._multiply_pair(engine, output_pair, (cell[0], paired._ZERO), paired._RESULT, width)
-    lstm._binary_a(engine, 'add', *paired._RESULT, 0, width)
+    for offset, take in lstm._arithmetic_tiles(width):
+        gate = tuple(a + offset for a in output_pair)
+        paired._multiply_pair(engine, gate, (cell[0] + offset, w.zero), w.result, take)
+        lstm._binary_a(engine, 'add', *w.result, offset, take)
     engine.sram_to_accelerator_memory(0, output, width)

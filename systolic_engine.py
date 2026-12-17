@@ -190,7 +190,6 @@ class SystolicEngine:
     def _post_timeout_dma_check(self):
         """After a matmul timeout, probe DDR0 and DDR1 via XDMA C2H to check
         whether the SmartConnect is deadlocked (both fail) or DDR0-specific."""
-        import struct as _struct
         probe_addrs = [
             (0x00100000, "DDR0 (0x00100000 via M00_AXI)"),
             (0x80000000, "DDR1 (0x80000000 via M01_AXI)"),

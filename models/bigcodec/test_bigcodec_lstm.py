@@ -12,7 +12,7 @@ import torch
 # public dispatch are independently checked in test_bigcodec_lstm_loop.py.
 from bigcodec_lstm import _emit_lstm_unrolled as emit_lstm, prepare_lstm, scratch_bytes, tanh_identity, tanh_scratch_bytes, pade_tanh, quantize_recurrent_if8, udc
 from bigcodec_lstm import _two_product_sram, _two_sum_sram, _compensated_cell_sram
-from bigcodec_lstm import _tanh_sram
+from bigcodec_lstm import _arithmetic_slot, _operand_mirror, _recurrent_tile, _tanh_sram
 
 
 class MemoryImage:
@@ -41,7 +41,7 @@ class MemoryEngine:
         self.sram = torch.zeros(0x100000 // 2, dtype=torch.bfloat16)
 
     def view(self, address, count):
-        assert address % 128 == 0 and count % 64 == 0
+        assert address % 8 == 0 and count % 4 == 0
         for start, buffer in self.regions.items():
             if buffer.dtype != torch.bfloat16:
                 continue
@@ -134,7 +134,7 @@ class MemoryEngine:
         self.view(address, count).copy_(self.sram[sram_address // 2:sram_address // 2 + count])
 
     def sram_view(self, address, count):
-        assert address >= 0 and address % 128 == 0 and count % 64 == 0
+        assert address >= 0 and address % 128 == 0 and count % 4 == 0
         assert address // 0x80000 == (address + count * 2 - 1) // 0x80000
         assert address + count * 2 <= 0x100000
         return self.sram[address // 2:address // 2 + count]
@@ -353,7 +353,7 @@ class BigCodecLSTMTest(unittest.TestCase):
             high, low = (engine.sram_view(address, count).float() for address in (0x4000, 0x6000))
             torch.testing.assert_close(high + low, left.float() * right.float(), rtol=0, atol=0)
             allowed = torch.zeros(engine.sram.numel(), dtype=torch.bool)
-            for address in (0x4000, 0x6000, *(0x50000 + n * 0x2000 for n in range(7)), 0xF0000):
+            for address in (0x4000, 0x6000, *(_arithmetic_slot(n) for n in range(32, 39)), _operand_mirror()):
                 allowed[address // 2:address // 2 + count] = True
             torch.testing.assert_close(engine.sram[~allowed], before[~allowed], rtol=0, atol=0)
 
@@ -560,15 +560,10 @@ class BigCodecLSTMTest(unittest.TestCase):
             scratch_bytes((2, 64), compensated_cell=1)
         with self.assertRaises(ValueError):
             scratch_bytes((2, 64), preserve_cell_residual=1)
-        # At4096 columns a64-row BF16 recurrent tile is one URAM row too big.
-        # Meta tensors let us validate dispatch without allocating1GiB weights.
-        module = torch.nn.LSTM(4096, 4096, num_layers=2, batch_first=True, device="meta").eval()
-        with self.assertRaisesRegex(ValueError, "SRAM recurrent projection"):
-            self.prepare(module, torch.zeros(1, 4096), compensated_cell=True)
-        with self.assertRaisesRegex(ValueError, "SRAM recurrent projection"):
-            self.prepare(module, torch.zeros(1, 4096), compensated_tanh=True)
-        with self.assertRaisesRegex(ValueError, "SRAM recurrent projection"):
-            self.prepare(module, torch.zeros(1, 4096), fused_projection=True)
+        # A 4096-wide projection fits by splitting its output into subrows.
+        tile = _recurrent_tile(4096)
+        self.assertIn(tile, (8, 16, 32))
+        self.assertLessEqual(tile * 4096 // 64, udc.ue_dot_z_rows())
         with self.assertRaisesRegex(ValueError, "fused_projection must be a bool"):
             self.prepare(self.model(64), torch.zeros(1, 64), fused_projection=1)
         _, _, plan = self.prepare(self.model(64), torch.zeros(2, 64))
@@ -603,10 +598,11 @@ class BigCodecLSTMTest(unittest.TestCase):
                 # Initial h/c reset, weight+bias tiles, hidden/projection/identity/
                 # cell reads, and cell/output writes. Gates never spill to DRAM.
                 tile = min(4 * plan.padded_width,
-                           udc.URAM_NEAR_FULL_ELEMENTS // plan.padded_width // 64 * 64)
+                           _recurrent_tile(plan.padded_width))
                 tiles = (4 * plan.padded_width + tile - 1) // tile
+                staging = tiles + 1 if tile < 64 else 0
                 self.assertEqual(len(engine.dma_calls),
-                                 2 * (4 * plan.padded_width // 64 + (6 + 2 * tiles) * sequence))
+                                 2 * (4 * plan.padded_width // 64 + (6 + 2 * tiles + staging) * sequence))
 
     def test_each_execution_resets_both_layers_state(self):
         module = self.model(64)

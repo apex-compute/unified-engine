@@ -35,23 +35,20 @@ import torch
 
 import user_dma_core
 from user_dma_core import (
-    DMA_DEVICE_H2C, DMA_DEVICE_C2H, TYPE, UE_VECTOR_SIZE, UE_ARGMAX_INDEX, UE_ARGMAX1_INDEX,
-    URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS,
-    DRAM_INSTRUCTION_ADDR, MEMCPY_TYPE, INSTRUCTION_SIZE_BYTES,
-    UnifiedEngine, ue_35bit_addr_shifter, UE_MODE,
+    DMA_DEVICE_H2C, DMA_DEVICE_C2H, TYPE, UE_VECTOR_SIZE, URAM_NEAR_FULL_ELEMENTS, DRAM_INSTRUCTION_ADDR, UnifiedEngine, UE_MODE,
 )
 from nn_lib import (
     smart_bf16_permute_core,
-    store_weight, store_quantized_weight, load_weight_cache, store_identity_matrix,
+    store_weight, store_quantized_weight, store_identity_matrix,
     eltwise_add_core_dram, eltwise_mul_core_dram, silu_core_dram,
-    rms_norm_core_dram_post_add, layer_norm_core_dram_post_add,
     strassen_if4_cells, strassen_levels, strassen_matmul_core_dram, strassen_online_sum_count,
     strassen_online_sums_core, strassen_online_tree, strassen_scratch_elements,
 )
 from pi05_attn_kernels import attention_split_hd
+import nn_lib
+from ue_sram import bank_bytes, bank_elements
 from quant_lib import (
     quantize_q4_64 as _mlc_quantize_q4_64,
-    quantize_fp4_64 as _mlc_quantize_fp4_64,
 )
 
 
@@ -2615,6 +2612,11 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
             lanes = int(override)
         if not self._prefix_mlp_lanes_ok(lanes):
             lanes = 2
+            # Reduced-depth SRAM: the down_proj K per lane must clear the live URAM
+            # cap, so take the smallest lane count that does (2 on a full bank).
+            while (not self._prefix_mlp_lanes_ok(lanes)
+                   and lanes < self.INTERMEDIATE_SIZE // 64):
+                lanes += 1
         col_split = (resolved_ne is not None and resolved_ne > 1 and lanes == resolved_ne)
         return lanes, col_split
 
@@ -2638,7 +2640,11 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
         I = self.INTERMEDIATE_SIZE
         if lanes < 2 or I // 64 < lanes:
             return False
-        return max(w for _, w in self._col_split(I, lanes)) * 16 <= URAM_NEAR_FULL_ELEMENTS
+        # The kernel's B-strip capacity: ue_dot_z_rows() rows of 64 lanes. On a full
+        # bank that is exactly URAM_NEAR_FULL_ELEMENTS; reduced-depth banks get the
+        # whole bank (K <= 8192 per 16-column strip on half).
+        cap = user_dma_core.ue_dot_z_rows() * UE_VECTOR_SIZE
+        return max(w for _, w in self._col_split(I, lanes)) * 16 <= cap
 
     def _prefix_mlp_lane_split(self, lanes):
         """[(col_offset, width)] per lane -- THE single source of lane boundaries.
@@ -2687,6 +2693,10 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
         """Strassen level for one lane matmul of rows x K -> N; 0 = the plain kernel."""
         cap = int(self.PREFIX_STRASSEN_LEVEL)
         if cap <= 0 or rows < 128 or min(K, N) < 1024 or K >= 8192:
+            return 0
+        # nn_lib's online weight sums keep three strassen_piece_elements() slots in
+        # URAM_A, sized to the live bank depth (guard only).
+        if 3 * 2 * nn_lib.strassen_piece_elements() > bank_bytes():
             return 0
         want = 1
         if (max(K, N) >= 4096 and rows >= 256
@@ -3441,7 +3451,6 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
 
     def _vis_make_scheduler(self, num_engines):
         """Build the MultiEngineScheduler and duplicate the PER_ENGINE scratch."""
-        from multi_engine_shard import MultiEngineScheduler
         bpe = 2
         S, DP = self.VIS_S, self.VIS_DP
         H, I = self.VIS_H, self.VIS_I
@@ -5938,11 +5947,17 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
         # open, or after a prior one was already cleared) for instructions
         # emitted there to ever actually execute; see its docstring/comment.
         P, D = self.AE_PREFIX_SEQ_LEN, self.HEAD_DIM
+        # One DMA pair per buffer on a full bank; chunked to the live bank when
+        # P*D does not fit a reduced-depth one.
+        seed_chunk = min(P * D, bank_elements())
+        bpe = 2  # bf16
         for layer in range(self.AE_LAYERS):
-            self.accelerator_memory_to_sram(self.prefix_k_cache_addr[layer], 0x00000, P * D)
-            self.sram_to_accelerator_memory(0x00000, self.ae_k_combined[layer], P * D)
-            self.accelerator_memory_to_sram(self.prefix_v_cache_addr[layer], 0x00000, P * D)
-            self.sram_to_accelerator_memory(0x00000, self.ae_v_combined[layer], P * D)
+            for off in range(0, P * D, seed_chunk):
+                n = min(seed_chunk, P * D - off)
+                self.accelerator_memory_to_sram(self.prefix_k_cache_addr[layer] + off * bpe, 0x00000, n)
+                self.sram_to_accelerator_memory(0x00000, self.ae_k_combined[layer] + off * bpe, n)
+                self.accelerator_memory_to_sram(self.prefix_v_cache_addr[layer] + off * bpe, 0x00000, n)
+                self.sram_to_accelerator_memory(0x00000, self.ae_v_combined[layer] + off * bpe, n)
 
         # Attention runs inline per (step, layer) via unified_attention_core_dynamic
         # inside compile_suffix_step -- no shared flash subroutine, no jump-site
@@ -7044,7 +7059,7 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
         print(f"    [raw] EXPECTED       col0 (all 10 rows): {exp_xtpad[:, 0].tolist()}")
         print(f"  action_in_proj : {_snr(fpga_in,   ref_in.squeeze(0)):7.2f}dB")
         print(f"  time_embed     : {_snr(fpga_time, time_emb):7.2f}dB")
-        print(f"  -- layer0 internals --")
+        print("  -- layer0 internals --")
         print(f"    L0 preattn_norm : {_snr(fpga_l0norm,  ref_l0norm.squeeze(0)):7.2f}dB")
         print(f"    L0 Q head0      : {_snr(fpga_l0q[0], ref_l0q[0]):7.2f}dB   (Q population)")
         print(f"    L0 Q head1      : {_snr(fpga_l0q[1], ref_l0q[1]):7.2f}dB")

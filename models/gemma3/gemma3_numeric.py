@@ -14,31 +14,26 @@ Usage:
 Same layout as gemma3_test: this file lives next to gemma3_bin/, *.json; user_dma_core one level up.
 """
 
-import json
 import math
 import os
 import sys
 import time
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
-# Ensure parent (pcie_utils) is on path so "import user_dma_core" works when run as python gemma3_example/gemma3_numeric.py
-_parent = os.path.dirname(_THIS_DIR)
+# The shared driver is two directories above this model folder.
+_parent = os.path.dirname(os.path.dirname(_THIS_DIR))
 if _parent not in sys.path:
     sys.path.insert(0, _parent)
 
-import numpy as np
 import torch
 
 import user_dma_core
-from user_dma_core import DMA_DEVICE_C2H, TYPE, set_dma_device, calculate_snr
-from read_trace import generate_trace
+from user_dma_core import UE_VECTOR_SIZE, set_dma_device, calculate_snr
 
 import gemma3_test
 from quant_lib import dequant
 from gemma3_test import (
     Gemma3_UnifiedEngine,
-    _parse_offset,
-    SCRIPT_DIR,
 )
 
 def _dequantize_int4_from_bin(
@@ -49,7 +44,7 @@ def _dequantize_int4_from_bin(
     data_sz: int,
     N: int,
     K: int,
-    block_size: int = 64,
+    block_size: int = UE_VECTOR_SIZE,
 ) -> torch.Tensor:
     """
     Dequantize a 4-bit packed weight from bin with the codec weight_bin_generate used
@@ -219,8 +214,6 @@ class Gemma3_NumericEngine(Gemma3_UnifiedEngine):
         kv_cache[layer_idx] = {"k_rope": (seq_len, head_dim), "v": (seq_len, head_dim)} for flash attention.
         """
         seq_len = len(prefill_seq)
-        q_seq_len = seq_len * self.group_size
-        aligned_seq_len = ((q_seq_len + 63) // 64) * 64
         scale_attn = 1.0 / math.sqrt(self.head_dim)
 
         # Embedding input
@@ -395,7 +388,8 @@ class Gemma3_NumericEngine(Gemma3_UnifiedEngine):
         """Load OUTPUT_NORM gamma and LM_HEAD weight (bf16) from weight_bin for torch ref."""
         wd = self.weight_defs
         block_size = self._cfg["special"]["quantization"]["block_size"]
-        # OUTPUT_NORM_WEIGHT: gamma (vector_length,)
+        # OUTPUT_NORM_WEIGHT: gamma (vector_length,), stored with the (1 + w) offset baked in
+        # like every per-layer norm (weight_bin_generate), so the reference reads it as is.
         off = wd["OUTPUT_NORM_WEIGHT"]
         sz = wd["OUTPUT_NORM_WEIGHT_SIZE"]
         gamma = user_dma_core.tensor_from_le_bytes(self.weight_bin[off : off + sz], torch.bfloat16)
@@ -635,7 +629,7 @@ class Gemma3_NumericEngine(Gemma3_UnifiedEngine):
         ]
 
         print("\n--- Torch ref vs hardware SNR check (decoder, 1 token, all tensors) ---")
-        all_pass = True        
+        all_pass = True
         for name, shape in tensor_specs:
             if name not in ref:
                 continue
@@ -661,17 +655,6 @@ class Gemma3_NumericEngine(Gemma3_UnifiedEngine):
         else:
             print("Some decoder checks failed (SNR < 19 dB).")
 
-def _clock_ns_default_for_device(device: str) -> float:
-    """Return default clock period (ns) for FPGA type — mirrors user_hw_test.py."""
-    if device == "kintex7":                       return 1000 / (1066 / 5.375)
-    if device in ("rk", "rk_256", "puzhi"):
-        return 3.0
-    if device in ("bittware", "bittware_256"):
-        return 3.3333
-    if device == "alveo":                          return 4.0
-    return 10.0
-
-
 def main():
     import argparse
     parser = argparse.ArgumentParser(description="Gemma3 layer-0 prefill: run on accelerator, verify with torch ref.")
@@ -679,21 +662,19 @@ def main():
     parser.add_argument("--prompt", type=str, default=None, help="User prompt for prefill; if not set, use config default_prefill_tokens")
     parser.add_argument("--local-weights", action="store_true", help="Require existing gemma3_bin/params.bin (skip HF regeneration)")
     parser.add_argument('--dev', type=str, default='xdma0',help='DMA device name (e.g., xdma0, xdma1). Default: xdma0')
-    parser.add_argument('--cycle', type=float, default=None, help='Clock cycle time in ns. Overrides --device default.')
+    parser.add_argument('--cycle', type=float, default=None, help='Clock cycle time in ns. Overrides the detected FPGA clock period.')
     parser.add_argument('--device', type=str, default='kintex7', help='FPGA board profile (kintex7, rk, rk_256, puzhi, bittware, bittware_256, alveo, or a supported _2eng variant).')
     args = parser.parse_args()
 
     set_dma_device(args.dev)
+    detected_clock = user_dma_core.configure_clock_from_hardware()
     gemma3_test.DMA_DEVICE_H2C = user_dma_core.DMA_DEVICE_H2C
     gemma3_test.DMA_DEVICE_C2H = user_dma_core.DMA_DEVICE_C2H
     gemma3_test.DMA_DEVICE_USER = user_dma_core.DMA_DEVICE_USER
-    board_profile = args.device.removesuffix("_2eng")
-    axi_width_bits = 512 if board_profile in ("bittware", "rk") else 256
-    os.environ["UE_AXI_DATA_WIDTH_BITS"] = str(axi_width_bits)
-    user_dma_core.UE_AXI_DATA_WIDTH_BITS = axi_width_bits
-    clock = args.cycle if args.cycle is not None else _clock_ns_default_for_device(board_profile)
+    axi_width_bits = user_dma_core.UE_AXI_DATA_WIDTH_BITS
+    clock = args.cycle if args.cycle is not None else detected_clock
     user_dma_core.CLOCK_CYCLE_TIME_NS = clock
-    user_dma_core.UE_PEAK_GFLOPS = 0.128 / clock
+    user_dma_core.UE_PEAK_GFLOPS = (2 * UE_VECTOR_SIZE / 1000) / clock
     print(f"FPGA profile: device={args.device}, clock={clock:.4f} ns, UE_AXI_DATA_WIDTH_BITS={axi_width_bits}")
     print(f"Using DMA device: {args.dev}")
     print(f"  H2C: {gemma3_test.DMA_DEVICE_H2C}")
@@ -706,30 +687,30 @@ def main():
     print(f"\n--- Compiling prefill (layer_size={args.layer_size}) ---")
     prefill_program_addr, flops_prefill = ue.compile_prefill(seq_len=len(ue.prefill_seq), layer_size=args.layer_size)
 
-    print(f"\n--- Running prefill ---")
+    print("\n--- Running prefill ---")
     timer=time.perf_counter()
     latency_prefill, _ = ue.run_prefill(prefill_program_addr, flops=flops_prefill)
     print(f"Prefill done in {(time.perf_counter() - timer):.2f} seconds.")
 
-    print(f"\n--- Torch ref check ---")
+    print("\n--- Torch ref check ---")
     kv_cache = ue.torch_ref_check_prefill(layer_size=args.layer_size)
 
     # generate_trace(ue, f"gemma3_prefill_trace.csv", clock_period_ns=args.cycle)
 
-    print(f"\n--- Compiling decoder (.bin file)---")
+    print("\n--- Compiling decoder (.bin file)---")
     timer_dec = time.perf_counter()
     decoder_bin_path, decoder_program_sizes, flops_per_token = ue.compile_decoder(layer_size=args.layer_size)
     print(f"Decoder compile done in {time.perf_counter() - timer_dec:.2f} seconds.")
     decoder_base_addr, _ = ue.load_program_instructions_from_file(decoder_bin_path)
 
-    print(f"\n--- Running decoder ---")
+    print("\n--- Running decoder ---")
     ue.MAX_CONTEXT_SIZE = len(ue.prefill_seq)
     timer=time.perf_counter()
     token_cnt_decoded, latency_hw_decoder, flop_rate_hw_decoder = ue.run_decoder(decoder_program_sizes, decoder_base_addr, token_id=ue.prefill_seq[-1], flops_per_token=flops_per_token)
     print(f"\nDecoder done in {(time.perf_counter() - timer):.2f} seconds.")
     print(f"hw decoder latency: {latency_hw_decoder / 1e6:.2f} seconds, gflops: {flop_rate_hw_decoder / (token_cnt_decoded - len(ue.prefill_seq) + 1):.2f} GFLOPS, token/s: {(token_cnt_decoded - len(ue.prefill_seq) + 1) / (time.perf_counter() - timer):.2f}, total {token_cnt_decoded} tokens")
 
-    print(f"\n--- Torch ref check decoder ---")
+    print("\n--- Torch ref check decoder ---")
     ue.torch_ref_check_decoder(layer_size=args.layer_size, kv_cache=kv_cache)
 
     print("Gemma3 numeric verification done.")

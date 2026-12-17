@@ -84,7 +84,7 @@ class RemoteArchive(io.RawIOBase):
 
 
 def extract_member(archive, info, expected_size, expected_crc):
-    if info.file_size != expected_size or info.CRC != int(expected_crc, 16):
+    if info.file_size != expected_size or int(expected_crc, 16) != info.CRC:
         raise RuntimeError(f"ZIP metadata differs from pinned member {info.filename}")
     header = read_range(archive, info.header_offset, info.header_offset + 29)
     if header[:4] != b"PK\x03\x04":

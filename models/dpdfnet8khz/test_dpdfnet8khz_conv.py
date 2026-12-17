@@ -209,13 +209,13 @@ class ConvLayoutTest(unittest.TestCase):
 
     def test_multiline_output_and_large_buffers_retain_baseline(self):
         packed = self.layout("packed", (3, 80, 5))
-        output = self.layout("output", (1, 5, 3, 80))
+        self.layout("output", (1, 5, 3, 80))
         self.compiler.conv_aux = {0: {"output": packed}}
         self.compiler._unstage_conv_output(0, self.node)
         self.assertEqual(self.compiler.fallbacks, ["unstage"])
         self.assertEqual(self.engine.dmas, [])
 
-        source = self.layout("source", (1, 64, 1, 80))
+        self.layout("source", (1, 64, 1, 80))
         self.compiler.conv_aux = {0: {
             "input": self.layout("input", (1, 80, 64)),
             "attrs": {"pads": (0, 0, 0, 0)}}}

@@ -35,7 +35,6 @@ Usage:
 """
 
 import json
-import math
 import os
 import sys
 
@@ -50,7 +49,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))
 
 import user_dma_core
-from user_dma_core import DMA_DEVICE_H2C, TYPE, UE_FMAX_CONTEXT_SIZE, UE_MODE, UE_VECTOR_SIZE, UE_ARGMAX_INDEX, SCALE_BRAM_ELEMENTS, set_dma_device, ue_35bit_addr_shifter
+from user_dma_core import DMA_DEVICE_H2C, UE_FMAX_CONTEXT_SIZE, UE_VECTOR_SIZE, UE_ARGMAX_INDEX, set_dma_device, ue_35bit_addr_shifter
 from user_dma_core import UnifiedEngine
 
 # --- BROAD PRINT SUPPRESSION FOR LIBRARIES ---
@@ -950,7 +949,14 @@ def main():
                         help='max |bias| per token (floor on -alpha*count). Default 20.')
     pen_group.add_argument('--rep-window', type=int, default=256,
                         help='count tokens over the last N (structural tokens exempt). Default 256.')
+    parser.add_argument("--engines", default="1",
+                        help="must be 1: this script replays the single-engine program image. "
+                             "Multi-engine runs compile every time: qwen3_1.7b_test.py --engines N|max")
     args = parser.parse_args()
+    if args.engines != "1":
+        sys.exit(f"ERROR: --engines {args.engines}: qwen3_1.7b_run_from_bin.py replays the single-engine "
+                 f"programs.bin only (multi-engine worker programs are never saved). "
+                 f"Run qwen3_1.7b_test.py --engines {args.engines} instead.")
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
     bin_dir = os.path.join(script_dir, "qwen3_1.7b_bin")
@@ -1030,13 +1036,20 @@ def main():
     _original_print(f"  Loaded compile meta from {os.path.relpath(meta_path, script_dir)}")
     # The released bin must carry the penalty-bias LM head; a stale bin from an older
     # build (no bias / writeback-on) would silently decode without the penalty.
+    # A multi-engine image must never be replayed here (its rendezvous rounds wait on
+    # worker programs this script does not load). _test.py writes num_engines = 1 into
+    # every image it saves and saves none above one engine; older images lack the key.
+    if inst_meta.get("num_engines", 1) != 1:
+        raise SystemExit(
+            f"Instruction bin was compiled for {inst_meta['num_engines']} engines; this script "
+            "replays single-engine images only.")
     if inst_meta.get("lm_head_sig") != "penalty_bias_argmax":
         raise SystemExit(
             f"Instruction bin lm_head_sig={inst_meta.get('lm_head_sig')!r} != 'penalty_bias_argmax'. "
             "Recompile the bin via qwen3_1.7b_test.py (it now folds the repetition penalty into "
             "the LM-head matmul bias).")
 
-    _original_print(f"\n--- Loading unified instruction bin ---")
+    _original_print("\n--- Loading unified instruction bin ---")
     timer = time.perf_counter()
     base_addr, total_size = ue.load_instructions(inst_bin_path)
     preamble_addr = ue.get_program_dram_addr()
@@ -1058,7 +1071,7 @@ def main():
     latency_prefill = time.perf_counter() - timer
     _original_print(f"  Prefill done in {latency_prefill:.2f}s")
 
-    _original_print(f"\n--- Starting decoder ---")
+    _original_print("\n--- Starting decoder ---")
     timer = time.perf_counter()
     token_cnt = ue.run_decoder(decoder_program_addr, preamble_addr,
                                token_id=prefill_seq[-1], gflops_per_token=decoder_total_flops)

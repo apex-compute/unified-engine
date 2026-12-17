@@ -12,8 +12,9 @@ import numpy as np
 import soundfile as sf
 
 from dpdfnet_audio import (
-    HOP_LENGTH, SAMPLE_RATE, attenuation_limit, fit_length, read_audio,
-    resample, synthesize_audio, vorbis_window,
+    HOP_LENGTH, SAMPLE_RATE, attenuation_limit as attenuation_limit,
+    fit_length as fit_length, read_audio, resample as resample,
+    synthesize_audio, vorbis_window as vorbis_window,
 )
 from dpdfnet_common import (
     DEFAULT_MODEL_PATH, download_model, initial_state, validate_digest,
@@ -39,7 +40,7 @@ def main() -> None:
 
     try:
         import onnxruntime as ort
-    except ImportError as exc:
+    except ImportError:
         parser.error("onnxruntime is required; install requirements.txt")
 
     model = args.model.expanduser().resolve()

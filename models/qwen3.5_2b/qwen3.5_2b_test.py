@@ -67,13 +67,13 @@ from user_dma_core import (                          # noqa: E402
     UnifiedEngine, DMA_DEVICE_H2C, DMA_DEVICE_C2H,
     UE_VECTOR_SIZE, TYPE,
     LALU_MODE, UE_MODE, URAM_SECTION, URAM_WRITE_SRC, BROADCAST_MODE,
-    MEMCPY_TYPE, URAM_START_ADDR, URAM_NEAR_FULL_ELEMENTS,
-    DRAM_ACTIVATION_ADDR,
+    MEMCPY_TYPE, URAM_START_ADDR,
     LALU_CLAMP_RELU_A, LALU_CLAMP_RELU_B,
     ue_35bit_addr_shifter, set_dma_device, INSTRUCTION_SIZE_BYTES,
 )
 from models.profile_report import (aggregate_checkpoints, annotate_execution,
                                    measurement, write_profile_markdown)
+from ue_sram import sram, bank_elements, near_full_elements, is_reduced           # noqa: E402
 
 BF16 = 2
 MODEL_PATH = "/srv/model_files/Qwen3.5-2B-ModelFiles/Qwen3.5-2B"
@@ -903,8 +903,8 @@ class Qwen3_5_2b_UnifiedEngine(UnifiedEngine):
         SA_MAT            = 0x00000   # URAM_A: S/m/etc loads
         SA_V              = 0x00400   # URAM_A: v load (step 3)
         SA_DELTA          = 0x00800   # URAM_A: δ (step 3 output / step 4 input)
-        SA_OUTER          = 0x10000   # URAM_A: legacy slot (no longer used for T=1)
-        SA_SCALAR_SCRATCH = 0x60000   # URAM_A: scalar→LALU staging
+        SA_OUTER          = sram(0x10000)   # URAM_A: legacy slot (no longer used for T=1)
+        SA_SCALAR_SCRATCH = sram(0x60000)   # URAM_A: scalar→LALU staging
         SB_AS             = 0x80000   # URAM_B: αS load for step 5
         SB_NBM            = 0x90000   # URAM_B: -β·m intermediate (step 3)
 
@@ -919,7 +919,7 @@ class Qwen3_5_2b_UnifiedEngine(UnifiedEngine):
         # Phase B/D matmul (M=16, K=128, N=2048) fills URAM_B rows 0..3967 with
         # B-chunks; SB_E0 must live above that so e_0 survives across phases
         # without needing per-phase reloads.  Row 4032 = byte 0xFE000 fits.
-        SB_E0 = 0xFE000   # URAM_B row 4032: e_0 = [1, 0, ..., 0] selector
+        SB_E0 = sram(0xFE000)   # URAM_B row 4032 (scaled on reduced banks; see reload_e0): e_0 = [1, 0, ..., 0] selector
 
         def _emit_scalar_via_dot_product(slot_dram_addr: int) -> None:
             """Extract α[h] from a 64-element slot (slot[0]=α, rest zeros)
@@ -1060,9 +1060,13 @@ class Qwen3_5_2b_UnifiedEngine(UnifiedEngine):
         # 2 × (1 DMA load + 1 DMA load + 1 eltwise + 1 DMA store) = 8 instr,
         # vs. the previous 16 × (load αS + add + store) = 48 instructions.
         def _phase_E_S_new_batched(t: int) -> None:
-            chunk_elems = (num_heads * Dk * Dv) // 2          # 131072 elts
-            chunk_bytes = chunk_elems * BPE                    # 262144 B
-            for chunk in range(2):
+            total_elems = num_heads * Dk * Dv
+            # 2 chunks of 131072 elts on full; more, smaller chunks when the
+            # live bank holds fewer elements (half/quarter depth).
+            chunk_elems = min(total_elems // 2, bank_elements())
+            assert total_elems % chunk_elems == 0
+            chunk_bytes = chunk_elems * BPE                    # 262144 B on full
+            for chunk in range(total_elems // chunk_elems):
                 off_bytes = chunk * chunk_bytes
                 self.accelerator_memory_to_sram(
                     self._outer_wide_dram + off_bytes,
@@ -1098,9 +1102,15 @@ class Qwen3_5_2b_UnifiedEngine(UnifiedEngine):
                 element_size=num_heads * Dv)
 
         # ---- Drive the five phases (one decode token per outer iteration) --
+        # On a reduced-depth bank the Phase B matmul's B strip (K=128 x 1024
+        # columns) fills all of URAM_B, so e_0 is reloaded before Phase C.
+        # Full depth leaves rows 3968+ alone (no reload; same program).
+        reload_e0 = is_reduced()
         for t in range(T):
             _phase_A_alpha_S(t)
             _phase_B_m_wide(t)
+            if reload_e0:
+                self.accelerator_memory_to_sram(self._e0_dram, SB_E0, N)
             for h in range(num_heads):
                 _phase_C_per_head(t, h)
             _phase_E_S_new_batched(t)
@@ -2417,12 +2427,13 @@ def _emit_rope_split_64(
     only positions [0:half_rot] populated (the rest are zero).
     """
     half_rot = rot_dim // 2
-    SA_X_LO   = 0x40000
-    SA_X_HI   = 0x40080
-    SA_OUT_LO  = 0x40100
-    SA_OUT_HI  = 0x40180
-    SA_TMP_A   = 0x40200
-    SA_PASS    = 0x40280
+    _sa = sram(0x40000)  # scratch base, scaled to the live bank depth
+    SA_X_LO   = _sa + 0x000
+    SA_X_HI   = _sa + 0x080
+    SA_OUT_LO  = _sa + 0x100
+    SA_OUT_HI  = _sa + 0x180
+    SA_TMP_A   = _sa + 0x200
+    SA_PASS    = _sa + 0x280
     SB_COS     = 0x80000
     SB_NEG_SIN = 0x80080
     SB_SIN_HI  = 0x80100
@@ -3082,7 +3093,7 @@ def run_causal_conv1d_4tap(ue, X_DRAM: int, W_host: torch.Tensor,
         ue.dma_write(DMA_DEVICE_H2C, waddr, _bf(wt), nbytes)
         WTILE_DRAM.append(waddr)
 
-    rows_per_chunk = max(1, URAM_NEAR_FULL_ELEMENTS // C)
+    rows_per_chunk = max(1, near_full_elements() // C)
     if rows_per_chunk > T:
         rows_per_chunk = T
 
@@ -3505,11 +3516,12 @@ def _run_full_attn_layer(ue, X_DRAM: int, layer_idx: int, T: int,
         # ================================================================
         # SRAM scratch (must not conflict with flash attention internals).
         # 0x40000-0x40400: used by _emit_rope_split_64 (reused sequentially).
-        SA_QTMP  = 0x40000  # Q de-interleave scratch           (URAM_A, reused)
-        SA_KV_K  = 0x40600  # K for GQA expand                 (URAM_A)
-        SA_KV_V  = 0x40800  # V for GQA expand                 (URAM_A)
-        SA_ATTN  = 0x40A00  # flash output row extract          (URAM_A)
-        SB_GATE  = 0x8C000  # gate scratch                      (URAM_B)
+        _sa = sram(0x40000)  # scratch base, scaled to the live bank depth
+        SA_QTMP  = _sa + 0x000  # Q de-interleave scratch           (URAM_A, reused)
+        SA_KV_K  = _sa + 0x600  # K for GQA expand                 (URAM_A)
+        SA_KV_V  = _sa + 0x800  # V for GQA expand                 (URAM_A)
+        SA_ATTN  = _sa + 0xA00  # flash output row extract          (URAM_A)
+        SB_GATE  = sram(0x8C000)  # gate scratch                    (URAM_B)
 
         rot_dim = rotary_dim  # 64
 
@@ -4309,7 +4321,7 @@ def generate(ue: Qwen3_5_2b_UnifiedEngine, tokenizer,
                       f"({tuple(vision_tokens.shape)} merged tokens).")
         else:
             if verbose:
-                print(f"  Running host-side HF vision encoder ...", end=" ", flush=True)
+                print("  Running host-side HF vision encoder ...", end=" ", flush=True)
             t_v = time.time()
             vision_tokens = _run_hf_vision_host(model_dir, hf_inputs)
             if verbose:
@@ -4338,7 +4350,7 @@ def generate(ue: Qwen3_5_2b_UnifiedEngine, tokenizer,
     # load-only path) — the decoder is read from programs.bin's decoder section.
     if not decoder_preloaded:
         if verbose:
-            print(f"  Compiling / loading decoder binary ...", end=" ", flush=True)
+            print("  Compiling / loading decoder binary ...", end=" ", flush=True)
         t_c0 = time.time()
         with _quiet():
             bin_path, _sizes, _flops_list = ue.compile_decoder()
@@ -4520,7 +4532,7 @@ def load_decoder_from_bin(ue, raw: bytes, meta: dict) -> None:
 def _run_fpga_vision_encoder_compact(ue, model_dir: str, hf_inputs, setup_only: bool = False,
                                      build_only: bool = False):
     from transformers import AutoModelForImageTextToText
-    print(f"  [vision-compact] Loading HF visual ...", end=" ", flush=True)
+    print("  [vision-compact] Loading HF visual ...", end=" ", flush=True)
     t_load = time.time()
     hf = AutoModelForImageTextToText.from_pretrained(
         model_dir, dtype=torch.bfloat16, local_files_only=True).eval()
@@ -4559,7 +4571,7 @@ def _run_fpga_vision_encoder_compact(ue, model_dir: str, hf_inputs, setup_only: 
         st[:, :half_d] = -sin_raw; st[:, half_d:HEAD_D] = sin_raw
         rope_tiled = rope_table.repeat(N_HEADS, 1, 1).flatten()       # [N_HEADS*N_P*2*HEAD_D]
 
-    print(f"  [vision-compact] Uploading weights (FP4_64) ...", end=" ", flush=True)
+    print("  [vision-compact] Uploading weights (FP4_64) ...", end=" ", flush=True)
     t_w = time.time()
     # --- Tensor DRAM: intermediates + fixed §7 flash buffers + rope table ---
     PIXEL          = ue.allocate_tensor_dram(N_P * K_PIXEL * BF16)
@@ -4858,9 +4870,10 @@ def _emit_rotary_per_row(ue, src_dram, out_dram,
                          cos_pad_dram, neg_sin_pad_dram, sin_hi_pad_dram,
                          load_cos_sin: bool):
     rot_dim, half_rot = 64, 32
-    SA_X_LO,   SA_X_HI    = 0x40000, 0x40080
-    SA_OUT_LO, SA_OUT_HI  = 0x40100, 0x40180
-    SA_TMP_A              = 0x40200
+    _sa = sram(0x40000)  # scratch base, scaled to the live bank depth
+    SA_X_LO,   SA_X_HI    = _sa + 0x000, _sa + 0x080
+    SA_OUT_LO, SA_OUT_HI  = _sa + 0x100, _sa + 0x180
+    SA_TMP_A              = _sa + 0x200
     SB_COS, SB_NEG_SIN    = 0x80000, 0x80080
     SB_SIN_HI, SB_TMP_B   = 0x80100, 0x80180
     if load_cos_sin:
@@ -4880,7 +4893,7 @@ def _emit_rotary_per_row(ue, src_dram, out_dram,
 
 def _run_fpga_vision_encoder_legacy(ue, model_dir: str, hf_inputs) -> torch.Tensor:
     from transformers import AutoModelForImageTextToText
-    print(f"  [vision-legacy] Loading HF visual ...", end=" ", flush=True)
+    print("  [vision-legacy] Loading HF visual ...", end=" ", flush=True)
     t_load = time.time()
     hf = AutoModelForImageTextToText.from_pretrained(
         model_dir, dtype=torch.bfloat16, local_files_only=True).eval()
@@ -4912,7 +4925,7 @@ def _run_fpga_vision_encoder_legacy(ue, model_dir: str, hf_inputs) -> torch.Tens
     neg_sin_pad[:, :half_rot] = -rot_sin[:, :half_rot]
     sin_hi_pad[:,  :half_rot] = rot_sin[:, half_rot:]
 
-    print(f"  [vision-legacy] Uploading weights (FP4_64) ...", end=" ", flush=True)
+    print("  [vision-legacy] Uploading weights (FP4_64) ...", end=" ", flush=True)
     t_w = time.time()
     PIXEL          = ue.allocate_tensor_dram(N_P * K_PIXEL * BF16)
     PATCH_OUT      = ue.allocate_tensor_dram(N_P * HIDDEN * BF16)
@@ -5286,7 +5299,7 @@ def main():
         with _quiet():
             hf, text_model = _load_hf_model(model_dir)
         print(f"  Loaded: {_model_info(text_model)}")
-        print(f"  Extracting + quantizing weights ...", flush=True)
+        print("  Extracting + quantizing weights ...", flush=True)
         t0 = time.time()
         linear_attn_layers = set(cfg["model"]["linear_attn_layer_indices"])
         weights = _extract_all_weights(text_model, linear_attn_layers)
@@ -5394,7 +5407,7 @@ def main():
             {"type": "image"}, {"type": "text", "text": args.prompt}]}]
         _txt  = _proc.apply_chat_template(_msgs, tokenize=False, add_generation_prompt=True)
         hf_inputs = _proc(text=[_txt], images=[_img], return_tensors="pt")
-        print(f"  Building vision encoder (first run → comprehensive bin) ...", flush=True)
+        print("  Building vision encoder (first run → comprehensive bin) ...", flush=True)
         t_v = time.time()
         with _quiet():
             _tok = run_fpga_vision_encoder(ue, model_dir, hf_inputs, build_only=not want_vision)
@@ -5419,7 +5432,7 @@ def main():
         text_for_proc = processor.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True)
         hf_inputs = processor(text=[text_for_proc], images=[image], return_tensors="pt")
-        print(f"  Loading vision encoder from unified bin ...", flush=True)
+        print("  Loading vision encoder from unified bin ...", flush=True)
         t_v = time.time()
         with _quiet():
             precomputed_vision_tokens = run_vision_from_bin(ue, _raw, _meta, model_dir, hf_inputs)
