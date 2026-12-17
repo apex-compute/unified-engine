@@ -34,6 +34,9 @@ git fetch -q --prune origin || { echo "::error::git fetch failed in $UE_DIR"; ex
 # model recompiles its program image itself.
 git reset -q --hard HEAD
 git clean -ffdxq -e models
+# A pull_request run tests GitHub's merge commit (refs/pull/N/merge), which the
+# branch fetch above does not bring in: fetch it by its id.
+git cat-file -e "${SHA}^{commit}" 2>/dev/null || git fetch -q origin "$SHA" 2>/dev/null || true
 git checkout -q --detach "$SHA" || { echo "::error::commit $SHA not in origin"; exit 1; }
 echo "[alveo_u50] unified-engine at $(git log -1 --oneline)"
 
