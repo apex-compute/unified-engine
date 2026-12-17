@@ -159,6 +159,32 @@ class SpringbokMatmulStaged(Springbok):
               + f" -> total {total / 1e9:.1f} GFLOP (matmul and attention only)")
 
 
+def make_case(onnx_path, seed=0, warm=0, device=None):
+    """One test step for the accelerator port, in engine arithmetic: `warm` steps on random frames
+    to fill the queues, then the step under test. Returns numpy arrays: the step's four inputs, the
+    state going in (in.*), the reference `outputs`, and the state coming out (out.*)."""
+    import numpy as np
+
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    model = SpringbokMatmulStaged(onnx_path, device, torch.float32)
+    rng = np.random.default_rng(seed)
+    state = model.init_state()
+    for it in range(warm + 1):
+        desire = np.zeros(8, np.float32)
+        if it == 1:
+            desire[3] = 1                                  # one lane-change pulse
+        feed = {"new_img": rng.integers(0, 256, (2, 6, 128, 256), dtype=np.uint8), "desire": desire,
+                "traffic_convention": np.array([[1, 0]], np.float32),
+                "action_t": np.array([[0.25, 0.35]], np.float32)}
+        before = state
+        outputs, state = model.step(*(torch.from_numpy(v).to(device) for v in feed.values()), state)
+    case = dict(feed)
+    case |= {f"in.{k}": v.cpu().numpy() for k, v in before.items()}
+    case |= {f"out.{k}": v.cpu().numpy() for k, v in state.items()}
+    case["outputs"] = outputs.cpu().numpy()
+    return case
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--onnx", required=True, help=f"big_driving_supercombo.onnx ({HF_URL})")

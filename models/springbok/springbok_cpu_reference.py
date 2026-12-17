@@ -226,6 +226,69 @@ class Springbok:
         return outputs, {"state_img_q": img_q, "state_desire_q": desire_q, "state_feat_q": feat_q}
 
 
+# ---- host side of the accelerator port (no weights): queues in, `outputs` vector out ------------
+COND_K = 256                  # condition row: desire window (200) | traffic (2) | action_t (2) | zeros
+
+
+def device_inputs(new_img, desire, traffic_convention, action_t, state):
+    """What the host writes to the board for one step, from the same arguments as Springbok.step.
+
+    Returns (inputs, img_q, desire_q); pass the two queues on to finish_step.
+      pix       [2048, 384]  stem patches, raw 0..255, K ordered (ky, kx, channel)
+      hist      [256, 512]   the 8 history frames x 32 tokens, oldest first
+      hist_ln   [256, 512]   the same, with exactly-zero rows (frames not seen yet) swapped for a
+                             dummy row: the device LayerNorm has no epsilon
+      keep      [288]        0 for those rows, 1 for every other row (the 32 current tokens too)
+      cond      [288, 256]   per token: its frame's desire window | traffic | action_t
+    """
+    img_q = torch.cat([state["state_img_q"][:, 1:], new_img[:, None]], 1)
+    desire_q = torch.cat([state["state_desire_q"][1:], desire.view(1, 1, 8)], 0)
+    x = img_q[:, ::STRIDE].reshape(24, 128, 256).permute(1, 2, 0).float()                     # HWC
+    pix = x.view(32, 4, 64, 4, 24).permute(0, 2, 1, 3, 4).reshape(2048, 384)
+    hist = state["state_feat_q"][::STRIDE].reshape(N_HIST - 1, N_TOK, D)[-(N_FRAMES - 1):].float()
+    hist = hist.reshape((N_FRAMES - 1) * N_TOK, D)
+    keep = torch.ones(N_FRAMES * N_TOK)
+    keep[:hist.shape[0]] = (hist != 0).any(-1).float()
+    hist_ln = hist.clone()
+    dummy = torch.ones(D)
+    dummy[1::2] = -1.0
+    hist_ln[keep[:hist.shape[0]] == 0] = dummy
+    d5 = desire_q.view(N_HIST, STRIDE, 8).amax(1).float()                                     # [33, 8]
+    idx = torch.arange(N_FRAMES)[:, None] + torch.arange(DESIRE_WIN)[None]
+    cond = torch.zeros(N_FRAMES, COND_K)
+    cond[:, :DESIRE_WIN * 8] = d5[idx].reshape(N_FRAMES, DESIRE_WIN * 8)
+    cond[:, 200:202] = traffic_convention.reshape(2).float()
+    cond[:, 202:204] = action_t.reshape(2).float()
+    inputs = {"pix": pix, "hist": hist, "hist_ln": hist_ln, "keep": keep,
+              "cond": cond.repeat_interleave(N_TOK, 0)}
+    return inputs, img_q, desire_q
+
+
+def finish_step(heads, tokens, state, img_q, desire_q):
+    """Board results -> (outputs [1, 18452] float32, next state), as Springbok.step returns them.
+    heads: {name: 1-D tensor} for every OUTPUT_SLICES entry but hidden_state and pad; tokens [32, 512]."""
+    out = {k: v.reshape(1, -1).float() for k, v in heads.items()}
+    out["hidden_state"] = tokens.reshape(1, N_TOK * D).float()
+    out["pad"] = torch.zeros(1, 2)
+    outputs = torch.cat([out[k] for k in OUTPUT_SLICES], 1)
+    assert outputs.shape[1] == OUTPUT_SLICES["pad"][1]
+    feat_q = torch.cat([state["state_feat_q"][1:], out["hidden_state"][None]], 0)
+    return outputs, {"state_img_q": img_q, "state_desire_q": desire_q, "state_feat_q": feat_q}
+
+
+def snr_db(want, got):
+    want, got = want.float().flatten(), got.float().flatten()
+    noise = (want - got).pow(2).sum()
+    if not torch.isfinite(noise):
+        return float("nan")
+    return float(10 * torch.log10(want.pow(2).sum() / noise.clamp_min(1e-30)))
+
+
+def cos_sim(want, got):
+    want, got = want.float().flatten(), got.float().flatten()
+    return float(torch.dot(want, got) / (want.norm() * got.norm()).clamp_min(1e-30))
+
+
 DTYPES = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
 
 

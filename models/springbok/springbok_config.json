@@ -1,0 +1,21 @@
+{
+  "model": "comma.ai Springbok (big_driving_supercombo), 382M params",
+  "weights_bin": "springbok_bin/springbok_weights.bin",
+  "onnx": "springbok_bin/big_driving_supercombo.onnx",
+  "dram_layout": {
+    "params_dram_base": "0x00000000",
+    "tensor_dram_base": "0x50000000",
+    "program_dram_base": "0x80000000",
+    "worker_arena_base": "0x90000000",
+    "worker_arena_stride": "0x08000000",
+    "worker_tensor_offset": "0x01000000",
+    "worker_program_offset": "0x04000000"
+  },
+  "hw_notes": [
+    "Every matmul K and N is a 64-multiple; the only padded widths are the condition input (204 -> 256) and the output heads (990 -> 1024, 905 -> 960, 144 -> 192, the small ones -> 64).",
+    "Depthwise 7x7 runs as 49 eltwise multiply-accumulates over a zero-bordered [H+6, W+6, C] buffer; the border is allocated zero and never written.",
+    "LayerNorm on the device has no epsilon: a zero-variance row is 0 * inf = NaN. The only rows that can be exactly zero are history frames not seen yet; the host swaps them for a dummy row in the LayerNorm input and the device multiplies that LayerNorm output by a 0/1 row mask before adding beta, which is what the model's epsilon gives for a zero row.",
+    "GELU is the fused x * sigmoid(1.702 x) at every site, as springbok_matmul_staged.py --gelu engine.",
+    "Host: image / desire / feature queues, the 4x4 patch cut of the stem input, the condition rows, and laying the output heads out as the ONNX `outputs` vector."
+  ]
+}
