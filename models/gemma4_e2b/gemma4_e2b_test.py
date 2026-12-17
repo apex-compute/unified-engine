@@ -27,7 +27,6 @@ sys.path.
 import gc
 import hashlib
 import json
-import math
 import os
 import sys
 
@@ -53,16 +52,14 @@ def set_model_variant(name: str, script_dir: str, title: str) -> None:
 sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))
 
 import torch
-import torch.nn.functional as F
-from transformers import AutoModelForImageTextToText, AutoTokenizer
+from transformers import AutoModelForImageTextToText
 from huggingface_hub import snapshot_download
 import time
 import user_dma_core
-from user_dma_core import DMA_DEVICE_H2C, DRAM_INSTRUCTION_ADDR, TYPE, UE_FMAX_CONTEXT_SIZE, UE_VECTOR_SIZE, UE_ARGMAX_INDEX, URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS, URAM_NEAR_FULL_SIZE, URAM_START_ADDR, URAM_SECTION, set_dma_device
+from user_dma_core import DMA_DEVICE_H2C, UE_VECTOR_SIZE, set_dma_device
 from user_dma_core import UnifiedEngine
 from user_dma_core import ue_35bit_addr_shifter
 from user_dma_core import INSTRUCTION_SIZE_BYTES
-from user_dma_core import UE_MODE
 from ue_sram import bank_rows, hw_rows
 from multi_engine_shard import (MULTICORE_WINDOW_BYTES, PRIVATE_ALIGN,
                                 MultiEngineScheduler, PrivateArena,
@@ -716,6 +713,7 @@ def weight_bin_generate(output_path: str | None = None, config_path: str | None 
     buf = bytearray(max_end)
 
     def write_at(offset: int, data: bytes) -> None:
+        nonlocal buf
         buf[offset : offset + len(data)] = data[: len(buf) - offset]
 
     # Embedding: scale by sqrt(hidden_size)
@@ -1018,11 +1016,10 @@ def _ensure_hf_model(script_dir: str, cfg: dict):
 # concrete engine below (see their module docstrings). They import nothing
 # from this module, so the 3-file split has no import cycle.
 from gemma4_e2b_vision import (Gemma4VisionMixin, VISION_QUANT_PRECISION,
-                               VISION_CANONICAL_SIZE, VISION_FIXED_NUM_PATCHES)
+                               VISION_CANONICAL_SIZE)
 from gemma4_e2b_lm import (Gemma4LMMixin, ST_ISA_BYTES_PER_CALL, strassen_lane_bytes,
                            strassen_lane_level)
-from gemma4_e2b_audio import (Gemma4AudioMixin, AUDIO_FIXED_SOFT_TOKENS,
-                              build_audio_weight_section)
+from gemma4_e2b_audio import (Gemma4AudioMixin, build_audio_weight_section)
 
 
 class Gemma4_UnifiedEngine(Gemma4LMMixin, Gemma4VisionMixin,
@@ -2380,7 +2377,7 @@ class Gemma4_UnifiedEngine(Gemma4LMMixin, Gemma4VisionMixin,
         print(f"[run] loaded LM section at 0x{base_addr:X} ({meta['prefill_program_size']/1024:.1f} + "
               f"{meta['decoder_program_size']/1024:.1f} KB); dispatch preamble @ 0x{self._preamble_addr:X}")
 
-        print(f"\n--- Starting prefill ---")
+        print("\n--- Starting prefill ---")
         print(f"--- Prompt begin ({len(self.prefill_seq)} tokens) ---")
         print(f"  [{', '.join(str(t) for t in self.prefill_seq)}]")
         try:
@@ -2388,7 +2385,7 @@ class Gemma4_UnifiedEngine(Gemma4LMMixin, Gemma4VisionMixin,
             print(f"  text: {_prompt_text!r}")
         except Exception as _e:
             print(f"  text: (decode failed: {_e})")
-        print(f"--- Prompt end ---")
+        print("--- Prompt end ---")
 
         timer = time.perf_counter()
         chunks = self.prefill_chunks(len(self.prefill_seq) - 1)
@@ -2760,7 +2757,7 @@ class Gemma4_UnifiedEngine(Gemma4LMMixin, Gemma4VisionMixin,
         lines.append("")
 
         # --- Weights ---------------------------------------------------------
-        lines.append(f"## Weights")
+        lines.append("## Weights")
         lines.append("")
         lines.append(f"- **Weight bin:** `{os.path.basename(weight_bin_path)}` — {_mb(weight_bin_size)}")
         lines.append(f"- **Total weight DRAM (quantized, on FPGA):** {total_weight_dram_mb:.1f} MB")
@@ -2796,7 +2793,7 @@ class Gemma4_UnifiedEngine(Gemma4LMMixin, Gemma4VisionMixin,
             vis_kernel = "host" if getattr(args, "vision_host", False) else self.vision_kernel
             vis_lat_us = getattr(self, "_vis_last_latency_us", None)
             vis_gflops = getattr(self, "_vis_last_gflops", None)
-            lines.append(f"## Vision")
+            lines.append("## Vision")
             lines.append("")
             lines.append(f"- **Vision kernel:** {vis_kernel}")
             lines.append(f"- **Vision tokens (soft tokens):** {getattr(self, '_vis_num_soft_tokens', 'n/a')}")
@@ -2804,12 +2801,12 @@ class Gemma4_UnifiedEngine(Gemma4LMMixin, Gemma4VisionMixin,
                 lines.append(f"- **Vision FPGA run time (HW latency):** {vis_lat_us / 1e3:.1f} ms "
                              f"({vis_lat_us:.1f} us)")
             else:
-                lines.append(f"- **Vision FPGA run time (HW latency):** n/a (host vision)")
+                lines.append("- **Vision FPGA run time (HW latency):** n/a (host vision)")
             if vis_gflops is not None:
                 lines.append(f"- **Vision reported FLOPS (issued):** {vis_gflops:.1f} GFLOPS")
                 lines.append(f"- **Vision utilization (% peak, issued):** {_util(vis_gflops)}")
             else:
-                lines.append(f"- **Vision reported FLOPS:** n/a (host vision)")
+                lines.append("- **Vision reported FLOPS:** n/a (host vision)")
             vis_model = self._model_flops_vision() if is_image else None
             if vis_model is not None and vis_lat_us:
                 vis_model_gflops = vis_model / (vis_lat_us * 1e3)
@@ -2829,7 +2826,7 @@ class Gemma4_UnifiedEngine(Gemma4LMMixin, Gemma4VisionMixin,
         pf_lat_us = getattr(self, "_prefill_latency_hw_us", None)
         pf_gflops = getattr(self, "_prefill_flop_rate_gflops", None)
         pf_e2e = getattr(self, "_prefill_e2e_s", None)
-        lines.append(f"## Prefill")
+        lines.append("## Prefill")
         lines.append("")
         lines.append(f"- **Prefill seq_len:** {pf_seq if pf_seq is not None else 'n/a'}")
         if pf_lat_us is not None:
@@ -2875,7 +2872,7 @@ class Gemma4_UnifiedEngine(Gemma4LMMixin, Gemma4VisionMixin,
         dec_e2e = getattr(self, "_decode_e2e_s", None)
         dec_flop_rate = getattr(self, "_decode_total_flop_rate", None)
         avg_gflops = (dec_flop_rate / gen_n) if (dec_flop_rate is not None and gen_n) else None
-        lines.append(f"## Decode")
+        lines.append("## Decode")
         lines.append("")
         lines.append(f"- **Decoded tokens:** {gen_n if gen_n is not None else 'n/a'} generated "
                      f"(sequence total {total_tok})")
@@ -2911,15 +2908,15 @@ class Gemma4_UnifiedEngine(Gemma4LMMixin, Gemma4VisionMixin,
         except Exception:
             prompt_text = "(decode failed)"
         decoded_text = getattr(self, "_decoded_text", None) or "(none)"
-        lines.append(f"## Prompt & output")
+        lines.append("## Prompt & output")
         lines.append("")
-        lines.append(f"### Full prefill prompt")
+        lines.append("### Full prefill prompt")
         lines.append("")
         lines.append("```")
         lines.append(prompt_text)
         lines.append("```")
         lines.append("")
-        lines.append(f"### Decoded text")
+        lines.append("### Decoded text")
         lines.append("")
         lines.append("```")
         lines.append(decoded_text)
@@ -3993,7 +3990,7 @@ def main():
         print(f"[Mode] LM -- prompt: {args.prompt!r}")
         ue.set_prefill_seq(args.prompt)
     else:
-        print(f"[Mode] LM -- default prompt")
+        print("[Mode] LM -- default prompt")
         ue.set_prefill_seq()
     # What went in, for the TEST_RESULT "input" key (the encoders' setters record the
     # prompt they actually used; this covers the plain-LM prompt and the media paths).
@@ -4006,7 +4003,7 @@ def main():
     # breakdown instead of the normal generation run.
     if args.profile:
         ue.profile_context_len = args.profile_context
-        print(f"\n--- Compiling profile bin (per-phase checkpoints) ---")
+        print("\n--- Compiling profile bin (per-phase checkpoints) ---")
         timer = time.perf_counter()
         ue.compile_gemma4(profile=True)
         print(f"Profile compile done in {time.perf_counter() - timer:.2f} seconds")
@@ -4022,7 +4019,7 @@ def main():
 
     # gemma3-style workflow: compile (decoder + real-seq_len prefill) then run
     # (prefill + decode). See Gemma4_UnifiedEngine.compile_gemma4 / run_gemma4.
-    print(f"\n--- Compiling ---")
+    print("\n--- Compiling ---")
     timer = time.perf_counter()
     ue.compile_gemma4()
     ue.prepare_prefill_chunks()

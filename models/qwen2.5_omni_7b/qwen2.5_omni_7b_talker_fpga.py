@@ -199,7 +199,7 @@ class TalkerWeights:
                   f"{self._staged_bytes / 2**20:.1f} MiB (IF4 matrices, bf16 norms "
                   f"and biases) in {time.perf_counter() - t0:.1f}s"
                   + ("" if region is None else " from params.bin")
-                  + (f"; private usage: " + ", ".join(
+                  + ("; private usage: " + ", ".join(
                       f"{x / 2**20:.1f} MiB" for x in self.scheduler.private_usage())
                      if self.scheduler is not None else ""))
         return self
@@ -416,7 +416,6 @@ class TalkerRunner:
         SCORES, but V^T is built from every row, and 0 * NaN is NaN, so an
         unzeroed cache poisons the output even at positions the mask excludes.
         """
-        import numpy as np
         for base in (self.K_CACHE, self.V_CACHE):
             n = layers * self.max_ctx * self.KV_SIZE
             self.ue.dma_write(DMA_DEVICE_H2C, base, bytes(n * 2), n * 2)

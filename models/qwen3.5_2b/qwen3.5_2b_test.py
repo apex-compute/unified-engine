@@ -68,7 +68,6 @@ from user_dma_core import (                          # noqa: E402
     UE_VECTOR_SIZE, TYPE,
     LALU_MODE, UE_MODE, URAM_SECTION, URAM_WRITE_SRC, BROADCAST_MODE,
     MEMCPY_TYPE, URAM_START_ADDR,
-    DRAM_ACTIVATION_ADDR,
     LALU_CLAMP_RELU_A, LALU_CLAMP_RELU_B,
     ue_35bit_addr_shifter, set_dma_device, INSTRUCTION_SIZE_BYTES,
 )
@@ -4322,7 +4321,7 @@ def generate(ue: Qwen3_5_2b_UnifiedEngine, tokenizer,
                       f"({tuple(vision_tokens.shape)} merged tokens).")
         else:
             if verbose:
-                print(f"  Running host-side HF vision encoder ...", end=" ", flush=True)
+                print("  Running host-side HF vision encoder ...", end=" ", flush=True)
             t_v = time.time()
             vision_tokens = _run_hf_vision_host(model_dir, hf_inputs)
             if verbose:
@@ -4351,7 +4350,7 @@ def generate(ue: Qwen3_5_2b_UnifiedEngine, tokenizer,
     # load-only path) — the decoder is read from programs.bin's decoder section.
     if not decoder_preloaded:
         if verbose:
-            print(f"  Compiling / loading decoder binary ...", end=" ", flush=True)
+            print("  Compiling / loading decoder binary ...", end=" ", flush=True)
         t_c0 = time.time()
         with _quiet():
             bin_path, _sizes, _flops_list = ue.compile_decoder()
@@ -4533,7 +4532,7 @@ def load_decoder_from_bin(ue, raw: bytes, meta: dict) -> None:
 def _run_fpga_vision_encoder_compact(ue, model_dir: str, hf_inputs, setup_only: bool = False,
                                      build_only: bool = False):
     from transformers import AutoModelForImageTextToText
-    print(f"  [vision-compact] Loading HF visual ...", end=" ", flush=True)
+    print("  [vision-compact] Loading HF visual ...", end=" ", flush=True)
     t_load = time.time()
     hf = AutoModelForImageTextToText.from_pretrained(
         model_dir, dtype=torch.bfloat16, local_files_only=True).eval()
@@ -4572,7 +4571,7 @@ def _run_fpga_vision_encoder_compact(ue, model_dir: str, hf_inputs, setup_only: 
         st[:, :half_d] = -sin_raw; st[:, half_d:HEAD_D] = sin_raw
         rope_tiled = rope_table.repeat(N_HEADS, 1, 1).flatten()       # [N_HEADS*N_P*2*HEAD_D]
 
-    print(f"  [vision-compact] Uploading weights (FP4_64) ...", end=" ", flush=True)
+    print("  [vision-compact] Uploading weights (FP4_64) ...", end=" ", flush=True)
     t_w = time.time()
     # --- Tensor DRAM: intermediates + fixed §7 flash buffers + rope table ---
     PIXEL          = ue.allocate_tensor_dram(N_P * K_PIXEL * BF16)
@@ -4894,7 +4893,7 @@ def _emit_rotary_per_row(ue, src_dram, out_dram,
 
 def _run_fpga_vision_encoder_legacy(ue, model_dir: str, hf_inputs) -> torch.Tensor:
     from transformers import AutoModelForImageTextToText
-    print(f"  [vision-legacy] Loading HF visual ...", end=" ", flush=True)
+    print("  [vision-legacy] Loading HF visual ...", end=" ", flush=True)
     t_load = time.time()
     hf = AutoModelForImageTextToText.from_pretrained(
         model_dir, dtype=torch.bfloat16, local_files_only=True).eval()
@@ -4926,7 +4925,7 @@ def _run_fpga_vision_encoder_legacy(ue, model_dir: str, hf_inputs) -> torch.Tens
     neg_sin_pad[:, :half_rot] = -rot_sin[:, :half_rot]
     sin_hi_pad[:,  :half_rot] = rot_sin[:, half_rot:]
 
-    print(f"  [vision-legacy] Uploading weights (FP4_64) ...", end=" ", flush=True)
+    print("  [vision-legacy] Uploading weights (FP4_64) ...", end=" ", flush=True)
     t_w = time.time()
     PIXEL          = ue.allocate_tensor_dram(N_P * K_PIXEL * BF16)
     PATCH_OUT      = ue.allocate_tensor_dram(N_P * HIDDEN * BF16)
@@ -5300,7 +5299,7 @@ def main():
         with _quiet():
             hf, text_model = _load_hf_model(model_dir)
         print(f"  Loaded: {_model_info(text_model)}")
-        print(f"  Extracting + quantizing weights ...", flush=True)
+        print("  Extracting + quantizing weights ...", flush=True)
         t0 = time.time()
         linear_attn_layers = set(cfg["model"]["linear_attn_layer_indices"])
         weights = _extract_all_weights(text_model, linear_attn_layers)
@@ -5408,7 +5407,7 @@ def main():
             {"type": "image"}, {"type": "text", "text": args.prompt}]}]
         _txt  = _proc.apply_chat_template(_msgs, tokenize=False, add_generation_prompt=True)
         hf_inputs = _proc(text=[_txt], images=[_img], return_tensors="pt")
-        print(f"  Building vision encoder (first run → comprehensive bin) ...", flush=True)
+        print("  Building vision encoder (first run → comprehensive bin) ...", flush=True)
         t_v = time.time()
         with _quiet():
             _tok = run_fpga_vision_encoder(ue, model_dir, hf_inputs, build_only=not want_vision)
@@ -5433,7 +5432,7 @@ def main():
         text_for_proc = processor.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True)
         hf_inputs = processor(text=[text_for_proc], images=[image], return_tensors="pt")
-        print(f"  Loading vision encoder from unified bin ...", flush=True)
+        print("  Loading vision encoder from unified bin ...", flush=True)
         t_v = time.time()
         with _quiet():
             precomputed_vision_tokens = run_vision_from_bin(ue, _raw, _meta, model_dir, hf_inputs)

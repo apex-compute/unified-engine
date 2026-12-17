@@ -52,7 +52,7 @@ def main(path_a: str, path_b: str) -> int:
     print("count     = still emitting a different number of instructions")
 
     if rows:
-        print(f"\nfirst differing programs:")
+        print("\nfirst differing programs:")
         for idx, sec, why in rows[:15]:
             print(f"  #{idx:<4} {sec:<28} {why}")
         if len(rows) > 15:

@@ -2504,7 +2504,7 @@ def main():
     else:
         print("Pure greedy (on-FPGA penalty disabled).")
 
-    print(f"\n--- Compiling unified instruction bin (1 prefill + 1 decoder, dynamic PBI) ---")
+    print("\n--- Compiling unified instruction bin (1 prefill + 1 decoder, dynamic PBI) ---")
     timer = time.perf_counter()
     inst_meta = ue.compile_instructions(profile=args.profile, run_from_bin=args.run_from_bin)
     print(f"  compile_instructions done in {time.perf_counter() - timer:.2f}s")
@@ -2597,7 +2597,7 @@ def main():
     latency_prefill = time.perf_counter() - timer
     print(f"Prefill execute done in {latency_prefill:.2f} seconds, start decoding...\n")
 
-    print(f"\n--- Starting decoder ---")
+    print("\n--- Starting decoder ---")
     timer = time.perf_counter()
     token_cnt_decoded = ue.run_decoder(decoder_program_addr, preamble_addr,
                                        token_id=prefill_seq[-1],

@@ -44,7 +44,7 @@ os.environ["A2E_CONFIG"] = str(_HERE / "apex_alpamini_config.json")     # before
 
 import edge_inputs  # noqa: E402  (raw frames -> packed tensors; no NVIDIA package)
 from alpamayo2_edge_cpu_reference import (  # noqa: E402
-    LM, PROJ, STAT_KEYS, VIS, Alpamayo2EdgeRef, KVCache, cos_sim, layer_norm, resolve_model_dir, snr_db,
+    LM, PROJ, STAT_KEYS, VIS, Alpamayo2EdgeRef, KVCache, layer_norm, resolve_model_dir,
 )
 from alpamini_cpu_reference import AM, CFG, LORA_OPS, NUM_SLOTS, AlpaminiRef, thin_prompt  # noqa: E402
 

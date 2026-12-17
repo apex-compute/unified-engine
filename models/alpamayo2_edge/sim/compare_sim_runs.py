@@ -157,7 +157,7 @@ def main(a, b):
         first = lambda k: next((round(ts[i], 1) for i, x in enumerate(v[k]) if x and x > 0), None)
         print(f"  {name}: collision {first('collision_any')} s, off-road {first('offroad')} s, wrong lane {first('wrong_lane')} s, "
               f"max off logged path {max(v['dist_to_gt_trajectory']):.2f} m, travelled {v['dist_traveled_m'][-1]:.1f} m")
-        print(f"     off logged path: " + " ".join(f"{x:4.1f}" for x in v["dist_to_gt_trajectory"][::4]))
+        print("     off logged path: " + " ".join(f"{x:4.1f}" for x in v["dist_to_gt_trajectory"][::4]))
 
 
 if __name__ == "__main__":

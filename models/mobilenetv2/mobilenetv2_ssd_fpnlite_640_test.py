@@ -33,7 +33,6 @@ Usage:
 
 import builtins
 import json
-import math
 import os
 import struct
 import sys
@@ -71,7 +70,6 @@ sys.path.insert(0, SCRIPT_DIR)
 from mbv2_multi_engine import RowShardMixin, resolve_engines
 from user_dma_core import (
     DMA_DEVICE_H2C, DMA_DEVICE_C2H, DRAM_INSTRUCTION_ADDR,
-    URAM_NEAR_FULL_ELEMENTS,
     set_dma_device, UnifiedEngine,
 )
 
@@ -287,7 +285,6 @@ class InvertedResidual(nn.Module):
 
 def dram_zero_fill(ue: UnifiedEngine, DRAM_ADDR: int, num_elements: int) -> None:
     """Fill a DRAM region with zeros using SRAM as staging buffer."""
-    from user_dma_core import URAM_SECTION, URAM_START_ADDR
     chunk_elems = min(ue_sram.near_full_elements(), num_elements)
     zeros = torch.zeros(chunk_elems, dtype=torch.bfloat16)
     zeros_dram = ue.get_params_dram_addr()

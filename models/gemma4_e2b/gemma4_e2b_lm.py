@@ -8,10 +8,7 @@ lives in gemma4_e2b_test.py and calls these through self. Shared plumbing
 resolves through the concrete class, so this module imports nothing from
 gemma4_e2b_test (keeps the 3-file split import-cycle free).
 """
-import builtins
-import gc
 import json
-import math
 import os
 import sys
 import time
@@ -21,17 +18,13 @@ if os.path.dirname(os.path.dirname(_SD)) not in sys.path:
     sys.path.insert(0, os.path.dirname(os.path.dirname(_SD)))
 
 import torch
-import torch.nn.functional as F
 import multi_engine_shard as mes
 import user_dma_core
 from models.program_heartbeat import program_heartbeat
 import nn_lib
 from ue_sram import bank_bytes, bank_elements
 from user_dma_core import (
-    DMA_DEVICE_H2C, DRAM_INSTRUCTION_ADDR, TYPE, UE_FMAX_CONTEXT_SIZE,
-    UE_VECTOR_SIZE, UE_ARGMAX_INDEX, URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS,
-    URAM_NEAR_FULL_SIZE, URAM_START_ADDR, URAM_SECTION, set_dma_device,
-    ue_35bit_addr_shifter, INSTRUCTION_SIZE_BYTES, UE_MODE)
+    DMA_DEVICE_H2C, TYPE, UE_VECTOR_SIZE, ue_35bit_addr_shifter, INSTRUCTION_SIZE_BYTES, UE_MODE)
 from nn_lib import (strassen_if4_slab_cells, strassen_levels, strassen_matmul_core_dram,
                     strassen_online_items, strassen_online_sum_count, strassen_online_sums_core,
                     strassen_online_tree, strassen_scratch_elements)
@@ -970,7 +963,7 @@ class Gemma4LMMixin:
             _cursor += (self.weight_defs[sz_key] + 127) & ~127
         LAYER_BLOCK_BYTES = max(_cursor, 128)
 
-        print(f"\n--- Loading weights to DRAM ---")
+        print("\n--- Loading weights to DRAM ---")
         if _skip_shared_regions:
             print(f"    layer block compacted {LAYER_WEIGHT_SIZE / 2**20:.2f} -> "
                   f"{LAYER_BLOCK_BYTES / 2**20:.2f} MiB (projections staged privately); "
@@ -2534,16 +2527,16 @@ class Gemma4LMMixin:
             # and are masked out of every real row's attention.
             embedding_tensor = torch.cat(
                 [embedding_tensor, self.get_embedding_for_tokens((0,) * pad).to(embedding_tensor.dtype)], 0)
-        print(f"[Prefill] uploading embeddings to FPGA DRAM...", flush=True)
+        print("[Prefill] uploading embeddings to FPGA DRAM...", flush=True)
         self.dma_to_accelerator_memory(self.LAYER0_INPUT_DRAM, embedding_tensor)
 
         # Host performs only the runtime token-indexed lookup. Projection,
         # normalization, add and scaling run on FPGA.
-        print(f"[Prefill] [host] looking up per-layer embedding rows...", flush=True)
+        print("[Prefill] [host] looking up per-layer embedding rows...", flush=True)
         per_layer_embed = self._lookup_per_layer_embeddings(
             tuple(prefill_seq) + (0,) * pad,
             mm_types=(list(mm_chunk) + [0] * pad) if mm_chunk is not None else None)
-        print(f"[Prefill] uploading per-layer embedding rows to FPGA DRAM...", flush=True)
+        print("[Prefill] uploading per-layer embedding rows to FPGA DRAM...", flush=True)
         self.dma_to_accelerator_memory(
             self.PER_LAYER_EMBED_DRAM,
             per_layer_embed)

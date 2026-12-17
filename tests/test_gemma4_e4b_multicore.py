@@ -10,7 +10,6 @@ import builtins
 from contextlib import ExitStack
 import importlib.util
 from pathlib import Path
-import sys
 import unittest
 from unittest.mock import patch
 

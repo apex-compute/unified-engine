@@ -52,7 +52,6 @@ import sys
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -69,14 +68,13 @@ builtins.print = quiet_print
 
 import user_dma_core
 from user_dma_core import (
-    DMA_DEVICE_H2C, DMA_DEVICE_C2H, DRAM_INSTRUCTION_ADDR, TYPE, UE_VECTOR_SIZE,
-    URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS, UnifiedEngine, set_dma_device,
-    UE_MODE, BROADCAST_MODE, LALU_MODE, MEMCPY_TYPE, URAM_SECTION, UE_ARGMAX_INDEX,
-    ue_35bit_addr_shifter, calculate_snr
+    DMA_DEVICE_H2C, DMA_DEVICE_C2H, UE_VECTOR_SIZE,
+    URAM_NEAR_FULL_ELEMENTS, UnifiedEngine, set_dma_device,
+    UE_MODE, BROADCAST_MODE, UE_ARGMAX_INDEX, LALU_MODE,
+    ue_35bit_addr_shifter
 )
 from nn_lib import (
-    batch_norm_core_dram, tanh_core_dram, silu_core_dram, glu_core_dram,
-    half_step_residual_core_dram, rel_shift_core_dram, chunked_transpose_core_dram,
+    batch_norm_core_dram, tanh_core_dram, silu_core_dram, half_step_residual_core_dram, rel_shift_core_dram, chunked_transpose_core_dram,
     smart_bf16_permute_core,
 )
 from multi_engine_shard import MultiEngineScheduler
@@ -152,8 +150,7 @@ def allocate_identity(ue: UnifiedEngine, N: int):
 def bf16_smart_permute_core(ue, dims, permute_indices, input_dram_addr, output_dram_addr,
                              params_dram_addr, temp_dram_start):
     """Permute via DMA gather + batched transpose decomposition."""
-    from user_dma_core import (UE_VECTOR_SIZE, UE_MODE, URAM_FULL_ELEMENTS,
-                               URAM_NEAR_FULL_ELEMENTS, URAM_HALF_ELEMENTS,
+    from user_dma_core import (UE_VECTOR_SIZE, UE_MODE, URAM_NEAR_FULL_ELEMENTS, URAM_HALF_ELEMENTS,
                                URAM_SECTION, URAM_WRITE_SRC, URAM_START_ADDR, LALU_MODE)
     n = len(dims) - 1
     bpe = 2
@@ -678,9 +675,9 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
                     member.name = "tokenizer.model"
                     tar.extract(member, model_dir)
         if not os.path.exists(WEIGHTS_PATH):
-            sys.exit(f"Failed to extract model_weights.ckpt")
+            sys.exit("Failed to extract model_weights.ckpt")
         if not os.path.exists(TOKENIZER_PATH):
-            sys.exit(f"Failed to extract tokenizer.model")
+            sys.exit("Failed to extract tokenizer.model")
         print("  Download complete.")
     def weight_init(self):
         """Load checkpoint, stage all weights to DRAM."""
@@ -859,7 +856,7 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
             z = torch.zeros(chunk_elems, dtype=torch.bfloat16)
             self.dma_to_accelerator_memory(self._tensor_dram_base + offset * 2, z)
             offset += chunk_elems
-        print(f"  Tensor DRAM zeroed.")
+        print("  Tensor DRAM zeroed.")
 
         bpe = self.bytes_per_element
         D, FF, H = self.d_model, self.ff_dim, self.pred_hidden
@@ -2983,7 +2980,7 @@ def main():
     total = t_dec_done - t_start
 
     _original_print(f"\n  >>> {hw_text}")
-    _original_print(f"\n  Timing:")
+    _original_print("\n  Timing:")
     _original_print(f"    Subsampling:         {t_sub_done - t_start:.3f}s")
     _original_print(f"    Encoder (24 layers): {t_enc_done - t_sub_done:.3f}s")
     _original_print(f"    Decoder:             {t_dec_done - t_enc_done:.3f}s")

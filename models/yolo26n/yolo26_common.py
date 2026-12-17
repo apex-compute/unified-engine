@@ -19,7 +19,7 @@ for path in (ROOT, HERE.parent / 'yolov5s'):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from yolov5_common import TorchBackend, Detection, ensure_checkpoint, sha256_file, _class_names
+from yolov5_common import TorchBackend, Detection, sha256_file
 from yolov5_artifact import TensorSpec
 
 def variant_paths(variant='n'):

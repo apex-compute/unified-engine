@@ -20,16 +20,13 @@ Usage:
 import argparse
 import asyncio
 import json
-import math
 import os
-import struct
 import sys
 import threading
 import time
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))
@@ -38,17 +35,14 @@ import builtins
 _original_print = builtins.print
 builtins.print = lambda *a, **k: None  # suppress all prints (user_dma_core, etc.)
 
-import user_dma_core
 from user_dma_core import (
-    DMA_DEVICE_H2C, DMA_DEVICE_C2H, UnifiedEngine, set_dma_device,
-    UE_ARGMAX_INDEX,
+    set_dma_device,
 )
 
 # Re-use helpers from parakeet_test
 from parakeet_test import (
     Parakeet_UnifiedEngine, load_config, pad_to_multiple, conv2d_outsize,
     compute_mel_spectrogram, read_dram, resolve_engines,
-    PARAKEET_PARAMS_BASE, PARAKEET_TENSOR_BASE, PARAKEET_PROGRAM_BASE,
     WEIGHTS_PATH, TOKENIZER_PATH,
 )
 

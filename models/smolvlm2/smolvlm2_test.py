@@ -23,8 +23,7 @@ from huggingface_hub import snapshot_download
 
 import user_dma_core
 from user_dma_core import (
-    DMA_DEVICE_H2C, DMA_DEVICE_C2H, TYPE, UE_VECTOR_SIZE,
-    URAM_NEAR_FULL_ELEMENTS,
+    DMA_DEVICE_H2C, DMA_DEVICE_C2H, UE_VECTOR_SIZE,
     DRAM_INSTRUCTION_ADDR,
     UnifiedEngine, set_dma_device, ue_35bit_addr_shifter, UE_MODE,
 )
@@ -918,7 +917,6 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
         consume the actual runtime row count in ``gpr_M_reg``. §7 shared flash + the strided-DMA
         fused head transpose are kept as-is.
         """
-        from user_dma_core import TYPE
         S, H, D, N_HEADS, I = 1024, 768, 64, 12, 3072
         bpe = 2
 
@@ -1190,7 +1188,6 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
         emitting an instruction. It is still not the default path -- compile_encoder
         is -- but that property is what makes the two comparable.
         """
-        from user_dma_core import TYPE
         S, H, D, N_HEADS, I = 1024, 768, 64, 12, 3072
         bpe = 2
         ne = int(self.NUM_ENGINES)
@@ -3018,7 +3015,9 @@ def main():
     # ONE unified instruction bin (encoder + decoder + prefill). compile_all() builds it on
     # every run, and loads it (cache key = layout signature) only with --run-from-bin.
     use_bin = bool(args.run_from_bin)
-    import threading, io, contextlib
+    import threading
+    import io
+    import contextlib
     _real_out = sys.stdout  # spinner writes here even while stdout is redirected
     stop_compile = threading.Event()
     def _compile_progress():
@@ -3099,7 +3098,7 @@ def main():
     ue.greedy_until = _greedy_until
     max_new = args.max_decode_tokens if args.max_decode_tokens is not None else args.max_seq - seq_len
     _original_print(f"\nPrompt:   {args.prompt}")
-    _original_print(f"Response: ", end="", flush=True)   # the generated answer streams right after this
+    _original_print("Response: ", end="", flush=True)   # the generated answer streams right after this
     decode_timer = time.perf_counter()
     hw_tokens = ue.run_decoder(hw_token, max_new_tokens=max_new)
     decode_time = time.perf_counter() - decode_timer

@@ -10,7 +10,6 @@ Usage:
 """
 
 import argparse
-import math
 import os
 import sys
 
@@ -21,7 +20,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import user_dma_core
 from user_dma_core import (
     DMA_DEVICE_H2C,
-    DMA_DEVICE_C2H,
     set_dma_device,
     UnifiedEngine,
 )
@@ -50,6 +48,8 @@ def dram_random_fill(ue: UnifiedEngine, chunk_elements: int = 32 * 1024 * 1024,
         if user_dma_core.AVAILABLE_DRAM_SIZE_GB is None:
             user_dma_core.configure_clock_from_hardware()
         dram_end = int(user_dma_core.AVAILABLE_DRAM_SIZE_GB) * 1024 ** 3
+    if chunk_elements <= 0:
+        raise ValueError("chunk_elements must be positive")
     if dram_end <= DRAM_BASE:
         raise ValueError(f"invalid DRAM end address 0x{dram_end:X}")
     dram_total_bytes = dram_end - DRAM_BASE
@@ -99,6 +99,8 @@ def main():
     parser.add_argument("--chunk-mb", type=int, default=64,
                         help="DMA chunk size in MB (default: 64)")
     args = parser.parse_args()
+    if args.chunk_mb <= 0:
+        parser.error("--chunk-mb must be positive")
 
     set_dma_device(args.dev)
     user_dma_core.configure_clock_from_hardware()

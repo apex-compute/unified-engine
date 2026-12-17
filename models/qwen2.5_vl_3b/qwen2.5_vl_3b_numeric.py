@@ -62,7 +62,6 @@ sys.path.insert(0, SCRIPT_DIR)
 sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))
 
 import torch
-import torch.nn as nn
 
 import user_dma_core
 from user_dma_core import calculate_snr
@@ -373,11 +372,11 @@ def _run_lm_check(ue, args):
 
     print("  building IF4 hostsim ...")
     sim = build_lm_hostsim(ue, tokens, num_layers=layers)
-    print(f"\n=== FPGA vs HOSTSIM (both IF4 -- low SNR here is emission, not quant) ===")
+    print("\n=== FPGA vs HOSTSIM (both IF4 -- low SNR here is emission, not quant) ===")
     report(f"hidden after {layers} layer(s)", sim, got)
     if not args.skip_hf:
         ref = build_lm_hf_reference(ue, tokens, num_layers=layers)
-        print(f"\n=== vs HF (adds IF4 loss) ===")
+        print("\n=== vs HF (adds IF4 loss) ===")
         report("HOSTSIM vs HF", ref, sim)
         report("FPGA vs HF", ref, got)
     print(f"\n--- Cleaning DRAM ({user_dma_core.AVAILABLE_DRAM_SIZE_GB} GiB) ---")
@@ -495,15 +494,15 @@ def main():
 
     if fpga_encoder_out is not None and "if4" in sims:
         sim_enc, sim_mrg = sims["if4"]
-        print(f"\n=== FPGA vs HOSTSIM-IF4 (both IF4 -- a low SNR here is a real bug) ===")
+        print("\n=== FPGA vs HOSTSIM-IF4 (both IF4 -- a low SNR here is a real bug) ===")
         report("encoder_out [576,1280]", sim_enc, fpga_encoder_out)
         if args.layers is None:
             report("merged [144,2048]", sim_mrg, fpga_merged_win)
 
     if not args.skip_hf:
-        print(f"\n--- HF reference (unquantized bf16) ---")
+        print("\n--- HF reference (unquantized bf16) ---")
         hf_hidden, hf_merged = build_hf_reference(ue)
-        print(f"\n=== vs HF ===")
+        print("\n=== vs HF ===")
         for kind in want:
             sim_enc, sim_mrg = sims[kind]
             if hf_hidden is not None and args.layers is None:
@@ -518,7 +517,7 @@ def main():
                 report("merged: FPGA vs HF", hf_merged, ue._vis_embeddings)
 
     if args.weights == "both" and args.layers is None:
-        print(f"\n=== IF4 quantization cost (BF16 hostsim as the ceiling) ===")
+        print("\n=== IF4 quantization cost (BF16 hostsim as the ceiling) ===")
         report("encoder_out: IF4 vs BF16", sims["bf16"][0], sims["if4"][0])
         report("merged: IF4 vs BF16", sims["bf16"][1], sims["if4"][1])
 

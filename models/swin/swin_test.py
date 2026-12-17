@@ -42,7 +42,6 @@ import torch
 from PIL import Image
 from transformers import AutoModelForImageClassification
 from huggingface_hub import snapshot_download
-import time
 
 _original_print = builtins.print
 _SILENT_MODE = False
@@ -59,9 +58,7 @@ from multi_engine_shard import MultiEngineScheduler, PrivateArena, model_multico
 import user_dma_core
 import ue_sram
 from user_dma_core import (
-    DMA_DEVICE_H2C, DMA_DEVICE_C2H, DRAM_INSTRUCTION_ADDR, TYPE,
-    UE_VECTOR_SIZE, URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS,
-    INSTRUCTION_SIZE_BYTES, ue_35bit_addr_shifter,
+    DMA_DEVICE_H2C, DMA_DEVICE_C2H, DRAM_INSTRUCTION_ADDR, UE_VECTOR_SIZE, URAM_NEAR_FULL_ELEMENTS, INSTRUCTION_SIZE_BYTES, ue_35bit_addr_shifter,
     set_dma_device, UnifiedEngine,
 )
 
@@ -131,8 +128,7 @@ def bf16_patching_core(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADDR
 
     Returns total flops.
     """
-    from user_dma_core import (URAM_START_ADDR, URAM_HALFWAY_ADDR, URAM_SECTION,
-                                URAM_NEAR_FULL_ELEMENTS, MEMCPY_TYPE)
+    from user_dma_core import (URAM_START_ADDR, URAM_HALFWAY_ADDR, URAM_SECTION)
 
     bytes_per_element = 2
     patches_per_group = len(weight_dram_addrs)
@@ -416,7 +412,6 @@ def patch_merging_gather_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DR
             )
 def dram_zero_fill(ue: UnifiedEngine, DRAM_ADDR: int, num_elements: int) -> None:
     """Fill a DRAM region with zeros using SRAM as staging buffer."""
-    from user_dma_core import URAM_NEAR_FULL_ELEMENTS, URAM_SECTION, URAM_START_ADDR, MEMCPY_TYPE
     bytes_per_element = 2
 
     # Write zeros to SRAM once (full URAM_A). The zero source lives in a tensor-DRAM
@@ -1349,7 +1344,6 @@ class Swin_UnifiedEngine(UnifiedEngine):
         # Zero source for dram_zero_fill(): same contract as IDENTITY_64_DRAM -- a fixed
         # tensor-DRAM buffer rewritten on every construction, so a program loaded from
         # bin finds real zeros here even on poisoned DRAM.
-        from user_dma_core import URAM_NEAR_FULL_ELEMENTS
         self.ZEROS_DRAM = self._alloc_tensor(URAM_NEAR_FULL_ELEMENTS)
         self.dma_to_accelerator_memory(
             self.ZEROS_DRAM,

@@ -39,8 +39,8 @@ sys.path[:0] = [str(_BASE), str(_BASE / "sim")]
 
 import edge_inputs  # noqa: E402  (raw frames -> packed tensors; no NVIDIA package)
 from alpamayo2_edge_cpu_reference import (  # noqa: E402
-    AIP, EXP, LM, PROJ, STAT_KEYS, VIS, Alpamayo2EdgeRef, KVCache, apply_rope, attention, cos_sim, layer_norm,
-    resolve_model_dir, rms_norm, snr_db,
+    AIP, LM, STAT_KEYS, VIS, Alpamayo2EdgeRef, KVCache, apply_rope, attention, layer_norm,
+    resolve_model_dir, rms_norm,
 )
 
 # A2E_CONFIG: a variant of alpamini (apex_alpamini_test.py) runs this file on its own config.

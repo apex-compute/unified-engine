@@ -51,7 +51,6 @@ import json
 import os
 import queue
 import time
-from typing import Any
 
 import torch
 from transformers import Qwen2_5OmniTalkerForConditionalGeneration
@@ -175,7 +174,6 @@ class HostSpeech:
     def __init__(self, model_dir: str, speaker: str = DEFAULT_SPEAKER,
                  dtype: torch.dtype = torch.float32):
         from transformers import (Qwen2_5OmniConfig,
-                                  Qwen2_5OmniTalkerForConditionalGeneration,
                                   Qwen2_5OmniToken2WavModel)
 
         if speaker not in SPEAKERS:

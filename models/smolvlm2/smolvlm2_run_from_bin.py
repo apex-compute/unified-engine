@@ -34,8 +34,7 @@ from transformers import AutoTokenizer
 
 import user_dma_core
 from user_dma_core import (
-    DMA_DEVICE_H2C, DMA_DEVICE_C2H, TYPE, UE_VECTOR_SIZE,
-    DRAM_INSTRUCTION_ADDR,
+    DMA_DEVICE_H2C, DRAM_INSTRUCTION_ADDR,
     UnifiedEngine, set_dma_device, ue_35bit_addr_shifter,
 )
 
@@ -744,7 +743,7 @@ def main():
     ue.greedy_until = _greedy_until
     max_new = args.max_decode_tokens if args.max_decode_tokens is not None else args.max_seq - seq_len
     _original_print(f"\nPrompt:   {args.prompt}")
-    _original_print(f"Response: ", end="", flush=True)   # the generated answer streams right after this
+    _original_print("Response: ", end="", flush=True)   # the generated answer streams right after this
     # run_decoder prints the seed token itself (mirrors smolvlm2_test.run_decoder), so don't pre-print.
     decode_timer = time.perf_counter()
     hw_tokens = ue.run_decoder(

@@ -43,7 +43,7 @@ builtins.print = quiet_print
 # ---------------------------------------------
 
 import user_dma_core
-from user_dma_core import UnifiedEngine, UE_VECTOR_SIZE, set_dma_device
+from user_dma_core import UnifiedEngine, set_dma_device
 from multi_engine_shard import (MultiEngineScheduler, PrivateArena,
                                 model_multicore_layout, require_multicore_dram,
                                 sequential_windows)
@@ -895,14 +895,14 @@ def main():
     print(f"\n--- Cleaning DRAM ({user_dma_core.AVAILABLE_DRAM_SIZE_GB} GiB) ---")
     clean_dram()
 
-    print(f"\n--- Building engine ---")
+    print("\n--- Building engine ---")
     ue = Qwen25VL_UnifiedEngine(**engine_kwargs)
     ue.strassen_mlp = not args.no_strassen      # read by lm_weight_init
     print(ue.describe_dram_map())
 
     def _run_lm(image_embeddings=None, prefill_tokens=None, positions=None):
         """Phase B: LM weights over the params window, then prefill + decode."""
-        print(f"\n--- LM weight init ---")
+        print("\n--- LM weight init ---")
         timer = time.perf_counter()
         ue.lm_weight_init()
         print(f"  loaded in {time.perf_counter() - timer:.2f}s")
@@ -932,7 +932,7 @@ def main():
         # decode garbage.
         context, seed = prefill_tokens[:-1], prefill_tokens[-1]
 
-        print(f"\n--- LM compile ---")
+        print("\n--- LM compile ---")
         if args.profile:
             # Three programs: a checkpointed prefill, a checkpointed decoder for
             # the two profiled steps, and a PLAIN decoder to advance the context
@@ -989,7 +989,7 @@ def main():
         # model_auto_test._extract_decode_text knows how to slice; without a
         # recognised pair it sees no generated text and the check fails even on a
         # perfect run.
-        print(f"\n--- Decode run ---")
+        print("\n--- Decode run ---")
         _, text = ue.run_decoder(seed, max_new_tokens=args.max_new_tokens)
         # Weights in DRAM: the LM weights lm_weight_init loaded from the params base, the
         # vision weights (without the identity placed after them) when phase A loaded them --
@@ -1072,7 +1072,7 @@ def main():
                          f"(also tried {os.path.dirname(DEFAULT_IMAGE)}/)")
 
     # Phase A: vision weights at the base of the shared params window.
-    print(f"\n--- Vision weight init ---")
+    print("\n--- Vision weight init ---")
     timer = time.perf_counter()
     ue.vision_weight_init()
     print(f"  loaded in {time.perf_counter() - timer:.2f}s")
@@ -1085,13 +1085,13 @@ def main():
     ue.prepare_encoder_input(process_image(args.image, ue._cfg["vision"]["image_size"]))
     print(f"  done in {time.perf_counter() - timer:.2f}s")
 
-    print(f"\n--- Vision tensor init ---")
+    print("\n--- Vision tensor init ---")
     ue.vision_tensor_init()
 
-    print(f"\n--- Vision encoder compile ---")
+    print("\n--- Vision encoder compile ---")
     ue.compile_vision_encoder(profile=args.profile)
 
-    print(f"\n--- Vision encoder run ---")
+    print("\n--- Vision encoder run ---")
     embeddings = ue.run_vision_encoder(profile=args.profile)
 
     if args.profile:

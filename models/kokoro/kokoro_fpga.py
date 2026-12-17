@@ -76,8 +76,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))  # repo root, f
 # so those two must be read through the module at call time, never imported by value.
 import user_dma_core as _udc
 from user_dma_core import (UnifiedEngine, UE_MODE, UE_VECTOR_SIZE, set_dma_device,
-                           ue_35bit_addr_shifter, INSTRUCTION_SIZE_BYTES,
-                           DRAM_ACTIVATION_ADDR, DRAM_INSTRUCTION_ADDR)
+                           ue_35bit_addr_shifter, INSTRUCTION_SIZE_BYTES)
 
 # Model dims / ISA register assignment / DRAM map / capacity caps, externalized so retuning any
 # of them is a JSON edit, not a source edit. Loaded once at import; every module-level constant
@@ -1178,7 +1177,7 @@ class PLBertFPGA:
             head_stride = TC * HD * 2
             for h in range(NH):
                 off = h * head_stride
-                _dyn_attention(ue, 
+                _dyn_attention(ue,
                     batch=T_pad, aligned_seq_len=T_pad, head_dim=HD,
                     Q_DRAM_ADDR=q_heads_dram + off, K_DRAM_ADDR=k_heads_dram + off, V_DRAM_ADDR=v_heads_dram + off,
                     BIAS_DRAM_ADDR=bias_dram, OUTPUT_DRAM_ADDR=attn_heads_out_dram + off,
@@ -1870,7 +1869,7 @@ class F0NPredictionFPGA:
             prev_acc = acc_a if k % 2 == 0 else acc_b
             cur_acc = acc_b if k % 2 == 0 else acc_a
             bias_addr = self._up(b) if (b is not None and k == 0) else None
-            _dyn_matmul(ue, 
+            _dyn_matmul(ue,
                 M=T, K=Cin, N=Cout, A_DRAM_ADDR=A_DRAM_ADDR, B_DRAM_ADDR=w_tap_dram[k], OUTPUT_DRAM_ADDR=cur_acc,
                 C_DRAM_ADDR=(bias_addr if k == 0 else (prev_acc if k > 0 else None)),
                 bias_mode=("broadcast_N" if (k == 0 and bias_addr is not None) else "full_matrix"),
@@ -5725,7 +5724,7 @@ def run_fpga_forward(model, phonemes: str, ref_s: torch.FloatTensor, speed: floa
                        f"{calculate_snr(audio_cpu.reshape(-1), audio.reshape(-1)):.2f} dB")
 
         _CUR[0] = None
-        report(f"[fpga] Pipeline complete: sections 1-5d on hardware -- phonemes in, samples out.")
+        report("[fpga] Pipeline complete: sections 1-5d on hardware -- phonemes in, samples out.")
         _report_timings()
         _dump_program_fingerprints()
         # Freeze the image after every compiling run so a later --run-from-bin skips emission.

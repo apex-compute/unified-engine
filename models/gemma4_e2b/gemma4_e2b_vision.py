@@ -8,10 +8,6 @@ instantiated on its own. All shared plumbing -- ``self._set_silent`` /
 ``self.hf_model`` -- resolves through the concrete class, so this module imports
 nothing from gemma4_e2b_test (keeps the 3-file split import-cycle free).
 """
-import builtins
-import gc
-import json
-import math
 import os
 import sys
 import time
@@ -21,13 +17,9 @@ if os.path.dirname(os.path.dirname(_SD)) not in sys.path:
     sys.path.insert(0, os.path.dirname(os.path.dirname(_SD)))
 
 import torch
-import torch.nn.functional as F
 import user_dma_core
 from user_dma_core import (
-    DMA_DEVICE_H2C, DRAM_INSTRUCTION_ADDR, TYPE, UE_FMAX_CONTEXT_SIZE,
-    UE_VECTOR_SIZE, UE_ARGMAX_INDEX, URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS,
-    URAM_NEAR_FULL_SIZE, URAM_START_ADDR, URAM_SECTION, set_dma_device,
-    ue_35bit_addr_shifter, INSTRUCTION_SIZE_BYTES, UE_MODE)
+    DMA_DEVICE_H2C, TYPE, INSTRUCTION_SIZE_BYTES, UE_MODE)
 
 # Vision matmuls are IF4-quantized (norms stay BF16). Kept module-level so a
 # numeric harness can import it; gemma4_e2b_test.py imports it back for the
