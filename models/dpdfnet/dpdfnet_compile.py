@@ -969,7 +969,10 @@ class GraphCompiler:
             A_DRAM_ADDR=source.address, OUTPUT_DRAM_ADDR=output.address,
             GAMMA_DRAM_ADDR=self.layout(node.input[1]).address,
             BETA_DRAM_ADDR=self.layout(node.input[2]).address,
-            ZEROS_DRAM_ADDR=self.emitter.zero_address)
+            ZEROS_DRAM_ADDR=self.emitter.zero_address,
+            # ONNX LayerNormalization epsilon (default 1e-5), as N * eps on the LALU RSQRT step.
+            epsilon=next((self.onnx.helper.get_attribute_value(a) for a in node.attribute
+                          if a.name == "epsilon"), 1e-5))
 
     def _emit_transpose64_columns(self, source_address, output_address, columns,
                                   rows=64):

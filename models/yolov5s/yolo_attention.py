@@ -58,7 +58,8 @@ def emit(engine, plan, scratch, zero_address, zero_bytes):
             Q_DRAM_ADDR=q.address, K_DRAM_ADDR=scratch, V_DRAM_ADDR=scratch + size,
             BIAS_DRAM_ADDR=plan['mask'], OUTPUT_DRAM_ADDR=plan['destination'].address,
             SCRATCH_DRAM_ADDR=scratch + 2 * size, IDENTITY_DRAM_ADDR=plan['identity'],
-            gpr_batch_reg=batch_reg, gpr_aligned_seq_len_reg=sequence_reg, q_scale=plan['scale'])
+            gpr_batch_reg=batch_reg, gpr_aligned_seq_len_reg=sequence_reg, q_scale=plan['scale'],
+            softmax_epsilon=1e-6)  # guard: a fully masked row gives 0, not NaN
     finally:
         engine.release_isa_reg()
         engine.release_isa_reg()

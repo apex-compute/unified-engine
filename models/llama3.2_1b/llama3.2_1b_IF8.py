@@ -457,6 +457,10 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
 
         fi = self._cfg["file_info"]
         model = self._cfg["model"]
+        # HF config's RMSNorm epsilon, added as N * eps on the LALU RSQRT step; softmax adds a
+        # small guard epsilon to sum(exp) (1 / (eps + sum)), so a fully masked row gives 0, not NaN.
+        self.rms_norm_eps = float(model.get("rms_norm_eps", 1e-6))
+        self.softmax_epsilon = 1e-6
         paths = self._cfg["paths"]
 
         self.vector_length = fi["hidden_size"]
@@ -757,7 +761,7 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
 
         for layer_idx in range(layer_size):
             layer_off = layer_idx * LAYER_WEIGHT_SIZE
-            total_flops += self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=layer_input_addr,
+            total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=seq_len, N=self.vector_length, A_DRAM_ADDR=layer_input_addr,
                               OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off,
                               gpr_M_reg=self.gpr_seq_len)
             if profile:
@@ -914,7 +918,7 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
                     # from the cache, plain causal bias [S, align64(S)]. Static
                     # batch/aligned pinned to PREFILL_CONTEXT (scratch/instructions
                     # seq_len-agnostic); real per-token counts come from the GPRs.
-                    self.unified_attention_core(
+                    self.unified_attention_core(softmax_epsilon=self.softmax_epsilon, 
                         batch=pc_seq_len,
                         aligned_seq_len=attn_aligned_static,
                         head_dim=ahd,
@@ -966,7 +970,7 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
                 _checkpoint(f"L{layer_idx}_o_proj_residual")
 
             # LLaMA: post_attention_layernorm IS the pre-FFN norm
-            total_flops += self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
+            total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
                               OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off,
                               gpr_M_reg=self.gpr_seq_len)
             if profile:
@@ -1061,7 +1065,7 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
         for layer_idx in range(layer_size):
                 layer_off = layer_idx * LAYER_WEIGHT_SIZE
                 layer_input_addr = self.LAYER0_INPUT_DRAM if layer_idx == 0 else self.LAYER0_OUTPUT_DRAM
-                total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=layer_input_addr,
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=layer_input_addr,
                               OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off)
                 if profile:
                     _checkpoint(f"L{layer_idx}_pre_norm")
@@ -1171,7 +1175,7 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
                     # to the read-only attention core; staging the aligned prefix
                     # copied the same contiguous history twice per KV head, per
                     # layer, per token.
-                    attn_result = self.unified_attention_core(
+                    attn_result = self.unified_attention_core(softmax_epsilon=self.softmax_epsilon, 
                         batch=qpkv,
                         aligned_seq_len=decoder_aligned_seq_len,
                         head_dim=ahd,
@@ -1202,7 +1206,7 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
                     _checkpoint(f"L{layer_idx}_o_proj_residual")
 
                 # LLaMA: post_attention_layernorm IS the pre-FFN norm
-                total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
                               OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off)
                 if profile:
                     _checkpoint(f"L{layer_idx}_pre_ffn_norm")
@@ -1234,7 +1238,7 @@ class Llama32_1b_IF8_UnifiedEngine(UnifiedEngine):
                     _checkpoint(f"L{layer_idx}_mlp_down_residual")
 
         if layer_size == self.LAYER_SIZE:
-            total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_OUTPUT_DRAM,
+            total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_OUTPUT_DRAM,
                 OUTPUT_DRAM_ADDR=self.OUTPUT_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_OUTPUT_NORM_GAMMA)
             penalty_kwargs = dict(C_DRAM_ADDR=self.PENALTY_BIAS_DRAM, bias_mode="broadcast_N") \
                 if bool(getattr(self, "fpga_penalty", False)) else {}

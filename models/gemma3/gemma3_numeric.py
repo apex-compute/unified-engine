@@ -57,9 +57,10 @@ def _dequantize_int4_from_bin(
     return dequant(gemma3_test.QUANT_PRECISION, data_bytes, scale_bytes, N, K, block_size=block_size)
 
 
-def _rms_norm_torch(x: torch.Tensor, gamma: torch.Tensor) -> torch.Tensor:
-    """RMS norm: x * gamma / sqrt(mean(x^2)). Matches HW: mean = sum/N (no epsilon)."""
-    rms = torch.sqrt(torch.mean(x.float() ** 2, dim=-1, keepdim=True)).to(x.dtype)
+def _rms_norm_torch(x: torch.Tensor, gamma: torch.Tensor, eps: float = 0.0) -> torch.Tensor:
+    """RMS norm: x * gamma / sqrt(mean(x^2) + eps). Matches HW: mean = sum/N, eps added as
+    N * eps on the LALU RSQRT step (the model's rms_norm_eps)."""
+    rms = torch.sqrt(torch.mean(x.float() ** 2, dim=-1, keepdim=True) + eps).to(x.dtype)
     return (x / rms) * gamma
 
 
@@ -249,7 +250,7 @@ class Gemma3_NumericEngine(Gemma3_UnifiedEngine):
 
             # RMS norm (gamma from bin = gamma+offset per weight_bin_generate, same as _check_result_with_ref)
             gamma_pre = w["BLK0_ATTN_NORM_WEIGHT"].reshape(self.vector_length)
-            pre_norm = _rms_norm_torch(x, gamma_pre)
+            pre_norm = _rms_norm_torch(x, gamma_pre, eps=self.rms_norm_eps or 0.0)
             if layer_idx == layer_size - 1:
                 last_intermediates["LAYER0_PRE_NORM_DRAM"] = pre_norm.clone()
 
@@ -268,10 +269,11 @@ class Gemma3_NumericEngine(Gemma3_UnifiedEngine):
             # K, Q norm
             gamma_k = w["BLK0_ATTN_K_NORM_WEIGHT"][: self.head_dim]
             gamma_q = w["BLK0_ATTN_Q_NORM_WEIGHT"][: self.head_dim]
-            k_norm = _rms_norm_torch(k_proj, gamma_k)
+            k_norm = _rms_norm_torch(k_proj, gamma_k, eps=self.rms_norm_eps or 0.0)
             q_norm = _rms_norm_torch(
                 q_proj.reshape(seq_len, self.group_size, self.head_dim),
                 gamma_q,
+                eps=self.rms_norm_eps or 0.0,
             ).reshape(seq_len * self.group_size, self.head_dim)
             if layer_idx == layer_size - 1:
                 last_intermediates["LAYER0_K_NORM_DRAM"] = k_norm.clone()
@@ -340,7 +342,7 @@ class Gemma3_NumericEngine(Gemma3_UnifiedEngine):
 
             # Post attn norm
             gamma_post = w["BLK0_POST_ATTENTION_NORM_WEIGHT"].reshape(self.vector_length)
-            post_attn_norm = _rms_norm_torch(attn_out, gamma_post)
+            post_attn_norm = _rms_norm_torch(attn_out, gamma_post, eps=self.rms_norm_eps or 0.0)
             if layer_idx == layer_size - 1:
                 last_intermediates["LAYER0_POST_ATTN_NORM_DRAM"] = post_attn_norm.clone()
 
@@ -351,7 +353,7 @@ class Gemma3_NumericEngine(Gemma3_UnifiedEngine):
 
             # Pre MLP norm
             gamma_ffn = w["BLK0_FFN_NORM_WEIGHT"].reshape(self.vector_length)
-            pre_mlp_norm = _rms_norm_torch(post_attn_residual, gamma_ffn)
+            pre_mlp_norm = _rms_norm_torch(post_attn_residual, gamma_ffn, eps=self.rms_norm_eps or 0.0)
             if layer_idx == layer_size - 1:
                 last_intermediates["LAYER0_PRE_MLP_NORM_DRAM"] = pre_mlp_norm.clone()
 
@@ -373,7 +375,7 @@ class Gemma3_NumericEngine(Gemma3_UnifiedEngine):
 
             # Post MLP norm
             gamma_post_ffn = w["BLK0_POST_FFW_NORM_WEIGHT"].reshape(self.vector_length)
-            post_mlp_norm = _rms_norm_torch(down_out, gamma_post_ffn)
+            post_mlp_norm = _rms_norm_torch(down_out, gamma_post_ffn, eps=self.rms_norm_eps or 0.0)
             if layer_idx == layer_size - 1:
                 last_intermediates["LAYER0_POST_MLP_NORM_DRAM"] = post_mlp_norm.clone()
 
@@ -448,15 +450,15 @@ class Gemma3_NumericEngine(Gemma3_UnifiedEngine):
             sin_block_all = rope_tensors["sin_block_global"] if use_global else rope_tensors["sin_block_local"]
 
             gamma_pre = w["BLK0_ATTN_NORM_WEIGHT"].reshape(self.vector_length)
-            pre_norm = _rms_norm_torch(x, gamma_pre)
+            pre_norm = _rms_norm_torch(x, gamma_pre, eps=self.rms_norm_eps or 0.0)
             q_proj = pre_norm @ w["BLK0_ATTN_Q_WEIGHT_DATA"].T
             k_proj = pre_norm @ w["BLK0_ATTN_K_WEIGHT_DATA"].T
             v_proj = pre_norm @ w["BLK0_ATTN_V_WEIGHT_DATA"].T
 
             gamma_k = w["BLK0_ATTN_K_NORM_WEIGHT"][: self.head_dim]
             gamma_q = w["BLK0_ATTN_Q_NORM_WEIGHT"][: self.head_dim]
-            k_norm = _rms_norm_torch(k_proj, gamma_k)
-            q_norm = _rms_norm_torch(q_proj.reshape(1, self.group_size, self.head_dim), gamma_q).reshape(self.group_size, self.head_dim)
+            k_norm = _rms_norm_torch(k_proj, gamma_k, eps=self.rms_norm_eps or 0.0)
+            q_norm = _rms_norm_torch(q_proj.reshape(1, self.group_size, self.head_dim), gamma_q, eps=self.rms_norm_eps or 0.0).reshape(self.group_size, self.head_dim)
 
             # RoPE for position seq_len (k_norm is (1, head_dim), so k_rope_new (1, head_dim) to match cache (seq_len, head_dim))
             cos_t = cos_all[seq_len]
@@ -484,17 +486,17 @@ class Gemma3_NumericEngine(Gemma3_UnifiedEngine):
             flash_out_flat = flash_out.reshape(1, self.head_dim * self.group_size)
             attn_out = flash_out_flat @ w["BLK0_ATTN_OUTPUT_WEIGHT_DATA"].T
             gamma_post = w["BLK0_POST_ATTENTION_NORM_WEIGHT"].reshape(self.vector_length)
-            post_attn_norm = _rms_norm_torch(attn_out, gamma_post)
+            post_attn_norm = _rms_norm_torch(attn_out, gamma_post, eps=self.rms_norm_eps or 0.0)
             post_attn_residual = x + post_attn_norm
 
             gamma_ffn = w["BLK0_FFN_NORM_WEIGHT"].reshape(self.vector_length)
-            pre_mlp_norm = _rms_norm_torch(post_attn_residual, gamma_ffn)
+            pre_mlp_norm = _rms_norm_torch(post_attn_residual, gamma_ffn, eps=self.rms_norm_eps or 0.0)
             gate_out = _gelu_torch(pre_mlp_norm @ w["BLK0_FFN_GATE_WEIGHT_DATA"].T)
             up_out = pre_mlp_norm @ w["BLK0_FFN_UP_WEIGHT_DATA"].T
             mult = gate_out * up_out
             down_out = mult @ w["BLK0_FFN_DOWN_WEIGHT_DATA"].T
             gamma_post_ffn = w["BLK0_POST_FFW_NORM_WEIGHT"].reshape(self.vector_length)
-            post_mlp_norm = _rms_norm_torch(down_out, gamma_post_ffn)
+            post_mlp_norm = _rms_norm_torch(down_out, gamma_post_ffn, eps=self.rms_norm_eps or 0.0)
             x = post_attn_residual + post_mlp_norm
 
             if layer_idx == layer_size - 1:
@@ -519,7 +521,7 @@ class Gemma3_NumericEngine(Gemma3_UnifiedEngine):
                 ref["LAYER0_OUTPUT_DRAM"] = x.clone()
 
         gamma_out, lm_head_w = self._load_output_norm_and_lm_head_torch()
-        out_norm = _rms_norm_torch(x, gamma_out)
+        out_norm = _rms_norm_torch(x, gamma_out, eps=self.rms_norm_eps or 0.0)
         logits = out_norm @ lm_head_w.T
         ref["OUTPUT_NORM_DRAM"] = out_norm
         ref["LOGITS_DRAM"] = logits

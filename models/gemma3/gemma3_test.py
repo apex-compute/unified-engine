@@ -417,6 +417,10 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
 
         fi = self._cfg["file_info"]
         model = self._cfg["model"]
+        # HF config's RMSNorm epsilon, added as N * eps on the LALU RSQRT step; softmax adds a
+        # small guard epsilon to sum(exp) (1 / (eps + sum)), so a fully masked row gives 0, not NaN.
+        self.rms_norm_eps = float(model.get("rms_norm_eps", 1e-6))
+        self.softmax_epsilon = 1e-6
         paths = self._cfg["paths"]
 
         self.vector_length = fi["hidden_size"]
@@ -1067,7 +1071,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
                 """One fold RMS-norm through the fully-dynamic RMS core: runtime row count (``gpr_M``),
                 runtime N (``gpr_N_reg``) and runtime sqrt(N) RSQRT scalar (``gpr_sqrt_n_reg``), with
                 gpr-sourced addresses. ``M`` is FLOPs/template only."""
-                return self.rms_norm_core_dram(
+                return self.rms_norm_core_dram(epsilon=self.rms_norm_eps, 
                     M=M, N=N, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=O, GAMMA_DRAM_ADDR=GAMMA,
                     gpr_M_reg=gpr_M, gpr_N_reg=_rms_dim_reg[N], gpr_sqrt_n_reg=_rms_sqrt_reg[N],
                     gpr_a_addr=ga, gpr_out_addr=go, gpr_gamma_addr=gg)
@@ -1326,7 +1330,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
             # (const_addr); the 1/sqrt(head_dim) scale from gpr_attn_scale.
             for g in range(self.group_size):
                 head_slot = self.LAYER0_FLASH_K_DRAM + g * qhm_head_bytes
-                flash_attention_result = self.unified_attention_core(
+                flash_attention_result = self.unified_attention_core(softmax_epsilon=self.softmax_epsilon, 
                     batch=seq_len,
                     # aligned_seq_len is the compile-time MAX per-head aligned KV
                     # length (per_head_rows = align_lanes(PREFILL_MAX_SEQ_LEN)); it sizes
@@ -1577,7 +1581,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
         else:
             for layer_idx in range(layer_size):
                 layer_off = layer_idx * LAYER_WEIGHT_SIZE
-                total_flops += self.rms_norm_core_dram(
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, 
                     M=seq_len,
                     N=self.vector_length,
                     A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
@@ -1622,7 +1626,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
                     SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_V_PROJ_SCALE + layer_off,
                 )
                 # TODO: OUTPUT_DRAM_ADDR=temp addr. Then memcpy from temp addr to self.LAYER0_V_DRAM + layer_idx * self.MAX_CONTEXT_SIZE * self.k_size
-                total_flops += self.rms_norm_core_dram(
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, 
                     M=seq_len,
                     N=self.head_dim,
                     A_DRAM_ADDR=self.LAYER0_K_DRAM,
@@ -1630,7 +1634,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
                     GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_NORM_GAMMA + layer_off,
                     gpr_M_reg=None,
                 )
-                total_flops += self.rms_norm_core_dram(
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, 
                     M=seq_len * self.group_size,
                     N=self.head_dim,
                     A_DRAM_ADDR=self.LAYER0_Q_DRAM,
@@ -1687,7 +1691,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
                         seq_len)
                 for g in range(self.group_size):
                     head_slot = self.LAYER0_FLASH_K_DRAM + g * qhm_head_bytes
-                    flash_attention_result = self.unified_attention_core(
+                    flash_attention_result = self.unified_attention_core(softmax_epsilon=self.softmax_epsilon, 
                         batch=seq_len,
                         aligned_seq_len=aligned_seq_len,
                         head_dim=self.head_dim,
@@ -1722,7 +1726,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
                     data_type=TYPE.IF4,
                     SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_ATTN_PROJ_SCALE + layer_off,
                 )
-                total_flops += self.rms_norm_core_dram(
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, 
                     M=seq_len,
                     N=self.vector_length,
                     A_DRAM_ADDR=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM,
@@ -1739,7 +1743,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
                     UE_MODE.ELTWISE_ADD,
                     gpr_M_reg=None,
                 )
-                total_flops += self.rms_norm_core_dram(
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, 
                     M=seq_len,
                     N=self.vector_length,
                     A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
@@ -1796,7 +1800,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
                     data_type=TYPE.IF4,
                     SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_SCALE + layer_off,
                 )
-                total_flops += self.rms_norm_core_dram(
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, 
                     M=seq_len,
                     N=self.vector_length,
                     A_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM,
@@ -2114,7 +2118,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
             if layer_idx != 0:
                 self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, sram_address=0x10000, element_size=self.vector_length)
                 self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_INPUT_DRAM, element_size=self.vector_length)
-            total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
+            total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
                           OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off, gpr_M_reg=gpr_rms_m1)
             if profile:
                 _checkpoint(f"L{layer_idx}_pre_norm")
@@ -2148,9 +2152,9 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
             self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=0, element_size=self.head_dim, general_reg_src=self.TMP_REG)
             if profile:
                 _checkpoint(f"L{layer_idx}_qkv_proj_vcache")
-            total_flops += self.rms_norm_core_dram(M=1, N=self.head_dim, A_DRAM_ADDR=self.LAYER0_K_DRAM,
+            total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=self.head_dim, A_DRAM_ADDR=self.LAYER0_K_DRAM,
                           OUTPUT_DRAM_ADDR=self.LAYER0_K_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_NORM_GAMMA + layer_off, gpr_M_reg=gpr_rms_m1)
-            total_flops += self.rms_norm_core_dram(M=self.group_size, N=self.head_dim, A_DRAM_ADDR=self.LAYER0_Q_DRAM,
+            total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=self.group_size, N=self.head_dim, A_DRAM_ADDR=self.LAYER0_Q_DRAM,
                           OUTPUT_DRAM_ADDR=self.LAYER0_Q_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_NORM_GAMMA + layer_off, gpr_M_reg=gpr_rms_mg)
 
             ROPE_WEIGHT_ADDR = self.DRAM_ADDR_ROPE_GLOBAL if layer_idx in self._rope_global_layers else self.DRAM_ADDR_ROPE_LOCAL
@@ -2169,7 +2173,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
                         gr_weight_dram=self.TMP_REG)
             if profile:
                 _checkpoint(f"L{layer_idx}_qk_norm_rope")
-            attn_result = self.unified_attention_core(
+            attn_result = self.unified_attention_core(softmax_epsilon=self.softmax_epsilon, 
                 batch=self.group_size,
                 aligned_seq_len=decoder_aligned_seq_len,
                 head_dim=self.head_dim,
@@ -2194,7 +2198,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
                 data_type=TYPE.IF4,
                 SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_ATTN_PROJ_SCALE + layer_off,
                 )
-            total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM,
+            total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM,
                           OUTPUT_DRAM_ADDR=self.LAYER0_POST_ATTN_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_POST_NORM_GAMMA + layer_off, gpr_M_reg=gpr_rms_m1)
 
             self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_INPUT_DRAM, sram_address=0x10000, element_size=self.vector_length)
@@ -2204,7 +2208,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
             if profile:
                 _checkpoint(f"L{layer_idx}_o_proj_post_attn_norm_residual")
 
-            total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
+            total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
                           OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off, gpr_M_reg=gpr_rms_m1)
             if profile:
                 _checkpoint(f"L{layer_idx}_pre_ffn_norm")
@@ -2242,7 +2246,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
                 data_type=TYPE.IF4,
                 SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_SCALE + layer_off,
                 )
-            total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM,
+            total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM,
                           OUTPUT_DRAM_ADDR=self.LAYER0_POST_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_POST_FFW_NORM_GAMMA + layer_off, gpr_M_reg=gpr_rms_m1)
 
             self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, sram_address=0x10000, element_size=self.vector_length)
@@ -2253,7 +2257,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
                 _checkpoint(f"L{layer_idx}_mlp_down_post_ffn_norm_residual")
 
         if layer_size == self.LAYER_SIZE:
-            total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_OUTPUT_DRAM,
+            total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_OUTPUT_DRAM,
                 OUTPUT_DRAM_ADDR=self.OUTPUT_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_OUTPUT_NORM_GAMMA, gpr_M_reg=gpr_rms_m1)
             total_flops += decoder_matmat_mul_core(K=self.vector_length, N=self.EMBEDDING_ELEMENTS,
                 A_DRAM_ADDR=self.OUTPUT_NORM_DRAM,
@@ -2466,7 +2470,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
             """One decoder-fold RMS-norm through the fully-dynamic RMS core: runtime row count
             (``gpr_M``), runtime N (``gpr_N_reg``) and runtime sqrt(N) RSQRT scalar
             (``gpr_sqrt_n_reg``), with gpr-sourced addresses. ``M`` is FLOPs/template only."""
-            return self.rms_norm_core_dram(
+            return self.rms_norm_core_dram(epsilon=self.rms_norm_eps, 
                 M=M, N=N, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=O, GAMMA_DRAM_ADDR=GAMMA,
                 gpr_M_reg=gpr_M, gpr_N_reg=_rms_dim_reg[N], gpr_sqrt_n_reg=_rms_sqrt_reg[N],
                 gpr_a_addr=ga, gpr_out_addr=go, gpr_gamma_addr=gg)
@@ -2647,7 +2651,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
                 M=self.group_size, K=self.head_dim, N=decoder_aligned_seq_len,
                 A_DRAM_ADDR=_scaled_q_addr, B_DRAM_ADDR=self.LAYER0_K_ROPE_DRAM,
                 OUTPUT_DRAM_ADDR=_score_addr,
-                softmax_enable=True,
+                softmax_enable=True, softmax_epsilon=self.softmax_epsilon,
                 C_DRAM_ADDR=self.LAYER0_FLASH_BIAS_DRAM, bias_mode="full_matrix",
                 gpr_M_reg=gpr_dim_group, gpr_K_reg=gpr_dim_head_dim,
                 gpr_N_reg=self.gpr_aligned_seq_len,
@@ -2681,7 +2685,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
                     gpr_N_reg=gpr_dim_head_dim,
                     gpr_out_addr=const_addr(self.LAYER0_FLASH_OUTPUT_DRAM, gpr_scratch_e)) or 0
         else:
-            _attn_flops = self.unified_attention_core(
+            _attn_flops = self.unified_attention_core(softmax_epsilon=self.softmax_epsilon, 
                 batch=self.group_size,
                 aligned_seq_len=decoder_aligned_seq_len,
                 head_dim=self.head_dim,
@@ -2899,7 +2903,7 @@ class Gemma3_UnifiedEngine(UnifiedEngine):
 
         # --- once-per-token tail: final norm + LM head (layer-independent, literal addresses) ---
         if layer_size == self.LAYER_SIZE:
-            total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_OUTPUT_DRAM,
+            total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_OUTPUT_DRAM,
                 OUTPUT_DRAM_ADDR=self.OUTPUT_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_OUTPUT_NORM_GAMMA)
             # LM head is a single large matmul with fixed addresses; keep it on the streaming/matmatmul
             # dispatch (quantized_matmat_core for the streaming variant) — no per-layer addressing needed.

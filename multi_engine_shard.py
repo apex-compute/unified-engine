@@ -1739,6 +1739,7 @@ class AttentionOp:
     identity_addr: int
     kv_layer_stride: int
     scale_bf16: int
+    softmax_epsilon: Optional[float] = None  # 1 / (eps + sum(exp)); None: plain softmax
 
 
 @dataclass
@@ -2807,7 +2808,8 @@ class MultiEngineScheduler:
                                kernel: Optional[Callable] = None,
                                elem_bytes: int = 2,
                                join: bool = True,
-                               max_engines: Optional[int] = None) -> None:
+                               max_engines: Optional[int] = None,
+                               softmax_epsilon: Optional[float] = None) -> None:
         """Head-sharded prefill attention -- the whole stage in one call.
 
         ``kernel`` defaults to ``nn_lib.prefill_flash_attention_core``; pass a
@@ -2861,7 +2863,8 @@ class MultiEngineScheduler:
                        BIAS_DRAM_ADDR=ctx.bias_addr(bias_addr,
                                                     per_head=bias_per_head,
                                                     head=q_head),
-                       num_q_heads=n_q)
+                       num_q_heads=n_q,
+                       **({} if softmax_epsilon is None else {"softmax_epsilon": softmax_epsilon}))
 
         self.head_sharded_region(H, seq_len, head_dim, body,
                                  gqa_ratio=gqa_ratio, elem_bytes=elem_bytes,
@@ -4318,6 +4321,7 @@ class MultiEngineScheduler:
             gpr_q_addr=gpr_q, gpr_k_addr=gpr_k, gpr_v_addr=gpr_v,
             gpr_bias_addr=gpr_bias, gpr_out_addr=gpr_out,
             gpr_scale_reg=gpr_scale,
+            softmax_epsilon=op.softmax_epsilon,
         ) or 0
 
     def emit_transpose(self, ue, op: TransposeOp, regs: dict, gpr_kv: int) -> None:
