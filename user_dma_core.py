@@ -70,7 +70,7 @@ else:  # Direct execution from pcie_utils/.
         hardware_profile_word as hardware_profile_word,
     )
 
-# Register address definitions (matches andromeda.c)
+# Register address definitions (matching Vivado/hdl/axi_reg_map_pkg.sv)
 # User device base address (AXI-Lite BAR mapping)
 AXI_LITE_TRANSLATION_OFFSET = 0x00000000
 UE_0_BASE_ADDR = 0x02000000
@@ -88,7 +88,7 @@ UE_ARGMAX2_INDEX = 0x00000090
 UE_ARGMAX3_INDEX = 0x00000094
 UE_ARGMAX4_INDEX = 0x00000098
 UE_INT_REG = 0x0000009C  # bits [1:0] interrupt cause; write clears latch (axi_lite_*_module.sv)
-# CONV2D / MAXPOOL geometry side registers (axi_reg_map_pkg.sv, matches andromeda.c).
+# CONV2D / MAXPOOL geometry side registers (Vivado/hdl/axi_reg_map_pkg.sv).
 # Write-only staging registers latched by the queue at op decode, so they are
 # per-LAUNCH state, not per-descriptor: every CONV2D/MAXPOOL descriptor that
 # decodes while a program runs uses the geometry most recently written here.
@@ -97,11 +97,11 @@ UE_CONV_CTRL_ADDR = 0x000000A4     # [3:0] kernel_w, [7:4] kernel_h, [23:8] oc_c
 UE_CONV_STRIDE_ADDR = 0x000000A8   # [11:0] row_stride, [23:12] col_stride
 UE_CONV_PIXSTEP_ADDR = 0x000000AC  # [11:0] pix_col_step, [23:12] pix_row_step
 # UE_HW_INFO_ADDR is imported from andromeda_hw_info.py.
-# Backward compatibility: primary argmax readout (same as andromeda.c UE_ARGMAX1_INDEX)
+# Backward compatibility: primary argmax readout (alias for UE_ARGMAX1_INDEX)
 UE_ARGMAX_INDEX = UE_ARGMAX1_INDEX
 UE_LAST_REG_ADDR = UE_HW_INFO_ADDR  # last readable AXI-Lite offset for init scan
 
-# queue_state_module.sv int_cause / andromeda.c INT_CAUSE_*
+# queue_state_module.sv int_cause encoding
 INT_CAUSE_NONE = 0
 INT_CAUSE_SWI = 1
 INT_CAUSE_HALT = 2
@@ -829,7 +829,7 @@ def configure_clock_from_hardware() -> float:
     return _apply_hardware_info(read_hardware_info())
 
 # Constants
-# Captured decoder instruction line size (matches Vitis ``decoder_inst_t`` / ``INSTRUCTION_SIZE_BYTES``).
+# Captured decoder instruction line size (32-byte queue descriptor).
 INSTRUCTION_SIZE_BYTES = 32
 UE_FMAX_CONTEXT_SIZE = 64
 SCALE_BRAM_ELEMENTS = 8192
@@ -850,7 +850,7 @@ DRAM_START_ADDR = 0x80000000 # 0 GB
 DRAM_ACTIVATION_ADDR = 0xB0000000 # 512 MB reserved for intermediate results
 DRAM_INSTRUCTION_ADDR = 0xD0000000  # 256*3 MB reserved for instructions
 
-# UE DRAM / instruction fields use a 35-bit word address = byte address >> 3 (see andromeda.c, decoder inst words).
+# UE DRAM / instruction fields use a 35-bit word address = byte address >> 3.
 UE_WORD_ADDR_BITS = 35
 UE_WORD_ADDR_MASK = (1 << UE_WORD_ADDR_BITS) - 1
 
@@ -1028,8 +1028,8 @@ class LALU_MODE(IntEnum):
     BYPASS = 0
     ACT = 1
     ACT_NO_X = 2
-    MODE_RECIP = 3
-    MODE_RSQRT = 4
+    MODE_RECIP = 3  # y / (a + x); set lalu_a=0 for legacy y / x
+    MODE_RSQRT = 4  # y / sqrt(a + x); set lalu_a=0 for legacy y / sqrt(x)
     CLAMP = 5       # max(a, min(x, b))
     LOG = 6         # log(max(a, min(x, b)))
 
@@ -1069,7 +1069,7 @@ class BROADCAST_MODE(IntEnum):
 WB_PADDING_ZERO = 0     # 0x0000
 WB_PADDING_NEG_INF = 1  # 0xFF80
 
-# ISA instruction type constants (matching queue_state_module.sv / andromeda.c)
+# ISA instruction type constants (matching queue_state_module.sv)
 INSTRUCTION_UE_OP = 0x0
 INSTRUCTION_JUMP = 0x1
 INSTRUCTION_REG_ALU_PREFETCH = 0x2
@@ -1121,7 +1121,7 @@ FLAG_MODE_CHECK_SET   = 2  # Spin-wait until target engine's flag is 1
 FLAG_MODE_CHECK_CLEAR = 3  # Spin-wait until target engine's flag is 0
 FLAG_MODE_CHECK       = FLAG_MODE_CHECK_SET  # legacy alias
 
-# JUMP mode constants (match queue_state_module.sv / andromeda.c)
+# JUMP mode constants (matching queue_state_module.sv)
 JUMP_MODE_ABSOLUTE = 0
 JUMP_MODE_REG_ABS  = 1  # unconditional absolute jump to regfile_rdata2 (rst_reg_idx)
 JUMP_MODE_JNZ = 2  # absolute if reg != 0
@@ -1467,7 +1467,6 @@ class UnifiedEngine:
 
         # Optional key-value address registry for tests/utilities.
         self._dram_addresses: dict[str, int] = {}
-        self._rms_epsilon_constants: dict[tuple[int, float], int] = {}
 
         self._inst_id = 0
         # During capture: LIFO stack of
@@ -1635,7 +1634,6 @@ class UnifiedEngine:
 
     def reset_params_dram_addr(self):
         self._next_params_dram_addr = self._params_dram_base
-        self._rms_epsilon_constants.clear()
 
     def reset_program_dram_addr(self):
         self._next_program_dram_addr = self._program_dram_base
@@ -1815,7 +1813,7 @@ class UnifiedEngine:
         print(f"{DMA_DEVICE_USER} register access...")
         hw_version = self.get_hardware_version()
         print(f"HW version via user device: 0x{hw_version & 0xFFFFFFFF:08x}")
-        assert hw_version == 0x8a3c17f8, f"HW version mismatch: got 0x{hw_version & 0xFFFFFFFF:08x}, expected 0x8a3c17f8. Please update FPGA with update_8a3c17f8.bin from the repo root using ./update_fpga.sh (released images: https://github.com/apex-compute/unified-engine/releases)"
+        assert hw_version == 0xd29a20a7, f"HW version mismatch: got 0x{hw_version & 0xFFFFFFFF:08x}, expected 0xd29a20a7. Please update FPGA with update_d29a20a7.bin from the repo root using ./update_fpga.sh (released images: https://github.com/apex-compute/unified-engine/releases)"
         if getattr(self, "conv_geometry_mode", CONV_GEOMETRY_LIVE_CSR) == CONV_GEOMETRY_QUEUE_CONFIG:
             # Convolution images have independent build stamps from the legacy
             # release. Explicit queue-CONFIG selection opts into that contract;
@@ -2230,7 +2228,7 @@ class UnifiedEngine:
         uram_bram_wb_start = int(mode == UE_MODE.URAM_DRAM_WRITEBACK)
         # CONV2D streams weights on the X-stream exactly like DOT_PRODUCT, so it
         # asserts dma_start (not uram_start); MAXPOOL is URAM-only and rides the
-        # eltwise uram_start default above (mirrors start_queue in andromeda.c).
+        # eltwise uram_start default above.
         dma_start = int((mode == UE_MODE.DOT_PRODUCT) or (mode == UE_MODE.DEQUANTIZE) or
                         (mode == UE_MODE.CONV2D))
         uram_length_z = dma_length // UE_VECTOR_SIZE  # BF16 matrix span in vector rows
@@ -3993,15 +3991,30 @@ class UnifiedEngine:
 
     # Compute engine operations --------------------------------------------------
     def start_queue_for_bf16_softmax_operation(self, fmax_context_addr: int, vector_sram_start_addr: int, output_sram_wb_addr: int, N: int,
-                                               *, formats: Optional[TensorFormats] = None) -> None:
+                                               *, lalu_a: int = 0,
+                                               epsilon: Optional[float] = None,
+                                               formats: Optional[TensorFormats] = None) -> None:
         """Start queue for compute engine. Wraps ue_arithmetic_op with UE_MODE.
         Args:
             fmax_context_addr: fmax_context_addr
             vector_sram_start_addr: vector_sram_start_addr
             output_sram_wb_addr: output_sram_wb_addr
             N: N
+            lalu_a: optional 16-bit LALU additive offset for MODE_RECIP (1 / (a + sum));
+                default 0 preserves legacy 1 / sum.
+            epsilon: optional nonnegative denominator epsilon encoded as BF16 ``lalu_a``
+                for ``1 / (epsilon + sum(exp))`` to avoid ``1/0`` instability on all-masked
+                or underflowing rows; mutually exclusive with nonzero ``lalu_a``.
         """
         formats = self._resolve_tensor_formats(formats)
+        exp_formats = formats.with_formats(output=StorageFormat.FP16)
+        if epsilon is not None:
+            if lalu_a != 0:
+                raise ValueError(
+                    "start_queue_for_bf16_softmax_operation: pass either lalu_a or epsilon, not both")
+            lalu_a = self._encode_lalu_a_epsilon("start_queue_for_bf16_softmax_operation", epsilon)
+            if lalu_a:
+                exp_formats = exp_formats.with_formats(params=StorageFormat.BF16)
         vector_uram_type, vector_uram_start_addr = self.sram_address_to_uram_address(vector_sram_start_addr)
         assert vector_uram_type ==  URAM_SECTION.URAM_A, f"vector_sram_start_addr must be in URAM_A hex(vector_uram_start_addr)={hex(vector_sram_start_addr)}"
 
@@ -4015,9 +4028,9 @@ class UnifiedEngine:
             BROADCAST_MODE.FMAX_NEGATE.value,  # broadcast_mode
             0,  # max_clear_en
             1,  # stride_z
-            0,  # lalu_a
+            lalu_a,  # lalu_a
             0,  # lalu_b
-            LALU_MODE.MODE_RECIP.value,  # lalu_mode: 1/sum
+            LALU_MODE.MODE_RECIP.value,  # lalu_mode: 1/(a + sum)
             self.float_to_bf19(1.0),  # scalar: 1.0 in bf19 format
             vector_uram_type.value,
             0,  # uram_dst_addr
@@ -4032,7 +4045,7 @@ class UnifiedEngine:
             0,  # dma_length
             0,  # output_size
             fmax_context_addr=fmax_context_addr,
-            formats=formats.with_formats(output=StorageFormat.FP16),
+            formats=exp_formats,
         )
 
         output_uram_type, output_uram_addr = self.sram_address_to_uram_address(output_sram_wb_addr)
@@ -4050,15 +4063,15 @@ class UnifiedEngine:
         )
 
     def start_queue_for_bf16_rms_mean(self, vector_sram_start_addr: int, N: int,
-                                      *, bias_adder_en: bool = False,
+                                      *, lalu_a: int = 0,
                                       formats: Optional[TensorFormats] = None) -> None:
         """
         Start queue for RMS mean operation. Wraps ue_arithmetic_op with UE_MODE.
         Args:
             vector_uram_start_addr: vector_uram_start_addr
             N: number of elements in the vector
-            bias_adder_en: add bias BRAM element zero to the complete sum before
-                RSQRT; callers must preload N * epsilon for epsilon-aware RMSNorm.
+            lalu_a: optional 16-bit LALU additive offset for MODE_RSQRT
+                (sqrt(N) / sqrt(a + sum(x_i^2))); default 0 preserves legacy behavior.
         """
         formats = self._resolve_tensor_formats(formats)
         row_size = (N + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE
@@ -4070,9 +4083,9 @@ class UnifiedEngine:
             0,  # broadcast_mode
             0,  # max_clear_en
             1,  # stride_z
-            0,  # lalu_a
+            lalu_a,  # lalu_a
             0,  # lalu_b
-            LALU_MODE.MODE_RSQRT.value,  # lalu_mode gets sqrt(N) / sqrt(sum(x_i^2))
+            LALU_MODE.MODE_RSQRT.value,  # lalu_mode gets sqrt(N) / sqrt(a + sum(x_i^2))
             self.float_to_bf19(float(math.sqrt(N))),  # BF19 scalar (sqrt(N))
             vector_uram_type.value,  # uram_section
             0,  # uram_dst_addr
@@ -4087,17 +4100,19 @@ class UnifiedEngine:
             0,  # dma_length
             0,  # output_size
             formats=formats,
-            bias_adder_en=int(bias_adder_en),
         )
 
     def start_queue_for_bf16_layer_norm_mean(self, vector_sram_start_addr: int, zeros_sram_start_addr: int, N: int,
-                                             *, formats: Optional[TensorFormats] = None) -> None:
+                                             *, lalu_a: int = 0,
+                                             formats: Optional[TensorFormats] = None) -> None:
         """
         Start queue for layer norm mean operation. Wraps ue_arithmetic_op with UE_MODE.
         Args:
             vector_sram_start_addr: vector_sram_start_addr
             zeros_sram_start_addr: zeros_sram_start_addr
             N: number of elements in the vector
+            lalu_a: optional 16-bit LALU additive offset for MODE_RECIP (sum / (a + N));
+                default 0 preserves legacy sum / N.
         """
         formats = self._resolve_tensor_formats(formats)
         row_size = (N + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE
@@ -4111,9 +4126,9 @@ class UnifiedEngine:
             0,  # broadcast_mode
             0,  # clear_max_en
             1,  # stride_z
-            0,  # lalu_a
+            lalu_a,  # lalu_a
             0,  # lalu_b
-            LALU_MODE.MODE_RECIP.value,  # lalu_mode (computes 1/sum)
+            LALU_MODE.MODE_RECIP.value,  # lalu_mode (computes sum / (a + N))
             self.float_to_bf19(float(N)),  # BF19 scalar (n)
             vector_uram_type.value,  # uram_section
             0,  # uram_dst_addr
@@ -4132,166 +4147,34 @@ class UnifiedEngine:
 
     # SRAM only version of rms norm core
     def rms_norm_core(self, vector_sram_start_addr: int, output_sram_wb_addr: int, N: int, gamma_sram_start_addr: int = None,
-                      *, formats: Optional[TensorFormats] = None) -> None:
-        """ Core RMS norm: normalizes vector x -> x / rms(x).
+                      *, epsilon: Optional[float] = None,
+                      formats: Optional[TensorFormats] = None) -> None:
+        """ Core RMS norm: normalizes vector x -> x / sqrt(mean(x^2) [+ epsilon]) * gamma.
         Args:
             vector_sram_start_addr: SRAM address of input vector (must be URAM_A: 0x00000-0x7FFFF)
             output_sram_wb_addr: SRAM address for normalized output
             gamma_sram_start_addr: SRAM address for gamma
-            beta_sram_start_addr: SRAM address for beta
             N: number of elements
+            epsilon: optional nonnegative epsilon added as ``N * epsilon`` via LALU
+                ``param_a`` on the RSQRT step (no bias BRAM). Default ``None`` keeps
+                ``lalu_a = 0``.
         """
 
         formats = self._resolve_tensor_formats(formats)
-        self.start_queue_for_bf16_rms_mean(vector_sram_start_addr, N, formats=formats)
+        lalu_a = self._norm_epsilon_lalu_a("rms_norm_core", N, epsilon) if epsilon is not None else 0
+        rms_formats = formats.with_formats(params=StorageFormat.BF16) if lalu_a else formats
+        self.start_queue_for_bf16_rms_mean(vector_sram_start_addr, N, lalu_a=lalu_a, formats=rms_formats)
         self.start_queue_broadcast(UE_MODE.MUL_BROADCAST, BROADCAST_MODE.LALU_RESULT, vector_sram_start_addr, output_sram_wb_addr, N, formats=formats) # use 1/rms(x) result from LALU
         if gamma_sram_start_addr is not None:
             self.eltwise_mul_core(output_sram_wb_addr, gamma_sram_start_addr, output_sram_wb_addr, N, formats=formats.with_formats(a=formats.output))
 
 
-    def rms_norm_core_dram_pbi(self, M: int, N: int, A_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int, GAMMA_DRAM_ADDR: int, gpr_M_reg: int,
-                               gpr_a_addr: Optional[int] = None, gpr_out_addr: Optional[int] = None, gpr_gamma_addr: Optional[int] = None) -> int:
-        # DEPRECATED REFERENCE ONLY: deliberately unreachable, even under ``python -O``.
-        raise RuntimeError("rms_norm_core_dram_pbi is deprecated; use rms_norm_core_dram_dynamic")
-        """
-        Core RMS norm: normalizes vector x -> x / rms(x).
-
-        **No M-direction tiling:** Outer ``loop_start`` uses **two PBI pointer rows** only—input row
-        DMA and output row writeback—with consecutive DRAM stride ``N * 2``. RMS, broadcast scale,
-        and gamma multiply reuse the same fixed-SRAM sequence as :meth:`rms_norm_core` (no UE PBI
-        pointers).
-
-        **Batch dimension / M (dynamic, required):**
-        ``gpr_M_reg`` is a **required** GPR index 1..15 holding the runtime row count. Caller must
-        prime that register beforehand (typically with ``ADD_SET``). The hardware loop runs for
-        whatever value that register holds at execute time; ``M`` is still required as a
-        compile-time argument purely for FLOPs accounting / asserts — the captured program contains
-        no static reference to ``M``.
-
-        **DRAM base addresses (optional dynamic):** ``gpr_a_addr`` (input rows), ``gpr_out_addr``
-        (output rows) and ``gpr_gamma_addr`` (gamma vector) are optional GPR indices (1..63). When
-        given, that base is sourced from the GPR (word address = ``byte >> 3``) instead of the
-        literal, so one captured program serves any placement. Input/output are looped PBI pointers
-        (PBI_MODE_REG override); the legacy dynamic gamma preload is no longer supported. ``None`` → literal,
-        no extra instruction. See :meth:`eltwise_core_dram_pbi`.
-
-        Caller must have start_capture() active.
-        """
-        assert M >= 1, "rms_norm_core_dram_pbi() requires M >= 1"
-        if not (1 <= gpr_M_reg <= 15):
-            raise ValueError(f"rms_norm_core_dram_pbi: gpr_M_reg must be a GPR index 1..15, got {gpr_M_reg}")
-        self._validate_addr_gprs("rms_norm_core_dram_pbi", gpr_M_reg, {
-            "gpr_a_addr": gpr_a_addr, "gpr_out_addr": gpr_out_addr, "gpr_gamma_addr": gpr_gamma_addr,
-        })
-
-        vector_sram_addr = 0x00000
-        gamma_sram_addr = URAM_B_BASE
-
-        self.accelerator_memory_to_sram(accelerator_dram_address=GAMMA_DRAM_ADDR,
-                                        sram_address=gamma_sram_addr,
-                                        element_size=N,
-                                        general_reg_src=gpr_gamma_addr)
-
-        assert self.is_capture_on, "rms_norm_core_dram_pbi() requires active capture"
-        assert N % UE_VECTOR_SIZE == 0, f"rms_norm_core_dram_pbi() requires N to be a multiple of UE_VECTOR_SIZE, got N={N}"
-        if N > URAM_NEAR_FULL_ELEMENTS:
-            raise ValueError(
-                f"rms_norm_core_dram_pbi: N={N} exceeds URAM_NEAR_FULL_ELEMENTS={URAM_NEAR_FULL_ELEMENTS} "
-                "(one row must fit staging)."
-            )
-
-        bytes_per_element = 2
-        row_bytes = N * bytes_per_element
-
-        vector_uram_type, vector_uram_start_addr = self.sram_address_to_uram_address(vector_sram_addr)
-        gamma_uram_type, _ = self.sram_address_to_uram_address(gamma_sram_addr)
-        assert vector_uram_type == URAM_SECTION.URAM_A, f"vector_sram_addr must be in URAM_A, got {hex(vector_sram_addr)}"
-        assert gamma_uram_type == URAM_SECTION.URAM_B, f"gamma_sram_addr must be in URAM_B, got {hex(gamma_sram_addr)}"
-
-        row_load_ptr = self.alloc_inst_ptr()
-        row_store_ptr = self.alloc_inst_ptr()
-
-        self.generate_instruction_pbi_init(
-            dram_shared_addr=A_DRAM_ADDR,
-            dma_length=row_bytes,
-            output_size=0,
-            uram_length=0,
-            uram_a_start_addr=0,
-            uram_b_start_addr=0,
-            uram_wb_addr=0,
-            uram_dst_addr=vector_uram_start_addr,
-            fmax_context_addr=0,
-            inst_pointer_idx=row_load_ptr,
-        )
-        self.generate_instruction_pbi_init(
-            dram_shared_addr=OUTPUT_DRAM_ADDR,
-            dma_length=row_bytes,
-            output_size=0,
-            uram_length=0,
-            uram_a_start_addr=vector_uram_start_addr,
-            uram_b_start_addr=vector_uram_start_addr,
-            uram_wb_addr=0,
-            uram_dst_addr=0,
-            fmax_context_addr=0,
-            inst_pointer_idx=row_store_ptr,
-        )
-
-        # Optional: source the input/output pointer bases from GPRs (word addr) once before the loop.
-        if gpr_a_addr is not None:
-            self._pbi_override_dram_base_from_gpr(row_load_ptr, gpr_a_addr)
-        if gpr_out_addr is not None:
-            self._pbi_override_dram_base_from_gpr(row_store_ptr, gpr_out_addr)
-
-        program_dram_start_addr = self.get_program_dram_addr()
-        cur_inst_count = self.capture_count
-        jump_target_word_addr = ue_35bit_addr_shifter(
-            program_dram_start_addr + (cur_inst_count + 1) * INSTRUCTION_SIZE_BYTES
-        )
-        self.generate_instruction_jump_abs(jump_target_word_addr)
-        self.loop_start(loop_cnt=M, gpr_loop_cnt=gpr_M_reg)
-
-        self.accelerator_memory_to_sram(
-            accelerator_dram_address=row_bytes,
-            sram_address=vector_sram_addr,
-            element_size=0,
-            inst_pointer_idx=row_load_ptr,
-        )
-
-        self.start_queue_for_bf16_rms_mean(vector_sram_addr, N)
-        self.start_queue_broadcast(
-            UE_MODE.MUL_BROADCAST,
-            BROADCAST_MODE.LALU_RESULT,
-            vector_sram_addr,
-            vector_sram_addr,
-            N,
-        )
-        self.eltwise_mul_core(vector_sram_addr, gamma_sram_addr, vector_sram_addr, N)
-
-        self.sram_to_accelerator_memory(
-            sram_address=vector_sram_addr,
-            accelerator_dram_address=row_bytes,
-            element_size=0,
-            inst_pointer_idx=row_store_ptr,
-        )
-
-        outer_loop_size = self.loop_end()
-        m_src = f"GPR[{gpr_M_reg}]" if gpr_M_reg is not None else str(M)
-        print(f"RMS norm PBI outer loop body size: {outer_loop_size} (one row × trips={m_src}, N={N})")
-        assert outer_loop_size <= 256, (
-            f"Outer loop body size {outer_loop_size} is greater than i-cache size of 256 instructions"
-        )
-
-        self.release_inst_ptr(row_store_ptr)
-        self.release_inst_ptr(row_load_ptr)
-
-        total_flops = 3 * M * N + M * N  # RMS + gamma mul
-        return total_flops
-
     def rms_norm_core_dram_dynamic(self, M: int, N: int, A_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int, GAMMA_DRAM_ADDR: int,
                                    gpr_M_reg: int, gpr_N_reg: int, gpr_sqrt_n_reg: int, gpr_rms_scale_reg: Optional[int] = None,
                                    gpr_a_addr: Optional[int] = None, gpr_out_addr: Optional[int] = None,
                                    gpr_gamma_addr: Optional[int] = None,
-                                   *, formats: Optional[TensorFormats] = None) -> int:
+                                   *, epsilon: Optional[float] = None, epsilon_n: Optional[int] = None,
+                                   formats: Optional[TensorFormats] = None) -> int:
         """RMS norm — runtime M (batch) and runtime ``sqrt(N)`` scalar, N baked at capture (chunk-tiled).
 
         Batches up to ``U = min(URAM_A capacity, 16)`` rows per DMA transfer and runs the per-row
@@ -4354,6 +4237,15 @@ class UnifiedEngine:
         for _nm, _rg in (("gpr_a_addr", gpr_a_addr), ("gpr_out_addr", gpr_out_addr), ("gpr_gamma_addr", gpr_gamma_addr)):
             if _rg is not None and _rg in (gpr_N_reg, gpr_sqrt_n_reg):
                 raise ValueError(f"{fn}: {_nm}={_rg} collides with gpr_N_reg/gpr_sqrt_n_reg")
+        if epsilon_n is not None and epsilon is None:
+            raise ValueError(f"{fn}: epsilon_n given without epsilon")
+        lalu_a = 0
+        if epsilon is not None:
+            if epsilon_n is None:
+                epsilon_n = N
+            if not isinstance(epsilon_n, int) or not (1 <= epsilon_n <= N):
+                raise ValueError(f"{fn}: epsilon_n must be an integer in 1..N={N}, got {epsilon_n}")
+            lalu_a = self._norm_epsilon_lalu_a(fn, epsilon_n, epsilon)
         assert self.is_capture_on, f"{fn}() requires active capture"
 
         vector_sram_addr = 0x00000   # URAM_A
@@ -4436,20 +4328,21 @@ class UnifiedEngine:
                 self.generate_instruction_mul32_reg(dma_len_reg, rows_take_reg, rowb_reg)
 
         output_a_formats = formats.with_formats(a=formats.output)
+        rms_formats = formats.with_formats(params=StorageFormat.BF16) if lalu_a else formats
 
         def _rms_row(sram, row_idx):
             # RMS-mean is UE_PBI so its complete pointer row supplies the runtime scalar and URAM
             # state. The descriptor's Y field is the post-op pointer increment; the final row wraps
             # the pointer to row zero for the next hardware-loop iteration.
-            # 3 ops per row: RMS-mean (RSQRT scalar=sqrt(N) ->
-            # sqrt(N)/sqrt(sum(x^2)) = 1/rms), broadcast scale by that LALU result, gamma multiply.
+            # 3 ops per row: RMS-mean (RSQRT scalar=sqrt(N), param_a=BF16(epsilon_n*eps) ->
+            # sqrt(N)/sqrt(a + sum(x^2)) = 1/sqrt(mean(x^2)+eps)), broadcast scale, gamma multiply.
             # Caller uploads a plain gamma -- no gamma*sqrt(N) re-rounding.
             y_delta = row_size if row_idx < U - 1 else -((U - 1) * row_size)
             self.ue_arithmetic_op(
-                0, 0, 0, 0, 0, LALU_MODE.MODE_RSQRT.value, 0,
+                0, 0, 0, lalu_a, 0, LALU_MODE.MODE_RSQRT.value, 0,
                 URAM_SECTION.URAM_A.value, 0, 0, URAM_WRITE_SRC.URAM_WB_DISABLE.value,
                 UE_MODE.RMS, 0, y_delta, 0, 0, 0, 0, 0,
-                inst_pointer_idx=rms_ptr, formats=formats)
+                inst_pointer_idx=rms_ptr, formats=rms_formats)
             self.start_queue_broadcast(UE_MODE.MUL_BROADCAST, BROADCAST_MODE.LALU_RESULT, sram, sram, N, formats=formats)
             self.eltwise_mul_core(sram, gamma_sram_addr, sram, N, formats=output_a_formats)
 
@@ -4499,11 +4392,20 @@ class UnifiedEngine:
         return 3 * M * N + M * N  # RMS + gamma mul
 
     def rms_norm_core_dram_legacy(self, M: int, N: int, A_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int, GAMMA_DRAM_ADDR: int,
-                                  *, formats: Optional[TensorFormats] = None) -> None:
+                                  *, epsilon: Optional[float] = None,
+                                  formats: Optional[TensorFormats] = None) -> None:
         """
         Legacy RMS-norm DRAM path that emits one software-unrolled row op sequence per row.
+
+        ``epsilon`` (default ``None``: epsilon-free, ``lalu_a = 0``) computes
+        ``x * rsqrt(mean(x**2) + epsilon) * gamma`` by passing BF16 ``N * epsilon``
+        via LALU ``param_a`` on the RSQRT step (no bias BRAM or params DRAM usage).
         """
         formats = self._resolve_tensor_formats(formats)
+        if epsilon is not None:
+            if not isinstance(N, int) or N < UE_VECTOR_SIZE or N % UE_VECTOR_SIZE:
+                raise ValueError(f"rms_norm_core_dram_legacy: N must be a positive multiple of {UE_VECTOR_SIZE} with epsilon")
+            self._norm_epsilon_lalu_a("rms_norm_core_dram_legacy", N, epsilon)
         vector_sram_addr = 0x00000
         gamma_sram_addr = URAM_B_BASE
 
@@ -4520,7 +4422,8 @@ class UnifiedEngine:
                                             sram_address=vector_sram_addr,
                                             element_size=m_take * N)
             for j in range(m_take):
-                self.rms_norm_core(vector_sram_addr + j * N * 2, vector_sram_addr + j * N * 2, N, gamma_sram_addr, formats=formats)
+                self.rms_norm_core(vector_sram_addr + j * N * 2, vector_sram_addr + j * N * 2, N, gamma_sram_addr,
+                                   epsilon=epsilon, formats=formats)
 
             self.sram_to_accelerator_memory(sram_address=vector_sram_addr,
                                             accelerator_dram_address=OUTPUT_DRAM_ADDR + i * N * 2,
@@ -4530,26 +4433,51 @@ class UnifiedEngine:
         total_flops = 3 * M * N + M * N # exp(x), sum(x), broadcast_mul, eltwise_mul(gamma)
         return total_flops
 
+    def _encode_lalu_a_epsilon(self, fn: str, value: float, *, label: str = "epsilon") -> int:
+        """Encode a nonnegative scalar offset as a 16-bit BF16 ``lalu_a`` word."""
+        value = float(value)
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{fn}: {label} must be finite and nonnegative")
+        if value == 0.0:
+            return 0
+        bf16 = torch.tensor(value, dtype=torch.bfloat16)
+        if not torch.isfinite(bf16).item() or bf16.item() == 0:
+            raise ValueError(f"{fn}: {label} is outside BF16 range")
+        return int(bf16.view(torch.uint16).item())
+
+    def _norm_epsilon_lalu_a(self, fn: str, N: int, epsilon: float) -> int:
+        """Return the 16-bit BF16 ``lalu_a`` encoding of ``N * epsilon``.
+
+        Shared by all epsilon-aware RMSNorm and LayerNorm paths. Passed directly
+        through LALU ``param_a`` on the RSQRT step (``sqrt(N) / sqrt(a + sum(x^2))``),
+        with zero bias BRAM traffic and zero params DRAM allocation.
+        """
+        epsilon = float(epsilon)
+        if not math.isfinite(epsilon) or epsilon < 0:
+            raise ValueError(f"{fn}: epsilon must be finite and nonnegative")
+        if epsilon == 0.0:
+            return 0
+        bf16 = torch.tensor(N * epsilon, dtype=torch.bfloat16)
+        if not torch.isfinite(bf16).item() or bf16.item() == 0:
+            raise ValueError(f"{fn}: N * epsilon is outside BF16 range")
+        return int(bf16.view(torch.uint16).item())
+
     def rms_norm_core_dram_epsilon(self, M: int, N: int, A_DRAM_ADDR: int,
                                    OUTPUT_DRAM_ADDR: int, GAMMA_DRAM_ADDR: int,
-                                   epsilon: float = 1e-6) -> int:
+                                   epsilon: float = 1e-6,
+                                   *, formats: Optional[TensorFormats] = None) -> int:
         """Capture row-wise ``x * rsqrt(mean(x**2) + epsilon) * gamma``.
 
-        Adds ``N * epsilon`` once, after the complete squared-sum reduction and
-        before LALU RSQRT, using the existing bias adder. The RSQRT scalar is
-        ``sqrt(N)``. Constants and gamma use BF16 storage, with the normal BF19
-        reduction/LALU arithmetic and BF16 intermediate writebacks; this is the
-        epsilon-aware formula, not a promise of FP32-identical results. Gamma is
-        the learned multiplier directly (there is no implicit addition of one).
+        Adds ``N * epsilon`` once inside LALU ``MODE_RSQRT`` via ``param_a``
+        (``sqrt(N) / sqrt(a + sum(x**2))``), using zero bias BRAM and zero params
+        DRAM allocation. Constants and gamma use BF16 storage by default, with the
+        normal BF19 reduction/LALU arithmetic and BF16 intermediate writebacks.
+        Gamma is the learned multiplier directly (no implicit addition of one).
 
         M and N are capture-time dimensions. N must be a whole number of engine
         vectors and fit one URAM bank. Input and output may be the same matrix.
-        Like weight upload, the first call for an (N, epsilon) pair performs a
-        host DMA write of a cached 64-byte constant in the params allocator.
-        The captured program reloads that constant into bias BRAM on every call,
-        so intervening operations may freely use bias BRAM. All URAM staging and
-        bias BRAM contents are scratch. Existing epsilon-free helpers are unchanged.
         """
+        formats = self._resolve_tensor_formats(formats)
         if not isinstance(M, int) or M < 1:
             raise ValueError("rms_norm_core_dram_epsilon: M must be a positive integer")
         if not isinstance(N, int) or N < UE_VECTOR_SIZE or N % UE_VECTOR_SIZE:
@@ -4557,39 +4485,21 @@ class UnifiedEngine:
                 f"rms_norm_core_dram_epsilon: N must be a positive multiple of {UE_VECTOR_SIZE}")
         if N > URAM_NEAR_FULL_ELEMENTS:
             raise ValueError("rms_norm_core_dram_epsilon: N must fit one URAM bank")
-        epsilon = float(epsilon)
-        if not math.isfinite(epsilon) or epsilon < 0:
-            raise ValueError("rms_norm_core_dram_epsilon: epsilon must be finite and nonnegative")
+        lalu_a = self._norm_epsilon_lalu_a("rms_norm_core_dram_epsilon", N, epsilon)
+        rms_formats = formats.with_formats(params=StorageFormat.BF16) if lalu_a else formats
 
-        bias = torch.tensor(N * epsilon, dtype=torch.bfloat16)
-        if not torch.isfinite(bias).item() or (epsilon > 0 and bias.item() == 0):
-            raise ValueError("rms_norm_core_dram_epsilon: N * epsilon is outside BF16 range")
-        key = (N, epsilon)
-        bias_dram_addr = self._rms_epsilon_constants.get(key)
-        if bias_dram_addr is None:
-            # One full beat on either supported AXI width. Only element zero is
-            # consumed, because each row RMS operation resets the bias address.
-            constant = torch.zeros(32, dtype=torch.bfloat16)
-            constant[0] = bias
-            bias_dram_addr = self.allocate_params_dram(64, align_bytes=64)
-            written = self.dma_write(self.h2c_device, bias_dram_addr, constant, 64)
-            if written != 64:
-                raise RuntimeError(
-                    f"RMS epsilon constant DMA wrote {written} of 64 bytes at {bias_dram_addr:#x}")
-            self._rms_epsilon_constants[key] = bias_dram_addr
-
-        self.accelerator_memory_to_bias_sram(bias_dram_addr, 32)
         self.accelerator_memory_to_sram(GAMMA_DRAM_ADDR, URAM_B_BASE, N)
         chunk_size = min(URAM_NEAR_FULL_ELEMENTS // N, M)
         for row_start, rows_take in self.chunk_ranges(M, chunk_size):
             self.accelerator_memory_to_sram(A_DRAM_ADDR + row_start * N * 2, 0, rows_take * N)
             for row in range(rows_take):
                 row_sram_addr = row * N * 2
-                self.start_queue_for_bf16_rms_mean(row_sram_addr, N, bias_adder_en=True)
+                self.start_queue_for_bf16_rms_mean(row_sram_addr, N, lalu_a=lalu_a, formats=rms_formats)
                 self.start_queue_broadcast(
                     UE_MODE.MUL_BROADCAST, BROADCAST_MODE.LALU_RESULT,
-                    row_sram_addr, row_sram_addr, N)
-                self.eltwise_mul_core(row_sram_addr, URAM_B_BASE, row_sram_addr, N)
+                    row_sram_addr, row_sram_addr, N, formats=formats)
+                self.eltwise_mul_core(row_sram_addr, URAM_B_BASE, row_sram_addr, N,
+                                      formats=formats.with_formats(a=formats.output))
             self.sram_to_accelerator_memory(
                 0, OUTPUT_DRAM_ADDR + row_start * N * 2, rows_take * N)
         return 4 * M * N
@@ -4601,8 +4511,14 @@ class UnifiedEngine:
                            gpr_a_addr: Optional[int] = None, gpr_out_addr: Optional[int] = None,
                            gpr_gamma_addr: Optional[int] = None,
                            gpr_sqrt_n_reg: Optional[int] = None,
-                           *, formats: Optional[TensorFormats] = None) -> int:
+                           *, epsilon: Optional[float] = None, epsilon_n: Optional[int] = None,
+                           formats: Optional[TensorFormats] = None) -> int:
         """RMS norm DRAM entrypoint; dispatches on whether any runtime register is supplied:
+
+        ``epsilon`` (keyword-only, default ``None`` = epsilon-free, ``lalu_a = 0``) computes
+        ``x * rsqrt(mean(x**2) + epsilon) * gamma`` on either path via LALU ``param_a``
+        (``N * epsilon`` added inside ``MODE_RSQRT``; no bias BRAM). ``epsilon_n`` (dynamic
+        path only, default ``N``) is the real unpadded row length matching ``gpr_sqrt_n_reg``.
 
         - **Any** of ``gpr_M_reg`` / ``gpr_N_reg`` / ``gpr_sqrt_n_reg`` (or a GPR DRAM base):
           :meth:`rms_norm_core_dram_dynamic` — runtime **M** and a runtime ``sqrt(N)`` RSQRT scalar.
@@ -4637,229 +4553,59 @@ class UnifiedEngine:
                 gpr_M_reg=gpr_M_reg, gpr_N_reg=gpr_N_reg, gpr_sqrt_n_reg=gpr_sqrt_n_reg,
                 gpr_rms_scale_reg=gpr_rms_scale_reg,
                 gpr_a_addr=gpr_a_addr, gpr_out_addr=gpr_out_addr, gpr_gamma_addr=gpr_gamma_addr,
+                epsilon=epsilon, epsilon_n=epsilon_n,
                 formats=formats,
             )
             for _ in _seeded:
                 self.release_isa_reg()
             return result
 
+        if epsilon_n is not None and epsilon is None:
+            raise ValueError("rms_norm_core_dram: epsilon_n given without epsilon")
+        if epsilon_n is not None and epsilon_n != N:
+            raise ValueError("rms_norm_core_dram: epsilon_n != N needs the dynamic path")
         return self.rms_norm_core_dram_legacy(
             M=M,
             N=N,
             A_DRAM_ADDR=A_DRAM_ADDR,
             OUTPUT_DRAM_ADDR=OUTPUT_DRAM_ADDR,
             GAMMA_DRAM_ADDR=GAMMA_DRAM_ADDR,
+            epsilon=epsilon,
             formats=formats,
         )
 
     # we need a layer norm core that takes in a vector and outputs a vector
     def layer_norm_core(self, vector_sram_start_addr: int, output_sram_wb_addr: int, N: int, zeros_sram_start_addr: int = None, input_gamma_sram_start_addr: int = None, input_beta_sram_start_addr: int = None,
-                        *, formats: Optional[TensorFormats] = None) -> None:
+                        *, epsilon: Optional[float] = None,
+                        formats: Optional[TensorFormats] = None) -> None:
         """
-        Core layer norm: normalizes vector x -> x / rms(x).
+        Core layer norm: x -> (x - mean(x)) / sqrt(var(x) [+ epsilon]) * gamma + beta.
         Args:
-            M: number of rows in the input matrix
-            N: number of columns in the input matrix
             vector_sram_start_addr: vector_sram_start_addr
             output_sram_wb_addr: output_sram_wb_addr
             N: number of elements
+            zeros_sram_start_addr: a zero vector in URAM_B (the mean reduce's B operand)
             input_gamma_sram_start_addr: input_gamma_sram_start_addr
             input_beta_sram_start_addr: input_beta_sram_start_addr
+            epsilon: optional nonnegative epsilon added as BF16 ``N * epsilon`` via LALU
+                ``param_a`` on the RMS RSQRT step (no bias BRAM). Default ``None`` keeps
+                ``lalu_a = 0``.
         """
 
         formats = self._resolve_tensor_formats(formats)
+        lalu_a = self._norm_epsilon_lalu_a("layer_norm_core", N, epsilon) if epsilon is not None else 0
         self.start_queue_for_bf16_layer_norm_mean(vector_sram_start_addr, zeros_sram_start_addr, N, formats=formats)
         self.start_queue_broadcast(UE_MODE.ADD_BROADCAST, BROADCAST_MODE.LALU_RESULT_NEGATE, vector_sram_start_addr, output_sram_wb_addr, N, formats=formats) # use 1/rms(x) result from LALU
-        self.start_queue_for_bf16_rms_mean(output_sram_wb_addr, N, formats=formats.with_formats(a=formats.output))
+        rms_formats = formats.with_formats(a=formats.output)
+        if lalu_a:
+            rms_formats = rms_formats.with_formats(params=StorageFormat.BF16)
+        self.start_queue_for_bf16_rms_mean(output_sram_wb_addr, N, lalu_a=lalu_a, formats=rms_formats)
         self.start_queue_broadcast(UE_MODE.MUL_BROADCAST, BROADCAST_MODE.LALU_RESULT, output_sram_wb_addr, output_sram_wb_addr, N, formats=formats.with_formats(a=formats.output)) # use 1/rms(x) result from LALU
         if input_gamma_sram_start_addr is not None:
             self.eltwise_mul_core(output_sram_wb_addr, input_gamma_sram_start_addr, output_sram_wb_addr, N, formats=formats.with_formats(a=formats.output))
         if input_beta_sram_start_addr is not None:
             self.eltwise_add_core(output_sram_wb_addr, input_beta_sram_start_addr, output_sram_wb_addr, N, formats=formats.with_formats(a=formats.output))
 
-
-    def layer_norm_core_dram_pbi(self, M: int, N: int, A_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
-                                 GAMMA_DRAM_ADDR: int = None, BETA_DRAM_ADDR: int = None,
-                                 gpr_M_reg: int = None, ZEROS_DRAM_ADDR: int = None,
-                                 gpr_a_addr: Optional[int] = None, gpr_out_addr: Optional[int] = None,
-                                 gpr_gamma_addr: Optional[int] = None, gpr_beta_addr: Optional[int] = None) -> int:
-        # DEPRECATED REFERENCE ONLY: deliberately unreachable, even under ``python -O``.
-        raise RuntimeError("layer_norm_core_dram_pbi is deprecated; use layer_norm_core_dram_dynamic")
-        """PBI-backed layer norm.  Matches the legacy's chunk-tiled DMA granularity so performance
-        is on par, while the captured program shrinks from ~M*6 instructions to ~chunk_size*6+4.
-
-        **DMA chunk tiling (key to performance):**
-        The legacy path loads ``chunk_size = min(URAM_NEAR_FULL_ELEMENTS // N, M)`` rows per DMA
-        call to amortise per-transfer overhead.  This PBI path does the same: each loop iteration
-        loads ``chunk_size`` rows in a single DMA, Python-unrolls ``chunk_size`` ``layer_norm_core``
-        calls at different URAM_A offsets, then stores ``chunk_size`` rows in a single DMA.
-
-        **Batch dimension (gpr_M_reg):**
-        ``gpr_M_reg`` is a GPR index 1..15.  The caller must prime it with the number of **chunks**
-        ``M // chunk_size``, *not* with ``M`` directly.  ``chunk_size`` is
-        ``min(URAM_NEAR_FULL_ELEMENTS // N, M)``; both the caller and this function compute it from
-        the same formula so they agree.  ``M`` itself is only used for FLOPs accounting and the
-        ``M % chunk_size == 0`` assertion.
-
-        Caller must have start_capture() active.
-        """
-        assert M >= 1, "layer_norm_core_dram_pbi() requires M >= 1"
-        if not (1 <= gpr_M_reg <= 15):
-            raise ValueError(f"layer_norm_core_dram_pbi: gpr_M_reg must be a GPR index 1..15, got {gpr_M_reg}")
-        self._validate_addr_gprs("layer_norm_core_dram_pbi", gpr_M_reg, {
-            "gpr_a_addr": gpr_a_addr, "gpr_out_addr": gpr_out_addr,
-            "gpr_gamma_addr": gpr_gamma_addr, "gpr_beta_addr": gpr_beta_addr,
-        })
-        if gpr_gamma_addr is not None and GAMMA_DRAM_ADDR is None:
-            raise ValueError("layer_norm_core_dram_pbi: gpr_gamma_addr given but GAMMA_DRAM_ADDR is None")
-        if gpr_beta_addr is not None and BETA_DRAM_ADDR is None:
-            raise ValueError("layer_norm_core_dram_pbi: gpr_beta_addr given but BETA_DRAM_ADDR is None")
-        assert self.is_capture_on, "layer_norm_core_dram_pbi() requires active capture"
-        assert N % UE_VECTOR_SIZE == 0, f"layer_norm_core_dram_pbi() requires N to be a multiple of {UE_VECTOR_SIZE}, got N={N}"
-        if N > URAM_NEAR_FULL_ELEMENTS:
-            raise ValueError(
-                f"layer_norm_core_dram_pbi: N={N} exceeds URAM_NEAR_FULL_ELEMENTS={URAM_NEAR_FULL_ELEMENTS} "
-                "(one row must fit in URAM_A staging)."
-            )
-
-        bpe = 2
-        row_bytes = N * bpe
-
-        # ops_per_row: number of ISA instructions layer_norm_core emits for one row.
-        # 4 queue ops (mean, subtract, rms, scale) + 1 per optional param.
-        ops_per_row = 4 + (1 if GAMMA_DRAM_ADDR is not None else 0) + (1 if BETA_DRAM_ADDR is not None else 0)
-        # I-cache is 256 instructions.  Loop body = 1 (pbi_load) + chunk_size*ops_per_row
-        # + 1 (pbi_store) + 2 (loop_end add_dec + jump) = chunk_size*ops_per_row + 4.
-        max_chunk_from_icache = (256 - 4) // ops_per_row
-
-        # Largest divisor of M that satisfies both the URAM capacity and the i-cache limit.
-        ideal = min(URAM_NEAR_FULL_ELEMENTS // N, M, max_chunk_from_icache)
-        chunk_size = ideal
-        while M % chunk_size != 0:
-            chunk_size -= 1  # guaranteed to terminate; M % 1 == 0 always
-        n_chunks    = M // chunk_size
-        chunk_bytes = chunk_size * row_bytes
-
-        # URAM_A: chunk_size input/output rows per iteration
-        # URAM_B: zeros | gamma (opt) | beta (opt) — static, loaded once before the loop
-        vector_sram_addr = 0x00000
-        zeros_sram_addr  = URAM_B_BASE
-        params_sram_addr = zeros_sram_addr + N * bpe
-
-        gamma_sram_addr = None
-        beta_sram_addr  = None
-
-        if ZEROS_DRAM_ADDR is not None:
-            zeros_dram_addr = ZEROS_DRAM_ADDR          # caller-supplied shared zeros buffer
-        else:
-            zeros_dram_addr = self.get_params_dram_addr()
-            self.allocate_params_dram(N * bpe)
-            self.dma_write(DMA_DEVICE_H2C, zeros_dram_addr, torch.zeros(N, dtype=torch.bfloat16), N * bpe)
-
-        self.accelerator_memory_to_sram(accelerator_dram_address=zeros_dram_addr,
-                                        sram_address=zeros_sram_addr, element_size=N)
-
-        if GAMMA_DRAM_ADDR is not None:
-            gamma_sram_addr = params_sram_addr
-            self.accelerator_memory_to_sram(accelerator_dram_address=GAMMA_DRAM_ADDR,
-                                            sram_address=gamma_sram_addr, element_size=N,
-                                            general_reg_src=gpr_gamma_addr)
-            params_sram_addr += N * bpe
-
-        if BETA_DRAM_ADDR is not None:
-            beta_sram_addr = params_sram_addr
-            self.accelerator_memory_to_sram(accelerator_dram_address=BETA_DRAM_ADDR,
-                                            sram_address=beta_sram_addr, element_size=N,
-                                            general_reg_src=gpr_beta_addr)
-            params_sram_addr += N * bpe
-
-        _, vector_uram_start_addr = self.sram_address_to_uram_address(vector_sram_addr)
-
-        row_load_ptr  = self.alloc_inst_ptr()
-        row_store_ptr = self.alloc_inst_ptr()
-
-        # PBI load: one call advances by chunk_bytes, loading chunk_size rows into URAM_A.
-        self.generate_instruction_pbi_init(
-            dram_shared_addr=A_DRAM_ADDR,
-            dma_length=chunk_bytes,
-            output_size=0, uram_length=0,
-            uram_a_start_addr=0, uram_b_start_addr=0, uram_wb_addr=0,
-            uram_dst_addr=vector_uram_start_addr,
-            fmax_context_addr=0,
-            inst_pointer_idx=row_load_ptr,
-        )
-        # PBI store: reads chunk_size rows from URAM_A (lines 0..chunk_size*N/lanes-1).
-        self.generate_instruction_pbi_init(
-            dram_shared_addr=OUTPUT_DRAM_ADDR,
-            dma_length=chunk_bytes,
-            output_size=0, uram_length=0,
-            uram_a_start_addr=vector_uram_start_addr,
-            uram_b_start_addr=vector_uram_start_addr,
-            uram_wb_addr=0, uram_dst_addr=0, fmax_context_addr=0,
-            inst_pointer_idx=row_store_ptr,
-        )
-
-        # Optional: source the input/output pointer bases from GPRs (word addr) once before the loop.
-        if gpr_a_addr is not None:
-            self._pbi_override_dram_base_from_gpr(row_load_ptr, gpr_a_addr)
-        if gpr_out_addr is not None:
-            self._pbi_override_dram_base_from_gpr(row_store_ptr, gpr_out_addr)
-
-        program_dram_start_addr = self.get_program_dram_addr()
-        cur_inst_count = self.capture_count
-        jump_target_word_addr = ue_35bit_addr_shifter(
-            program_dram_start_addr + (cur_inst_count + 1) * INSTRUCTION_SIZE_BYTES
-        )
-        self.generate_instruction_jump_abs(jump_target_word_addr)
-        # gpr_M_reg holds n_chunks (primed by caller with M // chunk_size).
-        self.loop_start(loop_cnt=n_chunks, gpr_loop_cnt=gpr_M_reg)
-
-        # Load chunk_size rows in one DMA.
-        self.accelerator_memory_to_sram(
-            accelerator_dram_address=chunk_bytes,
-            sram_address=vector_sram_addr,
-            element_size=0,
-            inst_pointer_idx=row_load_ptr,
-        )
-
-        # Python-unroll chunk_size layer_norm_core calls at consecutive URAM_A offsets.
-        # This mirrors what the legacy inner loop does after loading the chunk.
-        for j in range(chunk_size):
-            row_sram = vector_sram_addr + j * row_bytes
-            self.layer_norm_core(
-                vector_sram_start_addr=row_sram,
-                output_sram_wb_addr=row_sram,
-                N=N,
-                zeros_sram_start_addr=zeros_sram_addr,
-                input_gamma_sram_start_addr=gamma_sram_addr,
-                input_beta_sram_start_addr=beta_sram_addr,
-            )
-
-        # Store chunk_size rows in one DMA.
-        self.sram_to_accelerator_memory(
-            sram_address=vector_sram_addr,
-            accelerator_dram_address=chunk_bytes,
-            element_size=0,
-            inst_pointer_idx=row_store_ptr,
-        )
-
-        outer_loop_size = self.loop_end()
-        print(f"Layer norm PBI outer loop body size: {outer_loop_size} "
-            f"({chunk_size} rows/chunk × {n_chunks} chunks=GPR[{gpr_M_reg}], N={N})"
-        )
-        assert outer_loop_size <= 256, (
-            f"Outer loop body {outer_loop_size} instructions exceeds i-cache limit of 256"
-        )
-
-        self.release_inst_ptr(row_store_ptr)
-        self.release_inst_ptr(row_load_ptr)
-
-        total_flops = 5 * M * N
-        if gamma_sram_addr is not None:
-            total_flops += M * N
-        if beta_sram_addr is not None:
-            total_flops += M * N
-        return total_flops
 
     def layer_norm_core_dram_dynamic(self, M: int, N: int, A_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
                                      gpr_M_reg: int, gpr_N_reg: int, gpr_sqrt_n_reg: int,
@@ -4870,8 +4616,18 @@ class UnifiedEngine:
                                      gpr_a_addr: Optional[int] = None, gpr_out_addr: Optional[int] = None,
                                      gpr_gamma_addr: Optional[int] = None, gpr_beta_addr: Optional[int] = None,
                                      gpr_invn_addr: Optional[int] = None, gpr_mask_addr: Optional[int] = None,
-                                     *, formats: Optional[TensorFormats] = None) -> int:
+                                     *, epsilon: Optional[float] = None, epsilon_n: Optional[int] = None,
+                                     formats: Optional[TensorFormats] = None) -> int:
         """Layer norm with runtime M, runtime ``sqrt(N)`` scalar, N baked at capture.
+
+        **Epsilon** (``epsilon``, default ``None`` = the epsilon-free sequence, ``lalu_a = 0``):
+        ``(x - mean) / sqrt(var + epsilon)``, as in :meth:`layer_norm_core_dram_legacy`. The RMS
+        step's RSQRT gives ``sqrt(real_N) / sqrt(a + sum(centered**2))`` where LALU ``param_a``
+        carries BF16 ``epsilon_n * epsilon`` directly in the instruction descriptor (no bias BRAM
+        or params DRAM usage). ``epsilon_n`` must be the real (unpadded) row length that
+        ``gpr_sqrt_n_reg`` carries (default ``N``; pass the unpadded size with ``MASK_DRAM_ADDR``).
+        The offset is baked at capture: a replay with another runtime N gets an effective epsilon
+        of ``epsilon * epsilon_n / runtime_N``.
 
         Chunk-tiled, like :meth:`rms_norm_core_dram_dynamic`: batches up to
         ``U = min(URAM_A capacity, 16)`` rows per DMA and runs the full per-row LayerNorm sequence
@@ -4980,6 +4736,15 @@ class UnifiedEngine:
                          ("gpr_invn_addr", gpr_invn_addr), ("gpr_mask_addr", gpr_mask_addr)):
             if _rg is not None and _rg in (gpr_N_reg, gpr_sqrt_n_reg):
                 raise ValueError(f"{fn}: {_nm}={_rg} collides with gpr_N_reg/gpr_sqrt_n_reg")
+        if epsilon_n is not None and epsilon is None:
+            raise ValueError(f"{fn}: epsilon_n given without epsilon")
+        lalu_a = 0
+        if epsilon is not None:
+            if epsilon_n is None:
+                epsilon_n = N
+            if not isinstance(epsilon_n, int) or not (1 <= epsilon_n <= N):
+                raise ValueError(f"{fn}: epsilon_n must be an integer in 1..N={N}, got {epsilon_n}")
+            lalu_a = self._norm_epsilon_lalu_a(fn, epsilon_n, epsilon)
         assert self.is_capture_on, f"{fn}() requires active capture"
 
         # N baked at capture, M runtime (see class docstring). The mean stays a plain ADD_REDUCE
@@ -5096,12 +4861,13 @@ class UnifiedEngine:
         _set(rms_ptr, PBI_FIELD.LALU_SCALAR, gpr_sqrt_n_reg)
 
         output_a_formats = formats.with_formats(a=formats.output)
+        rms_formats = output_a_formats.with_formats(params=StorageFormat.BF16) if lalu_a else output_a_formats
 
         def _ln_row(sram, scratch_row, row_idx):
             # Full per-row LayerNorm as PLAIN ops at a compile-time SRAM offset. mean via inv_n
             # prescale into this row's SCRATCH (x survives at `sram`) + ADD_REDUCE(scratch) +
             # RECIP(1.0); then subtract mean, optional mask, rms-of-centered (RSQRT scalar=sqrt(real_N),
-            # so sqrt(N) rides the scalar like legacy and gamma is plain), scale, optional gamma/beta.
+            # param_a=BF16(epsilon_n*eps) -> 1/sqrt(var+eps), gamma is plain), scale, optional gamma/beta.
             _, urow = self.sram_address_to_uram_address(sram)
             self.ue_arithmetic_op(
                 0, 0, 1, 0, 0, LALU_MODE.BYPASS.value, 0, URAM_SECTION.URAM_A.value,
@@ -5115,14 +4881,14 @@ class UnifiedEngine:
             if MASK_DRAM_ADDR is not None:
                 self.eltwise_mul_core(sram, mask_sram_addr, sram, N, formats=output_a_formats)
             # RSQRT is a normal UE_PBI arithmetic operation. Its pointer supplies the complete RMS
-            # state and runtime scalar; the descriptor advances Y, wrapping after the final row.
+            # state and runtime scalar; the descriptor supplies lalu_a and advances/wraps Y.
             y_delta = MAX_ROWS if row_idx < U - 1 else -((U - 1) * MAX_ROWS)
             self.ue_arithmetic_op(
-                0, 0, 0, 0, 0, LALU_MODE.MODE_RSQRT.value, 0,
+                0, 0, 0, lalu_a, 0, LALU_MODE.MODE_RSQRT.value, 0,
                 URAM_SECTION.URAM_A.value,
                 0, 0, URAM_WRITE_SRC.URAM_WB_DISABLE.value,
                 UE_MODE.RMS, 0, y_delta, 0, 0, 0, 0, 0,
-                inst_pointer_idx=rms_ptr, formats=output_a_formats)
+                inst_pointer_idx=rms_ptr, formats=rms_formats)
             self.start_queue_broadcast(UE_MODE.MUL_BROADCAST, BROADCAST_MODE.LALU_RESULT, sram, sram, N, formats=output_a_formats)
             if GAMMA_DRAM_ADDR is not None:
                 self.eltwise_mul_core(sram, gamma_sram_addr, sram, N, formats=output_a_formats)
@@ -5181,11 +4947,25 @@ class UnifiedEngine:
     def layer_norm_core_dram_legacy(self, M: int, N: int, A_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
                                      GAMMA_DRAM_ADDR: int = None, BETA_DRAM_ADDR: int = None,
                                      ZEROS_DRAM_ADDR: int = None,
-                                     *, formats: Optional[TensorFormats] = None) -> int:
+                                     *, epsilon: Optional[float] = None,
+                                     formats: Optional[TensorFormats] = None) -> int:
         """
         Legacy layer norm DRAM path: compile-time chunk-tiled, M-unrolled.
+
+        ``epsilon`` (default ``None``: the epsilon-free sequence, ``lalu_a = 0``) computes
+        ``(x - mean) / sqrt(var + epsilon) * gamma + beta`` the way
+        :meth:`rms_norm_core_dram_epsilon` does for RMSNorm: the RMS step's RSQRT
+        produces ``sqrt(N) / sqrt(a + sum((x - mean)**2))``, where LALU ``param_a``
+        supplies BF16 ``N * epsilon`` directly in the instruction descriptor (no bias
+        BRAM or params DRAM usage). So ``sqrt(N) / sqrt(N*var + N*eps) = 1 / sqrt(var + eps)``,
+        and a constant row (e.g. all zeros) gives ``beta`` instead of 0/0 = NaN.
         """
         formats = self._resolve_tensor_formats(formats)
+        fn = "layer_norm_core_dram_legacy"
+        if epsilon is not None:
+            if not isinstance(N, int) or N < UE_VECTOR_SIZE or N % UE_VECTOR_SIZE:
+                raise ValueError(f"{fn}: N must be a positive multiple of {UE_VECTOR_SIZE} with epsilon")
+            self._norm_epsilon_lalu_a(fn, N, epsilon)
         zeros_sram_addr = URAM_B_BASE
 
         if ZEROS_DRAM_ADDR is not None:
@@ -5230,7 +5010,8 @@ class UnifiedEngine:
                                         element_size=m_take * N)
 
             for j in range(m_take):
-                self.layer_norm_core(vector_sram_addr + j * N * 2, vector_sram_addr + j * N * 2, N, zeros_sram_addr, gamma_sram_addr, beta_sram_addr, formats=formats)
+                self.layer_norm_core(vector_sram_addr + j * N * 2, vector_sram_addr + j * N * 2, N, zeros_sram_addr, gamma_sram_addr, beta_sram_addr,
+                                     epsilon=epsilon, formats=formats)
 
             self.sram_to_accelerator_memory(sram_address=vector_sram_addr,
                                             accelerator_dram_address=OUTPUT_DRAM_ADDR + i * N * 2,
@@ -5254,8 +5035,14 @@ class UnifiedEngine:
                               gpr_gamma_addr: Optional[int] = None, gpr_beta_addr: Optional[int] = None,
                               gpr_invn_addr: Optional[int] = None, gpr_mask_addr: Optional[int] = None,
                               gpr_sqrt_n_reg: Optional[int] = None,
-                              *, formats: Optional[TensorFormats] = None) -> int:
+                              *, epsilon: Optional[float] = None, epsilon_n: Optional[int] = None,
+                              formats: Optional[TensorFormats] = None) -> int:
         """Layer norm DRAM entrypoint; dispatches to dynamic for any runtime argument.
+
+        ``epsilon`` (keyword-only, default ``None`` = epsilon-free, ``lalu_a = 0``) computes
+        ``(x - mean) / sqrt(var + epsilon) * gamma + beta`` on either path via LALU ``param_a``
+        (``N * epsilon`` added inside ``MODE_RSQRT``; no bias BRAM); see :meth:`layer_norm_core_dram_legacy`.
+        ``epsilon_n`` (dynamic path only, default ``N``) is the real row length for host-padded N.
 
         - Any runtime dimension/address GPR, ``INV_N_DRAM_ADDR``, or ``MASK_DRAM_ADDR``:
           :meth:`layer_norm_core_dram_dynamic`. Missing M/N/sqrt(N) registers are allocated and seeded
@@ -5310,16 +5097,22 @@ class UnifiedEngine:
                 gpr_a_addr=gpr_a_addr, gpr_out_addr=gpr_out_addr,
                 gpr_gamma_addr=gpr_gamma_addr, gpr_beta_addr=gpr_beta_addr, gpr_invn_addr=gpr_invn_addr,
                 gpr_mask_addr=gpr_mask_addr,
+                epsilon=epsilon, epsilon_n=epsilon_n,
                 formats=formats,
             )
             for _ in seeded_regs:
                 self.release_isa_reg()
             return result
+        if epsilon_n is not None and epsilon is None:
+            raise ValueError("layer_norm_core_dram: epsilon_n given without epsilon")
+        if epsilon_n is not None and epsilon_n != N:
+            raise ValueError("layer_norm_core_dram: epsilon_n != N needs the dynamic path (MASK_DRAM_ADDR)")
         return self.layer_norm_core_dram_legacy(
             M=M, N=N,
             A_DRAM_ADDR=A_DRAM_ADDR, OUTPUT_DRAM_ADDR=OUTPUT_DRAM_ADDR,
             GAMMA_DRAM_ADDR=GAMMA_DRAM_ADDR, BETA_DRAM_ADDR=BETA_DRAM_ADDR,
             ZEROS_DRAM_ADDR=ZEROS_DRAM_ADDR,
+            epsilon=epsilon,
             formats=formats,
         )
 
@@ -6552,7 +6345,8 @@ class UnifiedEngine:
                             gpr_out_row_stride_reg: Optional[int] = None,
                             strip_cols: Optional[int] = None,
                             strip_out_stride: Optional[int] = None,
-                            *, formats: Optional[TensorFormats] = None) -> None:
+                            *, softmax_epsilon: Optional[float] = None,
+                            formats: Optional[TensorFormats] = None) -> None:
         """Matrix multiply entrypoint; dispatches based on which dimensions are runtime registers:
 
         - any of ``gpr_M_reg`` / ``gpr_K_reg`` / ``gpr_N_reg`` provided: :meth:`matmat_mul_core_dynamic` —
@@ -6614,6 +6408,7 @@ class UnifiedEngine:
                 gpr_out_row_stride_reg=gpr_out_row_stride_reg,
                 strip_cols=strip_cols, strip_out_stride=strip_out_stride,
                 _static_k_n=('K' in allocated and 'N' in allocated),
+                softmax_epsilon=softmax_epsilon,
                 formats=formats,
             )
             for _ in allocated:
@@ -6634,6 +6429,7 @@ class UnifiedEngine:
             clamp_min=clamp_min, clamp_max=clamp_max,
             debug_fmax=debug_fmax, ZERO_DRAM_ADDR=ZERO_DRAM_ADDR, FMAX_DRAM_ADDR=FMAX_DRAM_ADDR,
             write_back_disable=write_back_disable,
+            softmax_epsilon=softmax_epsilon,
             formats=formats,
         )
 
@@ -6652,7 +6448,8 @@ class UnifiedEngine:
                         IDENTITY_DRAM_ADDR: int, activation: str,
                         clamp_min: float = 0.0, clamp_max: float = float("inf"),
                         gpr_M_reg: int = None,
-                        *, formats: Optional[TensorFormats] = None) -> None:
+                        *, softmax_epsilon: Optional[float] = None,
+                        formats: Optional[TensorFormats] = None) -> None:
         """Standalone activation over a typed buffer via the identity-matmul trick.
 
         The accelerator exposes its LALU activations (``gelu`` / ``silu`` /
@@ -6697,7 +6494,7 @@ class UnifiedEngine:
             A_DRAM_ADDR=A_DRAM_ADDR, B_DRAM_ADDR=IDENTITY_DRAM_ADDR,
             OUTPUT_DRAM_ADDR=OUTPUT_DRAM_ADDR, is_B_quantized=False,
             clamp_min=clamp_min, clamp_max=clamp_max, gpr_M_reg=gpr_M_reg,
-            **{flag: True}, formats=formats)
+            **{flag: True}, softmax_epsilon=softmax_epsilon, formats=formats)
 
     def matmat_mul_core_legacy(self, M: int, K: int, N: int, A_DRAM_ADDR: int, B_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int, softmax_enable: bool = False, C_DRAM_ADDR: int = None, bias_mode: str = "broadcast_N",
                              is_B_quantized: bool = False, data_type: TYPE = None, SCALE_DRAM_ADDR: int = None, gelu_enable: bool = False, silu_enable: bool = False, sigmoid_enable: bool = False,
@@ -6705,7 +6502,8 @@ class UnifiedEngine:
                              clamp_min: float = 0.0, clamp_max: float = float("inf"),
                              debug_fmax: bool = False, ZERO_DRAM_ADDR: int = None, FMAX_DRAM_ADDR: int = None,
                              write_back_disable: bool = False,
-                             *, formats: Optional[TensorFormats] = None) -> None:
+                             *, softmax_epsilon: Optional[float] = None,
+                             formats: Optional[TensorFormats] = None) -> None:
         # Requirements: Based on these conditions M_chunk x K + M_chunk x N_chunk should fit in URAM_A and N_chunk x K should fit in URAM_B
         # 1. M_chunk can be any value between 1 and M
         # 2. N_chunk needs to be a multiple of UE_VECTOR_SIZE
@@ -6727,7 +6525,11 @@ class UnifiedEngine:
 
         assert sum([gelu_enable, silu_enable, sigmoid_enable, clamp_enable, log_enable]) <= 1, "only one activation can be True"
 
+        if softmax_epsilon is not None and not softmax_enable:
+            raise ValueError("matmat_mul_core_legacy: softmax_epsilon requires softmax_enable=True")
         if softmax_enable:
+            if softmax_epsilon is not None:
+                self._encode_lalu_a_epsilon("matmat_mul_core_legacy", softmax_epsilon, label="softmax_epsilon")
             if debug_fmax:
                 assert ZERO_DRAM_ADDR is not None, "ZERO_DRAM_ADDR must be provided when debug_fmax=True"
                 assert FMAX_DRAM_ADDR is not None, "FMAX_DRAM_ADDR must be provided when debug_fmax=True"
@@ -6887,7 +6689,8 @@ class UnifiedEngine:
                         self.start_queue_for_bf16_softmax_operation(fmax_context_addr=row_idx + m_take_chunk_idx,
                                                                 vector_sram_start_addr=input_sram_start_addr + row_idx * N * bytes_per_element,
                                                                 output_sram_wb_addr=output_sram_wb_addr + row_idx * N * bytes_per_element,
-                                                                N=N, formats=formats.with_formats(a=formats.output))
+                                                                N=N, epsilon=softmax_epsilon,
+                                                                formats=formats.with_formats(a=formats.output))
 
                     self.sram_to_accelerator_memory(sram_address=output_sram_wb_addr,
                                                 accelerator_dram_address=start_dram_address_of_partial_row_complete_matrix,
@@ -6934,6 +6737,7 @@ class UnifiedEngine:
                                 strip_cols: Optional[int] = None,
                                 strip_out_stride: Optional[int] = None, *,
                                 _static_k_n: bool = False,
+                                softmax_epsilon: Optional[float] = None,
                                 formats: Optional[TensorFormats] = None) -> int:
         """
         Fully dynamic M/K/N matmul captured as an ISA program (A @ Bᵀ -> M×N).
@@ -6984,8 +6788,14 @@ class UnifiedEngine:
             )
         assert K % UE_VECTOR_SIZE == 0, f"K={K} must be a multiple of UE_VECTOR_SIZE={UE_VECTOR_SIZE}"
         assert sum([gelu_enable, silu_enable, sigmoid_enable, clamp_enable, log_enable]) <= 1, "only one activation can be True"
+        if softmax_epsilon is not None and not softmax_enable:
+            raise ValueError("matmat_mul_core_dynamic: softmax_epsilon requires softmax_enable=True")
+        sm_lalu_a = 0
         if softmax_enable:
             assert N % UE_VECTOR_SIZE == 0, f"softmax requires N % {UE_VECTOR_SIZE} == 0, got N={N}"
+            if softmax_epsilon is not None:
+                sm_lalu_a = self._encode_lalu_a_epsilon(
+                    "matmat_mul_core_dynamic", softmax_epsilon, label="softmax_epsilon")
 
         lalu_mode, lalu_a, lalu_b = self._matmul_activation(
             gelu_enable, silu_enable, sigmoid_enable, clamp_enable, log_enable,
@@ -7626,14 +7436,17 @@ class UnifiedEngine:
             self.generate_instruction_pbi_inc(general_reg_src=s2, pbi_field_select=PBI_FIELD.URAM_START_ADDR_Y, inst_pointer_idx=ptr_sm_exp)
             self.generate_instruction_pbi_inc(general_reg_src=s2, pbi_field_select=PBI_FIELD.URAM_WRITEB_ADDR, inst_pointer_idx=ptr_sm_exp)
             self.generate_instruction_pbi_inc(general_reg_src=row_idx_reg, pbi_field_select=PBI_FIELD.FMX_CONTEXT, inst_pointer_idx=ptr_sm_exp)
+            sm_exp_formats = formats.with_formats(a=formats.output, output=StorageFormat.FP16)
+            if sm_lalu_a:
+                sm_exp_formats = sm_exp_formats.with_formats(params=StorageFormat.BF16)
             self.ue_arithmetic_op(
-                broadcast_mode=BROADCAST_MODE.FMAX_NEGATE.value, max_clear_en=0, stride_z=1, lalu_a=0, lalu_b=0,
+                broadcast_mode=BROADCAST_MODE.FMAX_NEGATE.value, max_clear_en=0, stride_z=1, lalu_a=sm_lalu_a, lalu_b=0,
                 lalu_mode=LALU_MODE.MODE_RECIP.value, scalar=0,
                 uram_section=URAM_SECTION.URAM_A.value, uram_dst_addr=0, uram_wb_addr=0,
                 uram_write_src=URAM_WRITE_SRC.URAM_WRITE_BACK.value, mode=UE_MODE.EXP, data_type=0,
                 uram_a_start_addr=0, uram_b_start_addr=0, uram_length=0, dma_start_addr=0, dma_length=0,
                 output_size=0, fmax_context_addr=0, inst_pointer_idx=ptr_sm_exp,
-                formats=formats.with_formats(a=formats.output, output=StorageFormat.FP16))
+                formats=sm_exp_formats)
             self.generate_instruction_pbi_inc(general_reg_src=s2, pbi_field_select=PBI_FIELD.URAM_START_ADDR_Y, inst_pointer_idx=ptr_sm_mul)
             self.generate_instruction_pbi_inc(general_reg_src=s2, pbi_field_select=PBI_FIELD.URAM_WRITEB_ADDR, inst_pointer_idx=ptr_sm_mul)
             self.ue_arithmetic_op(
@@ -8817,7 +8630,8 @@ class UnifiedEngine:
         q_scale: float = None,
         q_pre_scaled: bool = False,
         pv_head_dim: int = None,
-        *, formats: Optional[TensorFormats] = None, v_format=None, scratch_format=None, identity_format=None,
+        *, softmax_epsilon: Optional[float] = None,
+        formats: Optional[TensorFormats] = None, v_format=None, scratch_format=None, identity_format=None,
     ) -> int:
         """Scaled dot-product attention with explicit batch and aligned KV length.
 
@@ -8889,6 +8703,7 @@ class UnifiedEngine:
                 IDENTITY_DRAM_ADDR=IDENTITY_DRAM_ADDR,
                 q_scale=q_scale,
                 q_pre_scaled=q_pre_scaled,
+                softmax_epsilon=softmax_epsilon,
                 formats=formats,
                 v_format=v_format, scratch_format=scratch_format, identity_format=identity_format,
             )
@@ -8919,6 +8734,7 @@ class UnifiedEngine:
             q_scale=q_scale,
             q_pre_scaled=q_pre_scaled,
             pv_head_dim=pv_head_dim,
+            softmax_epsilon=softmax_epsilon,
             formats=formats,
             v_format=v_format, scratch_format=scratch_format, identity_format=identity_format,
         )
@@ -8937,7 +8753,8 @@ class UnifiedEngine:
         IDENTITY_DRAM_ADDR: int = None,
         q_scale: float = None,
         q_pre_scaled: bool = False,
-        *, formats: Optional[TensorFormats] = None, v_format=None, scratch_format=None, identity_format=None,
+        *, softmax_epsilon: Optional[float] = None,
+        formats: Optional[TensorFormats] = None, v_format=None, scratch_format=None, identity_format=None,
     ) -> int:
         """Compile static attention with FP16 logits/probabilities by default.
 
@@ -8990,6 +8807,7 @@ class UnifiedEngine:
             softmax_enable=True,
             C_DRAM_ADDR=BIAS_DRAM_ADDR,
             bias_mode="full_matrix",
+            softmax_epsilon=softmax_epsilon,
             formats=formats.with_formats(a=scaled_q_format, output=scratch_format),
         )
         total_flops += self.matmat_mul_core(
@@ -9031,7 +8849,8 @@ class UnifiedEngine:
         q_pre_scaled: bool = False,
         V_T_DRAM_ADDR: int = None,
         pv_head_dim: int = None,
-        *, formats: Optional[TensorFormats] = None, v_format=None, scratch_format=None, identity_format=None,
+        *, softmax_epsilon: Optional[float] = None,
+        formats: Optional[TensorFormats] = None, v_format=None, scratch_format=None, identity_format=None,
     ) -> int:
         """Compile runtime attention with FP16 logits/probabilities by default.
 
@@ -9176,6 +8995,7 @@ class UnifiedEngine:
             gpr_b_addr=gpr_k_addr,
             gpr_out_addr=score_reg,
             gpr_c_addr=gpr_bias_addr,
+            softmax_epsilon=softmax_epsilon,
             formats=formats.with_formats(a=scaled_q_format, output=scratch_format),
         )
         total_flops += self.matmat_mul_core(
@@ -10165,8 +9985,8 @@ class UnifiedEngine:
     # -------------------------------------------------------------------------
     # CONV2D / MAXPOOL instruction drivers.
     #
-    # Mirror ue_conv2d() / ue_maxpool2d() in Vitis/common/src/andromeda.c and the
-    # geometry contract in Vivado/doc/convolution_architecture.md: the feature
+    # Implements the CONV2D / MAXPOOL geometry contract in
+    # Vivado/doc/convolution_architecture.md: the feature
     # map lives PRE-PADDED in URAM bank Y (bank A), channels-in-lanes (one
     # 1024-bit line = 64 channels of one pixel, CT = ceil(C_in/64) lines per
     # pixel, ct inner). All strides are host-computed products; the walker never
@@ -10246,7 +10066,7 @@ class UnifiedEngine:
                                          formats: Optional[TensorFormats] = None) -> None:
         """Emit one CONV2D (mode 0xE) descriptor + program its geometry registers.
 
-        Python twin of ``ue_conv2d()`` in andromeda.c. The pre-padded activation
+        Emit a CONV2D instruction. The pre-padded activation
         map must already be in URAM_A at ``act_sram_start_addr`` and the packed
         weight stream (:func:`conv2d_pack_weight_stream`) at
         ``weights_dram_addr``; quantized weights also need one reusable
@@ -10390,7 +10210,7 @@ class UnifiedEngine:
                                             *, formats: Optional[TensorFormats] = None) -> None:
         """Emit one MAXPOOL (mode 0x3) descriptor + program its geometry registers.
 
-        Python twin of ``ue_maxpool2d()`` in andromeda.c. Per-channel running max
+        Emit a MAXPOOL instruction. Per-channel running max
         over the window: read ``formats.a`` and write one UE_VECTOR_SIZE-lane line
         in ``formats.output`` per pooled pixel. Pooling never folds across
         channel tiles — for C_in > UE_VECTOR_SIZE issue one op per channel tile.
@@ -12764,7 +12584,7 @@ class UnifiedEngine:
         src_reg_idx: int = 0,
     ) -> None:
         """
-        Low-level ``INSTRUCTION_JUMP`` (same layout as ``andromeda.c`` ``generate_instruction_jump``).
+        Low-level ``INSTRUCTION_JUMP`` descriptor builder.
 
         Prefer the ``generate_instruction_jump_*`` helpers so callers do not pass ``JUMP_MODE_*``
         explicitly.

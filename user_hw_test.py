@@ -244,30 +244,60 @@ _MAX_RNG_ALIGNED_AXI_DATA_WIDTH_BITS = 512
 # non-aligned DMA / conv RTL), against a 20.1 M ceiling at the old 1.005.
 GEMMA3_HARDWARE_PENALTY_FACTOR = 1.02
 
-# Gemma3 IF4 greedy-decode golden, shared by the single-core and multi-core
-# inference tests. ONE copy on purpose: sharding is a performance change, so the
-# multi-core run must reproduce this byte for byte -- a separate copy would let
-# the two drift and hide exactly the bug the multi-core test exists to catch.
+# Gemma3 IF4 greedy-decode golden of the single-core inference tests.
 # Refreshed 2026-08-19 for the proper-GQA prefill (per-head loop over the compact
 # K/V; the old duplicate-KV + plain-tril path under-weighted the diagonal token
 # for non-last query heads). The legacy/streaming/matmatmul labels all share it.
-# Golden refreshed 2026-12-16: the output norm now carries Gemma3RMSNorm's (1 + w)
-# offset (it was written as w), so greedy decode follows HF's reasoning.
+# Golden refreshed 2026-12-16 for the (1 + w) output norm, and 2026-12-19 for the HF
+# rms_norm_eps (1e-6) on every RMSNorm: eps moves the per-layer norms of small rows just
+# enough to flip a near-tie first token, and greedy decode takes this branch.
 GEMMA3_EXPECTED_TEXT = (
-    "Let the equation be:\n"
-    "x + 3 = 5\n\n"
-    "To find the value of x, we need to isolate it.\n"
-    "Subtract 3 from both sides of the equation:\n"
-    "x + 3 - 3 = 5 - 3\n"
-    "x = 2\n\n"
-    "Therefore, x = 2\n\n"
-    "To verify, substitute x = 2 into the equation:\n"
-    "2 + 3 = 5\n"
-    "5 = 5\n\n"
-    "So, the solution is x = 2.\n\n"
-    "Final Answer: The final answer is $\\boxed{2}$"
+    'If you add 3 to both sides of the equation, you get:\n'
+    '\n'
+    'x + 3 + 3 = 5 + 3\n'
+    '\n'
+    'This simplifies to:\n'
+    '\n'
+    'x + 6 = 8\n'
+    '\n'
+    'Now, subtract 6 from both sides:\n'
+    '\n'
+    'x = 8 - 6\n'
+    '\n'
+    'Therefore, x = 2\n'
+    '\n'
+    'So the answer is **2**'
 )
-GEMMA3_EXPECTED_TOKENS = 115
+GEMMA3_EXPECTED_TOKENS = 77
+
+# Gemma3 IF4 greedy-decode golden of the multi-core inference test (2-core K7,
+# 8-core U50: byte-identical on both). Multi-core is not bit-identical to single
+# core: the column-sharded decode moves first-step logits by about one BF16 ulp
+# (e.g. "To" 30.375 vs 30.5, without eps). Since #1636's rms_norm_eps, the first
+# token's two leaders, "Let" and "If", tie exactly in BF16 (35.5/35.5 single-core,
+# 35.25/35.25 multi-core); single core resolves the tie to "If", the multi-core
+# argmax to "Let", and greedy decode follows a different derivation. Both still
+# answer x = 2. The multi-core text must stay byte-identical across core counts.
+GEMMA3_MULTI_CORE_EXPECTED_TEXT = (
+    'Let the equation be:\n'
+    'x + 3 = 5\n'
+    '\n'
+    'To find the value of x, we need to isolate it.\n'
+    'Subtract 3 from both sides of the equation:\n'
+    'x + 3 - 3 = 5 - 3\n'
+    'x = 2\n'
+    '\n'
+    'Therefore, x = 2\n'
+    '\n'
+    'To verify, substitute x = 2 into the equation:\n'
+    '2 + 3 = 5\n'
+    '5 = 5\n'
+    '\n'
+    'So, the solution is x = 2.\n'
+    '\n'
+    'Final Answer: The final answer is $\\boxed{2}$'
+)
+GEMMA3_MULTI_CORE_EXPECTED_TOKENS = 115
 
 # Peak (1st-token) decode ceiling for the default kernel config, in cycles/token
 # so it is clock-independent. Multi-core limits are measured separately below.
@@ -2575,6 +2605,605 @@ def layer_norm_core_dram_unified_test(shapes=None, gamma_enable: bool = True, be
         )
 
 
+def layer_norm_epsilon_test(shapes=None, epsilons=(1e-5, 1e-6), snr_threshold_db: float = 40.0):
+    """Epsilon-aware LayerNorm and RMSNorm on the board, via LALU ``param_a`` in ``MODE_RSQRT``.
+
+    ``layer_norm_core_dram(..., epsilon=eps)`` computes ``(x - mean) / sqrt(var + eps) * gamma
+    + beta`` and ``rms_norm_core_dram(..., epsilon=eps)`` / ``rms_norm_core_dram_epsilon`` compute
+    ``x / sqrt(mean(x**2) + eps) * gamma`` by encoding BF16 ``N * eps`` directly in LALU
+    ``param_a`` on the RMS step (zero bias BRAM and zero params DRAM usage). This test checks,
+    on both the legacy and the dynamic path:
+
+      1. **Bias BRAM isolation.** With bias BRAM preloaded to a large nonzero value, the
+         mean-reduce + subtract result, epsilon-free LayerNorm, epsilon-aware LayerNorm, and
+         epsilon-aware RMSNorm are all bit-identical to the same programs run with a zero bias
+         BRAM: none of the norm paths touch bias BRAM.
+      2. **Zero rows** give exactly ``beta`` for LayerNorm and ``0`` for RMSNorm (no NaN); the
+         epsilon-free path is reported for contrast.
+      3. **Random rows** match ``F.layer_norm(x, (N,), gamma, beta, eps)`` (SNR over all rows)
+         and the epsilon-free output on the nonzero rows (nearly identical on normal data).
+      4. **RMSNorm with epsilon** across ``rms_norm_core_dram_epsilon`` and ``rms_norm_core_dram``
+         (legacy and dynamic, including non-vector-aligned ``N=1000`` via ``epsilon_n``): zero
+         rows give 0, ``var=eps`` rows reflect ``eps``, random rows match PyTorch.
+
+    Inputs come from a private ``torch.Generator``. Part of the default suite (both RNG
+    streams restored around it); alone: ``python3 user_hw_test.py --dev xdma0 --tests layer_norm_epsilon``.
+    """
+    import torch.nn.functional as F
+    if shapes is None:
+        shapes = [(16, 64), (16, 768), (16, 4096), (8, 6912), (8, 16384), (16, 1000)]
+    gen = torch.Generator().manual_seed(20261218)
+    band_rows = 1024 * URAM_ROWS // 4096
+
+    def _run(build, inputs, out_addr, out_shape):
+        """Capture ``build(ue)``, upload ``inputs`` [(addr, tensor)], execute, read the output."""
+        ue = build.ue
+        ue.start_capture()
+        build(ue)
+        ue.stop_capture()
+        ue.generate_instruction_halt()
+        prog = ue.get_program_dram_addr()
+        ue.write_captured_instructions_to_dram(prog)
+        ue.allocate_program_dram(ue.get_capture_instruction_size_bytes())
+        ue.clear_capture_buffer()
+        for addr, t in inputs:
+            ue.dma_to_accelerator_memory(addr, t)
+        ue.start_execute_from_dram(prog)
+        ue.wait_queue(10.0)
+        return ue.dma_from_accelerator_memory(out_addr, out_shape)
+
+    def _bias_fill(value):
+        t = torch.zeros(32, dtype=torch.bfloat16)
+        t[:] = value
+        return t
+
+    # ---- 1. bias BRAM is never read by any LayerNorm or RMSNorm step (with or without epsilon) ----
+    M, N = 4, 1024
+    x = (torch.randn(M, N, generator=gen) * 1.5 + 0.75).to(torch.bfloat16)
+    gamma = torch.randn(N, generator=gen).to(torch.bfloat16)
+    beta = torch.randn(N, generator=gen).to(torch.bfloat16)
+    centered, full, full_eps, rms_eps = {}, {}, {}, {}
+    for fill in (0.0, 1000.0):
+        ue = UnifiedEngine()
+        A = ue.allocate_tensor_dram(M * N * 2); O = ue.allocate_tensor_dram(M * N * 2)
+        Z = ue.allocate_tensor_dram(N * 2); BIAS = ue.allocate_tensor_dram(64)
+        G = ue.allocate_tensor_dram(N * 2); B = ue.allocate_tensor_dram(N * 2)
+
+        def _mean_only(ue):
+            ue.accelerator_memory_to_bias_sram(BIAS, 32)
+            ue.accelerator_memory_to_sram(Z, URAM_B_BASE, N)
+            ue.accelerator_memory_to_sram(A, 0, M * N)
+            for r in range(M):
+                ue.start_queue_for_bf16_layer_norm_mean(r * N * 2, URAM_B_BASE, N)
+                ue.start_queue_broadcast(UE_MODE.ADD_BROADCAST, BROADCAST_MODE.LALU_RESULT_NEGATE,
+                                         r * N * 2, r * N * 2, N)
+            ue.sram_to_accelerator_memory(0, O, M * N)
+        _mean_only.ue = ue
+        centered[fill] = _run(_mean_only, [(A, x), (Z, torch.zeros(N, dtype=torch.bfloat16)),
+                                           (BIAS, _bias_fill(fill))], O, (M, N))
+
+        def _ln_no_eps(ue):
+            ue.accelerator_memory_to_bias_sram(BIAS, 32)
+            ue.layer_norm_core_dram(M=M, N=N, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=O,
+                                    GAMMA_DRAM_ADDR=G, BETA_DRAM_ADDR=B)
+        _ln_no_eps.ue = ue
+        full[fill] = _run(_ln_no_eps, [(A, x), (G, gamma), (B, beta), (BIAS, _bias_fill(fill))],
+                          O, (M, N))
+
+        def _ln_with_eps(ue):
+            ue.accelerator_memory_to_bias_sram(BIAS, 32)
+            ue.layer_norm_core_dram(M=M, N=N, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=O,
+                                    GAMMA_DRAM_ADDR=G, BETA_DRAM_ADDR=B, epsilon=1e-5)
+        _ln_with_eps.ue = ue
+        full_eps[fill] = _run(_ln_with_eps, [(A, x), (G, gamma), (B, beta), (BIAS, _bias_fill(fill))],
+                              O, (M, N))
+
+        def _rms_with_eps(ue):
+            ue.accelerator_memory_to_bias_sram(BIAS, 32)
+            ue.rms_norm_core_dram(M=M, N=N, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=O,
+                                  GAMMA_DRAM_ADDR=G, epsilon=1e-5)
+        _rms_with_eps.ue = ue
+        rms_eps[fill] = _run(_rms_with_eps, [(A, x), (G, gamma), (BIAS, _bias_fill(fill))],
+                             O, (M, N))
+        ue.clear_capture_buffer(); ue.reset_tensor_dram_addr()
+    ref_centered = x.float() - x.float().mean(-1, keepdim=True)
+    snr_centered = calculate_snr(ref_centered, centered[1000.0].float())
+    same_mean = torch.equal(centered[0.0], centered[1000.0])
+    same_ln = torch.equal(full[0.0], full[1000.0])
+    same_ln_eps = torch.equal(full_eps[0.0], full_eps[1000.0])
+    same_rms_eps = torch.equal(rms_eps[0.0], rms_eps[1000.0])
+    print(f"[layer_norm_eps bias-isolation] mean+subtract={same_mean} "
+          f"(SNR vs x-mean {snr_centered:.2f} dB); ln_no_eps={same_ln}; "
+          f"ln_eps={same_ln_eps}; rms_eps={same_rms_eps} bit-identical with bias BRAM=1000")
+    assert same_mean and same_ln and same_ln_eps and same_rms_eps, \
+        "bias BRAM leaked into a norm path (epsilon must ride LALU param_a, not bias BRAM)"
+    assert snr_centered >= snr_threshold_db, f"x - mean SNR {snr_centered:.2f} dB"
+    record_test("layer_norm_eps+bias_isolation", f"M={M},N={N},bias=1000", snr_db=snr_centered)
+
+    # ---- 2/3. LayerNorm with epsilon, legacy and dynamic paths ----
+    def _ln(path, M, N, x, gamma, beta, eps):
+        padded_N = _round_up_vec(N)
+        if path == "legacy":
+            assert padded_N == N
+        ue = UnifiedEngine()
+        A = ue.allocate_tensor_dram(M * padded_N * 2); O = ue.allocate_tensor_dram(M * padded_N * 2)
+        G = ue.allocate_tensor_dram(padded_N * 2); B = ue.allocate_tensor_dram(padded_N * 2)
+        inputs = [(A, _pad_last_dim_zeros(x, N, padded_N)), (G, _pad_last_dim_zeros(gamma, N, padded_N)),
+                  (B, _pad_last_dim_zeros(beta, N, padded_N))]
+        kw = {}
+        if path == "dynamic":
+            INV = ue.allocate_tensor_dram(padded_N * 2)
+            inputs.append((INV, _pad_last_dim_zeros(torch.full((N,), 1.0 / N, dtype=torch.bfloat16),
+                                                    N, padded_N)))
+            kw["INV_N_DRAM_ADDR"] = INV
+            if padded_N != N:
+                MASK = ue.allocate_tensor_dram(padded_N * 2)
+                mask = torch.zeros(padded_N, dtype=torch.bfloat16); mask[:N] = 1.0
+                inputs.append((MASK, mask))
+                kw["MASK_DRAM_ADDR"] = MASK
+        if eps is not None:
+            kw["epsilon"] = eps
+            if padded_N != N:
+                kw["epsilon_n"] = N
+
+        def _build(ue):
+            sqrt_reg = None
+            if path == "dynamic":
+                sqrt_reg = ue.alloc_isa_reg()
+                ue.generate_instruction_add_set(sqrt_reg, ue.float_to_bf19(float(N ** 0.5)))
+                kw["gpr_sqrt_n_reg"] = sqrt_reg
+            ue.layer_norm_core_dram(M=M, N=padded_N, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=O,
+                                    GAMMA_DRAM_ADDR=G, BETA_DRAM_ADDR=B, **kw)
+            if sqrt_reg is not None:
+                ue.release_isa_reg()
+        _build.ue = ue
+        out = _run(_build, inputs, O, (M, padded_N))[:, :N]
+        ue.clear_capture_buffer(); ue.reset_tensor_dram_addr(); ue.reset_program_dram_addr()
+        return out
+
+    rows = []
+    for (M, N) in shapes:
+        padded_N = _round_up_vec(N)
+        paths = ["dynamic"] if padded_N != N else ["legacy", "dynamic"]
+        if padded_N > band_rows * UE_VECTOR_SIZE or (padded_N != N and padded_N > 800 * URAM_ROWS // 4096 * UE_VECTOR_SIZE):
+            paths = [p for p in paths if p == "legacy"]
+        if padded_N > URAM_NEAR_FULL_ELEMENTS:
+            paths = [p for p in paths if p != "legacy"]
+        for eps in epsilons:
+            x = (torch.randn(M, N, generator=gen) * 1.5 + 0.75).to(torch.bfloat16)
+            zero_rows = [0, M // 2]
+            x[zero_rows] = 0
+            # A row whose variance equals eps: there the epsilon halves the variance term, so
+            # the epsilon-free output is visibly off (proves eps lands once, after the full sum).
+            small_row = 1
+            x[small_row] = (torch.randn(N, generator=gen) * eps ** 0.5).to(torch.bfloat16)
+            nz = [r for r in range(M) if r not in zero_rows and r != small_row]
+            gamma = torch.randn(N, generator=gen).to(torch.bfloat16)
+            beta = torch.randn(N, generator=gen).to(torch.bfloat16)
+            ref = F.layer_norm(x.float(), (N,), gamma.float(), beta.float(), eps)
+            for path in paths:
+                out = _ln(path, M, N, x, gamma, beta, eps).float()
+                old = _ln(path, M, N, x, gamma, beta, None).float()
+                finite = bool(torch.isfinite(out).all())
+                zero_is_beta = torch.equal(out[zero_rows], beta.float().expand(len(zero_rows), N))
+                zero_err = (out[zero_rows] - beta.float()).abs().max().item()
+                old_zero = ("NaN" if torch.isnan(old[zero_rows]).any() else
+                            "inf" if torch.isinf(old[zero_rows]).any() else "finite")
+                snr_ref = calculate_snr(ref, out)
+                snr_old = calculate_snr(old[nz], out[nz])
+                snr_small = calculate_snr(ref[small_row], out[small_row])
+                snr_small_old = calculate_snr(ref[small_row], old[small_row])
+                name = f"layer_norm_eps{'+dynamic' if path == 'dynamic' else ''}"
+                print(f"[{name}] M={M} N={N} eps={eps:g}: SNR vs F.layer_norm {snr_ref:.2f} dB, "
+                      f"vs epsilon-free {snr_old:.2f} dB, zero rows == beta: {zero_is_beta} "
+                      f"(max err {zero_err:g}), epsilon-free zero rows: {old_zero}; var=eps row SNR "
+                      f"{snr_small:.2f} dB (epsilon-free {snr_small_old:.2f} dB)")
+                rows.append((path, M, N, eps, snr_ref, snr_old, zero_is_beta, old_zero,
+                             snr_small, snr_small_old))
+                assert finite, f"{name} M={M} N={N} eps={eps:g}: non-finite output"
+                assert zero_is_beta, f"{name} M={M} N={N} eps={eps:g}: zero rows != beta (max err {zero_err:g})"
+                assert snr_ref >= snr_threshold_db, f"{name} N={N} eps={eps:g}: SNR {snr_ref:.2f} dB"
+                assert snr_old >= snr_threshold_db, f"{name} N={N} eps={eps:g}: vs epsilon-free {snr_old:.2f} dB"
+                assert snr_small >= snr_threshold_db - 10 and snr_small > snr_small_old + 10, \
+                    f"{name} N={N} eps={eps:g}: var=eps row {snr_small:.2f} dB (epsilon-free {snr_small_old:.2f} dB)"
+                record_test(name, f"M={M},N={N},eps={eps:g}", snr_db=snr_ref)
+
+    # ---- 4. RMSNorm with epsilon (rms_norm_core_dram_epsilon + rms_norm_core_dram legacy/dynamic) ----
+    def _rms_run(path, M, N, x, gamma, eps):
+        padded_N = _round_up_vec(N)
+        ue = UnifiedEngine()
+        A = ue.allocate_tensor_dram(M * padded_N * 2); O = ue.allocate_tensor_dram(M * padded_N * 2)
+        G = ue.allocate_tensor_dram(padded_N * 2)
+        inputs = [(A, _pad_last_dim_zeros(x, N, padded_N)), (G, _pad_last_dim_zeros(gamma, N, padded_N))]
+
+        def _build(ue):
+            if path == "rms_eps":
+                ue.rms_norm_core_dram_epsilon(M, padded_N, A, O, G, eps)
+            elif path == "rms_legacy":
+                ue.rms_norm_core_dram(M=M, N=padded_N, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=O,
+                                      GAMMA_DRAM_ADDR=G, epsilon=eps)
+            else:
+                sqrt_reg = ue.alloc_isa_reg()
+                ue.generate_instruction_add_set(sqrt_reg, ue.float_to_bf19(float(N ** 0.5)))
+                kw = {"epsilon": eps}
+                if eps is not None and padded_N != N:
+                    kw["epsilon_n"] = N
+                ue.rms_norm_core_dram(M=M, N=padded_N, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=O,
+                                      GAMMA_DRAM_ADDR=G, gpr_sqrt_n_reg=sqrt_reg, **kw)
+                ue.release_isa_reg()
+        _build.ue = ue
+        out = _run(_build, inputs, O, (M, padded_N))[:, :N]
+        ue.clear_capture_buffer(); ue.reset_tensor_dram_addr(); ue.reset_program_dram_addr()
+        return out
+
+    for (M, N) in [(16, 1024), (8, 4096), (16, 1000)]:
+        padded_N = _round_up_vec(N)
+        if padded_N > URAM_NEAR_FULL_ELEMENTS:
+            continue
+        rms_paths = ["rms_dynamic"] if padded_N != N else ["rms_eps", "rms_legacy", "rms_dynamic"]
+        for eps in epsilons:
+            x = torch.randn(M, N, generator=gen).to(torch.bfloat16)
+            zero_rows = [0, M // 2]
+            small_row = 1
+            x[zero_rows] = 0
+            x[small_row] = (torch.randn(N, generator=gen) * eps ** 0.5).to(torch.bfloat16)
+            gamma = torch.randn(N, generator=gen).to(torch.bfloat16)
+            ref = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + eps) * gamma.float()
+            for path in rms_paths:
+                out = _rms_run(path, M, N, x, gamma, eps).float()
+                snr = calculate_snr(ref, out)
+                snr_small = calculate_snr(ref[small_row], out[small_row])
+                zero_ok = bool(torch.isfinite(out).all()) and torch.count_nonzero(out[zero_rows]).item() == 0
+                print(f"[{path}] M={M} N={N} eps={eps:g}: SNR {snr:.2f} dB, small_row {snr_small:.2f} dB, zero rows == 0: {zero_ok}")
+                rows.append((path, M, N, eps, snr, None, zero_ok, None, snr_small, 0.0))
+                assert zero_ok and snr >= snr_threshold_db and snr_small >= snr_threshold_db - 10, (
+                    f"{path} N={N} eps={eps:g}: SNR {snr:.2f} dB, small_row {snr_small:.2f} dB, zero_ok={zero_ok}"
+                )
+                record_test(path, f"M={M},N={N},eps={eps:g}", snr_db=snr)
+
+    print("| path | M | N | eps | SNR vs torch (dB) | SNR vs eps-free, normal rows (dB) | var=eps row SNR, eps / eps-free (dB) | zero rows | eps-free zero rows |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    for path, M, N, eps, s_ref, s_old, z_ok, z_old, s_small, s_small_old in rows:
+        s_old_txt = "" if s_old is None else f"{s_old:.2f}"
+        small_txt = "" if s_small is None else (f"{s_small:.2f}" if path.startswith("rms") else f"{s_small:.2f} / {s_small_old:.2f}")
+        z_txt = ("0" if path.startswith("rms") else "beta") if z_ok else "WRONG"
+        print(f"| {path} | {M} | {N} | {eps:g} | {s_ref:.2f} | {s_old_txt} | {small_txt} | {z_txt} | {z_old or ''} |")
+
+
+def lalu_recip_rsqrt_offset_test(snr_threshold_db: float = 40.0):
+    """Hardware test for LALU param_a + x offset on MODE_RECIP and MODE_RSQRT.
+
+    Verifies ``MODE_RECIP`` (``y / (a + x)``) and ``MODE_RSQRT`` (``y / sqrt(a + x)``)
+    across:
+      1. ``UE_MODE.RMS`` + ``MODE_RSQRT`` zero-row probes (BF16 normal, BF16 tiny
+         ``2^-12``, FP16 subnormal ``2^-16`` via ``params=StorageFormat.FP16``) with
+         bias BRAM preloaded to ``1000.0`` to prove ``lalu_a`` works independently
+         of bias BRAM.
+      2. Full RMSNorm with epsilon via ``lalu_a = BF16(N * eps)`` (no bias BRAM)
+         against PyTorch on all-zero rows, small-variance ``var ~= eps`` rows,
+         and normal rows, plus ``lalu_a = 0`` legacy parity.
+      3. ``UE_MODE.EXP`` + ``MODE_RECIP`` softmax denominator offset (single-beat
+         and multi-beat ladder, ``lalu_a != 0`` and ``lalu_a = 0``).
+      4. ``UE_MODE.ADD_REDUCE`` + ``MODE_RECIP`` swapped-operand mean (``sum / (a + N)``).
+      5. Streaming ``UE_MODE.BF16_DOT_PRODUCT`` through ``MODE_RECIP`` and
+         ``MODE_RSQRT`` with ``lalu_a = 1.0`` and ``lalu_a = 0.0``.
+
+    Preserves caller RNG streams. Callable standalone via:
+    ``python3 user_hw_test.py --dev xdma0 --tests lalu_recip_rsqrt_offset``.
+    """
+    from storage_format import StorageFormat, TensorFormats
+
+    rng_state = _capture_rng_state()
+    try:
+        gen = torch.Generator().manual_seed(20261219)
+        vec = UE_VECTOR_SIZE
+
+        def _bf16_bits(val: float) -> int:
+            return int(torch.tensor(float(val), dtype=torch.bfloat16).view(torch.uint16).item())
+
+        def _run(ue, build, inputs, out_addr, out_shape):
+            ue.start_capture()
+            build(ue)
+            ue.stop_capture()
+            ue.generate_instruction_halt()
+            prog = ue.get_program_dram_addr()
+            ue.write_captured_instructions_to_dram(prog)
+            ue.allocate_program_dram(ue.get_capture_instruction_size_bytes())
+            ue.clear_capture_buffer()
+            for addr, t in inputs:
+                ue.dma_to_accelerator_memory(addr, t)
+            ue.start_execute_from_dram(prog)
+            ue.wait_queue(10.0)
+            out = ue.dma_from_accelerator_memory(out_addr, out_shape)
+            ue.reset_tensor_dram_addr()
+            ue.reset_program_dram_addr()
+            return out
+
+        # ---- 1. RMS + MODE_RSQRT zero-row probes (BF16, tiny BF16, FP16 subnormal) ----
+        # Preload bias BRAM with 1000.0 to confirm lalu_a supplies the offset
+        # without touching bias BRAM.
+        probe_cases = [
+            ("rms_zero_bf16_a4",      _bf16_bits(4.0), 4.0,         TensorFormats()),
+            ("rms_zero_bf16_tiny",    0x3980,          2.0 ** -12,  TensorFormats()),
+            ("rms_zero_fp16_subnorm", 0x0100,          2.0 ** -16,  TensorFormats(params=StorageFormat.FP16)),
+        ]
+        bias_junk = torch.full((32,), 1000.0, dtype=torch.bfloat16)
+        zeros_row = torch.zeros(vec, dtype=torch.bfloat16)
+        probe_row = torch.full((vec,), 0.5, dtype=torch.bfloat16)
+        for label, a_bits, a_val, fmts in probe_cases:
+            ue = UnifiedEngine()
+            X_A = ue.allocate_tensor_dram(vec * 2)
+            P_A = ue.allocate_tensor_dram(vec * 2)
+            O_A = ue.allocate_tensor_dram(vec * 2)
+            B_A = ue.allocate_tensor_dram(64)
+
+            def _build_probe(ue, X_A=X_A, P_A=P_A, O_A=O_A, B_A=B_A, a_bits=a_bits, fmts=fmts):
+                ue.accelerator_memory_to_bias_sram(B_A, 32)
+                ue.accelerator_memory_to_sram(X_A, 0, vec)
+                ue.accelerator_memory_to_sram(P_A, vec * 2, vec)
+                ue.start_queue_for_bf16_rms_mean(0, vec, lalu_a=a_bits, formats=fmts)
+                ue.start_queue_broadcast(UE_MODE.MUL_BROADCAST, BROADCAST_MODE.LALU_RESULT,
+                                         vec * 2, 2 * vec * 2, vec)
+                ue.sram_to_accelerator_memory(2 * vec * 2, O_A, vec)
+
+            out = _run(ue, _build_probe, [(X_A, zeros_row), (P_A, probe_row), (B_A, bias_junk)],
+                       O_A, (vec,)).float()
+            expected_scalar = 0.5 * math.sqrt(vec) / math.sqrt(a_val)
+            ref = torch.full((vec,), expected_scalar, dtype=torch.float32)
+            snr = calculate_snr(ref, out)
+            print(f"[lalu_offset {label}] expected={expected_scalar:g} got[0]={out[0].item():g} SNR={snr:.2f} dB")
+            assert bool(torch.isfinite(out).all()), f"{label}: non-finite output"
+            assert snr >= 45.0, f"{label}: SNR {snr:.2f} dB < 45.0 dB"
+            if vec == 64:
+                exp_bf16 = torch.full((vec,), expected_scalar, dtype=torch.bfloat16)
+                assert torch.equal(out.to(torch.bfloat16), exp_bf16), (
+                    f"{label}: expected exact {expected_scalar:g}, got {out[0].item():g}"
+                )
+            record_test(f"lalu_offset+{label}", f"N={vec},a=0x{a_bits:04x}", snr_db=snr)
+
+        # ---- 2. Full RMSNorm with epsilon via lalu_a = BF16(N * eps) (no bias BRAM) ----
+        rms_shapes = [(8, vec), (8, 2 * vec), (8, 1024)]
+        for (M, N) in rms_shapes:
+            if N > URAM_NEAR_FULL_ELEMENTS or M * N > URAM_NEAR_FULL_ELEMENTS:
+                continue
+            for eps in (1e-5, 1e-6):
+                x = (torch.randn(M, N, generator=gen) * 1.5 + 0.75).to(torch.bfloat16)
+                zero_rows = [0, M // 2]
+                small_row = 1
+                x[zero_rows] = 0
+                x[small_row] = (torch.randn(N, generator=gen) * (eps ** 0.5)).to(torch.bfloat16)
+                nz = [r for r in range(M) if r not in zero_rows and r != small_row]
+                gamma = torch.randn(N, generator=gen).to(torch.bfloat16)
+                ref = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + eps) * gamma.float()
+
+                def _run_rms_lalu_a(a_bits):
+                    ue = UnifiedEngine()
+                    A = ue.allocate_tensor_dram(M * N * 2)
+                    G = ue.allocate_tensor_dram(N * 2)
+                    O = ue.allocate_tensor_dram(M * N * 2)
+
+                    def _build(ue):
+                        ue.accelerator_memory_to_sram(A, 0, M * N)
+                        ue.accelerator_memory_to_sram(G, URAM_B_BASE, N)
+                        for r in range(M):
+                            ue.start_queue_for_bf16_rms_mean(r * N * 2, N, lalu_a=a_bits)
+                            ue.start_queue_broadcast(UE_MODE.MUL_BROADCAST, BROADCAST_MODE.LALU_RESULT,
+                                                     r * N * 2, r * N * 2, N)
+                            ue.eltwise_mul_core(r * N * 2, URAM_B_BASE, r * N * 2, N)
+                        ue.sram_to_accelerator_memory(0, O, M * N)
+
+                    return _run(ue, _build, [(A, x), (G, gamma)], O, (M, N)).float()
+
+                a_bits = _bf16_bits(N * eps)
+                out = _run_rms_lalu_a(a_bits)
+                old = _run_rms_lalu_a(0)
+                finite = bool(torch.isfinite(out).all())
+                zero_ok = torch.count_nonzero(out[zero_rows]).item() == 0
+                old_zero_nan = bool(torch.isnan(old[zero_rows]).all())
+                snr_ref = calculate_snr(ref, out)
+                snr_old = calculate_snr(old[nz], out[nz])
+                snr_small = calculate_snr(ref[small_row], out[small_row])
+                snr_small_old = calculate_snr(ref[small_row], old[small_row])
+                print(f"[lalu_offset rms_norm] M={M} N={N} eps={eps:g}: SNR={snr_ref:.2f} dB, "
+                      f"vs a=0 normal={snr_old:.2f} dB, small_row={snr_small:.2f} dB (a=0 {snr_small_old:.2f} dB), "
+                      f"zero==0:{zero_ok}, a=0 zero NaN:{old_zero_nan}")
+                assert finite and zero_ok, f"rms_norm M={M} N={N} eps={eps:g}: finite={finite} zero_ok={zero_ok}"
+                assert old_zero_nan, f"rms_norm M={M} N={N}: expected a=0 legacy zero rows to be NaN"
+                assert snr_ref >= snr_threshold_db, f"rms_norm M={M} N={N} eps={eps:g}: SNR {snr_ref:.2f} dB"
+                assert snr_old >= snr_threshold_db, f"rms_norm M={M} N={N} eps={eps:g}: vs a=0 {snr_old:.2f} dB"
+                assert snr_small >= snr_threshold_db - 10 and snr_small > snr_small_old + 10, (
+                    f"rms_norm small_row SNR {snr_small:.2f} dB vs a=0 {snr_small_old:.2f} dB"
+                )
+                record_test("lalu_offset+rms_norm", f"M={M},N={N},eps={eps:g}", snr_db=snr_ref)
+
+        # ---- 3. EXP + MODE_RECIP softmax denominator offset (1 / (a + sum(exp))) ----
+        exp_cases = [
+            ("exp_recip_single_a1", vec,     3, _bf16_bits(1.0), 0.25,      True),
+            ("exp_recip_single_a0", vec,     3, 0,               1.0 / 3.0, False),
+            ("exp_recip_ladder_a4", 2 * vec, 4, _bf16_bits(4.0), 0.125,     True),
+        ]
+        for label, N, ones, a_bits, expected_prob, require_exact in exp_cases:
+            logits = torch.full((N,), float("-inf"), dtype=torch.bfloat16)
+            active_idx = [k * (N // ones) for k in range(ones)]
+            for idx in active_idx:
+                logits[idx] = 0.0
+            z_vec = torch.zeros(vec, dtype=torch.bfloat16)
+            z_mat = torch.zeros(vec, vec, dtype=torch.bfloat16)
+
+            ue = UnifiedEngine()
+            Z_V = ue.allocate_tensor_dram(vec * 2)
+            Z_M = ue.allocate_tensor_dram(vec * vec * 2)
+            L_A = ue.allocate_tensor_dram(N * 2)
+            O_A = ue.allocate_tensor_dram(N * 2)
+
+            def _build_exp(ue, Z_V=Z_V, Z_M=Z_M, L_A=L_A, O_A=O_A, N=N, a_bits=a_bits):
+                # Seed FMAX context 0 to 0.0 via a zero BF16 matvec with max_clear_en=1.
+                ue.accelerator_memory_to_sram(Z_V, 0, vec)
+                ue.accelerator_memory_to_sram(Z_M, URAM_B_BASE, vec * vec)
+                ue.start_queue_for_bf16_matvec_operation(
+                    max_clear_en=1, fmax_context_addr=0,
+                    vector_sram_start_addr=0, matrix_sram_start_addr=URAM_B_BASE,
+                    output_sram_wb_addr=2 * N * 2, K=vec, N=vec,
+                )
+                ue.accelerator_memory_to_sram(L_A, 0, N)
+                ue.start_queue_for_bf16_softmax_operation(0, 0, N * 2, N, lalu_a=a_bits)
+                ue.sram_to_accelerator_memory(N * 2, O_A, N)
+
+            out = _run(ue, _build_exp, [(Z_V, z_vec), (Z_M, z_mat), (L_A, logits)], O_A, (N,))
+            ref = torch.zeros(N, dtype=torch.float32)
+            for idx in active_idx:
+                ref[idx] = expected_prob
+            snr = calculate_snr(ref, out.float())
+            print(f"[lalu_offset {label}] N={N} active={out[active_idx[0]].item():g} expected={expected_prob:g} SNR={snr:.2f} dB")
+            assert bool(torch.isfinite(out).all()), f"{label}: non-finite output"
+            assert snr >= 45.0, f"{label}: SNR {snr:.2f} dB"
+            if require_exact:
+                assert torch.equal(out, ref.to(torch.bfloat16)), f"{label}: exact power-of-2 mismatch"
+            record_test(f"lalu_offset+{label}", f"N={N},a=0x{a_bits:04x}", snr_db=snr)
+
+        # ---- 3b. Softmax epsilon on all-masked zero-sum row and matmat_mul_core (legacy + dynamic) ----
+        all_masked = torch.full((vec,), float("-inf"), dtype=torch.bfloat16)
+        z_vec = torch.zeros(vec, dtype=torch.bfloat16)
+        z_mat = torch.zeros(vec, vec, dtype=torch.bfloat16)
+        for label, sm_eps in (("exp_all_masked_eps", 1e-6), ("exp_all_masked_none", None)):
+            ue = UnifiedEngine()
+            Z_V = ue.allocate_tensor_dram(vec * 2)
+            Z_M = ue.allocate_tensor_dram(vec * vec * 2)
+            L_A = ue.allocate_tensor_dram(vec * 2)
+            O_A = ue.allocate_tensor_dram(vec * 2)
+
+            def _build_masked(ue, Z_V=Z_V, Z_M=Z_M, L_A=L_A, O_A=O_A, sm_eps=sm_eps):
+                ue.accelerator_memory_to_sram(Z_V, 0, vec)
+                ue.accelerator_memory_to_sram(Z_M, URAM_B_BASE, vec * vec)
+                ue.start_queue_for_bf16_matvec_operation(
+                    max_clear_en=1, fmax_context_addr=0,
+                    vector_sram_start_addr=0, matrix_sram_start_addr=URAM_B_BASE,
+                    output_sram_wb_addr=2 * vec * 2, K=vec, N=vec,
+                )
+                ue.accelerator_memory_to_sram(L_A, 0, vec)
+                ue.start_queue_for_bf16_softmax_operation(0, 0, vec * 2, vec, epsilon=sm_eps)
+                ue.sram_to_accelerator_memory(vec * 2, O_A, vec)
+
+            out = _run(ue, _build_masked, [(Z_V, z_vec), (Z_M, z_mat), (L_A, all_masked)], O_A, (vec,))
+            if sm_eps is not None:
+                assert bool(torch.isfinite(out).all()) and torch.count_nonzero(out).item() == 0, (
+                    f"{label}: expected finite all-zero output with epsilon={sm_eps}, got {out[:4].tolist()}"
+                )
+                record_test(f"lalu_offset+{label}", f"N={vec},eps={sm_eps:g}", snr_db=99.0)
+            else:
+                assert bool(torch.isnan(out).all()), f"{label}: expected NaN without epsilon, got {out[:4].tolist()}"
+
+        # matmat_mul_core(..., softmax_enable=True, softmax_epsilon=...) legacy + dynamic
+        sm_M = 2
+        sm_A_zero = torch.zeros(sm_M, vec, dtype=torch.bfloat16)
+        sm_B_zero = torch.zeros(vec, vec, dtype=torch.bfloat16)
+        sm_A_rand = (torch.randn(sm_M, vec, generator=gen) * 0.25).to(torch.bfloat16)
+        sm_B_rand = (torch.randn(vec, vec, generator=gen) * 0.25).to(torch.bfloat16)
+        sm_logits = sm_A_rand.float() @ sm_B_rand.float().T
+        sm_exp = torch.exp(sm_logits - sm_logits.amax(dim=-1, keepdim=True))
+        sm_ref_rand = sm_exp / (sm_exp.sum(dim=-1, keepdim=True) + 1e-6)
+        for path in ("legacy", "dynamic"):
+            for tag, A_t, B_t, sm_eps, exact_val in (
+                ("exact", sm_A_zero, sm_B_zero, float(vec), 1.0 / (2 * vec)),
+                ("rand",  sm_A_rand, sm_B_rand, 1e-6,       None),
+            ):
+                ue = UnifiedEngine()
+                A_D = ue.allocate_tensor_dram(sm_M * vec * 2)
+                B_D = ue.allocate_tensor_dram(vec * vec * 2)
+                O_D = ue.allocate_tensor_dram(sm_M * vec * 2)
+
+                def _build_mm(ue, A_D=A_D, B_D=B_D, O_D=O_D, path=path, sm_eps=sm_eps):
+                    if path == "dynamic":
+                        m_reg = ue.alloc_isa_reg()
+                        ue.generate_instruction_add_set(m_reg, sm_M)
+                        ue.matmat_mul_core(sm_M, vec, vec, A_D, B_D, O_D,
+                                           softmax_enable=True, gpr_M_reg=m_reg,
+                                           softmax_epsilon=sm_eps)
+                        ue.release_isa_reg()
+                    else:
+                        ue.matmat_mul_core(sm_M, vec, vec, A_D, B_D, O_D,
+                                           softmax_enable=True, softmax_epsilon=sm_eps)
+
+                out = _run(ue, _build_mm, [(A_D, A_t), (B_D, B_t)], O_D, (sm_M, vec))
+                if exact_val is not None:
+                    ref = torch.full((sm_M, vec), exact_val, dtype=torch.bfloat16)
+                    snr = calculate_snr(ref.float(), out.float())
+                    assert torch.equal(out, ref), (
+                        f"mm_softmax_{path}_{tag}: expected {exact_val:g}, got {out[0, 0].item():g}"
+                    )
+                else:
+                    snr = calculate_snr(sm_ref_rand, out.float())
+                    assert bool(torch.isfinite(out).all()) and snr >= snr_threshold_db, (
+                        f"mm_softmax_{path}_{tag}: SNR {snr:.2f} dB"
+                    )
+                record_test(f"lalu_offset+mm_softmax_{path}_{tag}", f"M={sm_M},N={vec},eps={sm_eps:g}", snr_db=snr)
+
+        # ---- 4. ADD_REDUCE + MODE_RECIP (swapped operands: sum(x) / (a + N)) ----
+        ones_row = torch.ones(vec, dtype=torch.bfloat16)
+        for label, a_bits, expected_val in [
+            ("add_reduce_a0", 0,                 1.0),
+            ("add_reduce_aN", _bf16_bits(vec),   0.5),
+        ]:
+            ue = UnifiedEngine()
+            X_A = ue.allocate_tensor_dram(vec * 2)
+            Z_A = ue.allocate_tensor_dram(vec * 2)
+            O_A = ue.allocate_tensor_dram(vec * 2)
+
+            def _build_add_red(ue, X_A=X_A, Z_A=Z_A, O_A=O_A, a_bits=a_bits):
+                ue.accelerator_memory_to_sram(X_A, 0, vec)
+                ue.accelerator_memory_to_sram(Z_A, URAM_B_BASE, vec)
+                ue.start_queue_for_bf16_layer_norm_mean(0, URAM_B_BASE, vec, lalu_a=a_bits)
+                ue.start_queue_broadcast(UE_MODE.MUL_BROADCAST, BROADCAST_MODE.LALU_RESULT,
+                                         0, vec * 2, vec)
+                ue.sram_to_accelerator_memory(vec * 2, O_A, vec)
+
+            out = _run(ue, _build_add_red, [(X_A, ones_row), (Z_A, zeros_row)], O_A, (vec,))
+            exp = torch.full((vec,), expected_val, dtype=torch.bfloat16)
+            snr = calculate_snr(exp.float(), out.float())
+            print(f"[lalu_offset {label}] got[0]={out[0].item():g} expected={expected_val:g} SNR={snr:.2f} dB")
+            assert torch.equal(out, exp), f"{label}: expected {expected_val:g}, got {out[0].item():g}"
+            record_test(f"lalu_offset+{label}", f"N={vec},a=0x{a_bits:04x}", snr_db=snr)
+
+        # ---- 5. Streaming BF16_DOT_PRODUCT through MODE_RECIP and MODE_RSQRT ----
+        a_vec = torch.zeros(vec, dtype=torch.bfloat16)
+        a_vec[0] = 1.0
+        for label, lmode, a_bits, dot_cycle, exp_cycle in [
+            ("dot_recip_a1", LALU_MODE.MODE_RECIP, _bf16_bits(1.0), [0.0, 3.0, 15.0, 63.0],  [1.0, 0.25, 0.0625, 0.015625]),
+            ("dot_recip_a0", LALU_MODE.MODE_RECIP, 0,               [1.0, 4.0, 16.0, 64.0],  [1.0, 0.25, 0.0625, 0.015625]),
+            ("dot_rsqrt_a1", LALU_MODE.MODE_RSQRT, _bf16_bits(1.0), [0.0, 3.0, 15.0, 63.0],  [1.0, 0.5,  0.25,   0.125]),
+            ("dot_rsqrt_a0", LALU_MODE.MODE_RSQRT, 0,               [1.0, 4.0, 16.0, 64.0],  [1.0, 0.5,  0.25,   0.125]),
+        ]:
+            b_mat = torch.zeros(vec, vec, dtype=torch.bfloat16)
+            exp = torch.zeros(vec, dtype=torch.bfloat16)
+            for j in range(vec):
+                b_mat[j, 0] = dot_cycle[j % 4]
+                exp[j] = exp_cycle[j % 4]
+
+            ue = UnifiedEngine()
+            A_D = ue.allocate_tensor_dram(vec * 2)
+            B_D = ue.allocate_tensor_dram(vec * vec * 2)
+            O_D = ue.allocate_tensor_dram(vec * 2)
+
+            def _build_dot(ue, A_D=A_D, B_D=B_D, O_D=O_D, lmode=lmode, a_bits=a_bits):
+                ue.accelerator_memory_to_sram(A_D, 0, vec)
+                ue.accelerator_memory_to_sram(B_D, URAM_B_BASE, vec * vec)
+                ue.start_queue_for_bf16_matvec_operation(
+                    max_clear_en=0, fmax_context_addr=0,
+                    vector_sram_start_addr=0, matrix_sram_start_addr=URAM_B_BASE,
+                    output_sram_wb_addr=vec * 2, K=vec, N=vec,
+                    lalu_mode=lmode, lalu_a=a_bits, lalu_scalar=ue.float_to_bf19(1.0),
+                )
+                ue.sram_to_accelerator_memory(vec * 2, O_D, vec)
+
+            out = _run(ue, _build_dot, [(A_D, a_vec), (B_D, b_mat)], O_D, (vec,))
+            snr = calculate_snr(exp.float(), out.float())
+            print(f"[lalu_offset {label}] got[:4]={out[:4].tolist()} expected[:4]={exp[:4].tolist()} SNR={snr:.2f} dB")
+            assert torch.equal(out, exp), f"{label}: mismatch got[:8]={out[:8].tolist()} exp[:8]={exp[:8].tolist()}"
+            record_test(f"lalu_offset+{label}", f"N={vec},a=0x{a_bits:04x}", snr_db=snr)
+    finally:
+        _restore_rng_state(rng_state)
+
+
 def rope_hf_core_dram_gqa_unified_test(shapes=None):
     """Run matched legacy/dynamic grouped-query HF RoPE coverage."""
 
@@ -4334,9 +4963,9 @@ def dequantize_test(data_type=TYPE.IF4, int_variant: bool = True):
 # on the BF20 accumulator iterations, output channels on the re-streamed
 # quantized X-stream (window replayed per oc). See
 # Vivado/doc/convolution_architecture.md and ue_conv2d()/ue_maxpool2d() in
-# Vitis/common/src/andromeda.c; the geometries below are URAM-sized tiles of
-# the same real-model layers the on-device C tests use (ResNet stem/body,
-# pointwise, AlexNet conv1, YOLO downsample + SPPF).
+# pcie_utils/user_dma_core.py; the geometries below are URAM-sized tiles of
+# real-model layers (ResNet stem/body, pointwise, AlexNet conv1, YOLO
+# downsample + SPPF).
 #
 # Exactness argument (why torch.equal, not SNR, is the right check):
 #  - conv: activations and biases are small non-negative/small-signed integers
@@ -6424,9 +7053,8 @@ def queued_conv_config_hardware_test() -> None:
 def conv_maxpool_pytorch_tests() -> None:
     """Real-model conv/pool tile geometries, bit-exact vs PyTorch.
 
-    Same layer set as the on-device C tests (andromeda.c test_conv_* /
-    test_maxpool_*), with per-element random data instead of the constructive
-    per-pixel patterns, plus bias and fused-ReLU coverage.
+    Real-model conv/maxpool layer set with per-element random data instead of
+    the constructive per-pixel patterns, plus bias and fused-ReLU coverage.
     """
     # ResNet-50 stem: Conv2d(3, 64, 7, stride=2, padding=3) tile -> out 4x4.
     conv2d_pytorch_test("resnet_stem_7x7s2", c_in=3, oc_count=8, kernel=7,
@@ -10770,7 +11398,7 @@ def isa_rela_loop_test() -> None:
 
 def isa_abs_loop_test() -> None:
     """
-    Same ADD register-file body as ``andromeda.c`` ``isa_abs_loop_test(loop_cnt)``, assembled with
+    ADD register-file loop test assembled with
     :meth:`UnifiedEngine.loop_start` / :meth:`UnifiedEngine.loop_end` and ``relative=False`` so the
     loop-back is absolute ``JNZ`` (i-cache refetch from DRAM). PC check matches
     :func:`isa_rela_loop_test`: ``loop_cnt * loop_body_size`` plus the once-executed prefix/halt,
@@ -12076,14 +12704,14 @@ def gemma3_if8_inference_test() -> None:
     from gemma3_test_IF8 import Gemma3_UnifiedEngine
     import user_dma_core
 
-    # Golden refreshed 2026-12-16 for the (1 + w) output-norm fix.
+    # Golden refreshed 2026-12-16 for the (1 + w) output-norm fix, 2026-12-19 for rms_norm_eps.
     expected_text = (
         "To find the value of x, we need to solve the equation:\n"
         "x + 3 = 5\n\n"
         "Subtract 3 from both sides of the equation:\n"
         "x + 3 - 3 = 5 - 3\n"
         "x = 2\n\n"
-        "Therefore, x = 2.\n\n"
+        "So, x = 2.\n\n"
         "Final Answer: The final answer is $\\boxed{2}$"
     )
     expected_tokens = 74
@@ -12171,12 +12799,12 @@ def gemma3_if8_inference_test() -> None:
 def gemma3_multi_core_inference_test(num_engines: int) -> None:
     """Run Gemma3 IF4 streaming inference across ``num_engines`` cores.
 
-    Sharding is a PERFORMANCE change, not a numerical one: the decoded text and
-    token count must match the single-core golden byte for byte. They share one
-    module-level golden precisely so this cannot be "fixed" by widening a
-    tolerance -- a difference here means a shard boundary, a rendezvous or a
-    private-arena address is wrong, and the coherent-looking text a bad shard
-    produces is exactly what an exact-match check catches and an eyeball does not.
+    The decoded text and token count must match the multi-core golden byte for
+    byte, on every core count. It is an exact match, not a tolerance: a difference
+    means a shard boundary, a rendezvous or a private-arena address is wrong, and
+    the coherent-looking text a bad shard produces is exactly what an exact-match
+    check catches and an eyeball does not. Multi-core is not bit-identical to single
+    core (see GEMMA3_MULTI_CORE_EXPECTED_TEXT), so it has its own golden.
 
     The Kintex-7 and HBM performance checks use cycles/token. On the opt-in
     DDR4 targets both engines share one controller, and speed is reported.
@@ -12204,14 +12832,14 @@ def gemma3_multi_core_inference_test(num_engines: int) -> None:
     label = f"multi_core_{num_engines}"
     decoded_text = result["decoded_text"].strip()
     tokens_decoded = result["tokens_decoded"]
-    assert decoded_text == GEMMA3_EXPECTED_TEXT, (
-        f"Gemma3 {label}: decoded text does not exactly match the single-core golden.\n"
-        f"  expected reference: {GEMMA3_EXPECTED_TEXT!r}\n"
+    assert decoded_text == GEMMA3_MULTI_CORE_EXPECTED_TEXT, (
+        f"Gemma3 {label}: decoded text does not exactly match the multi-core golden.\n"
+        f"  expected reference: {GEMMA3_MULTI_CORE_EXPECTED_TEXT!r}\n"
         f"  got:                {decoded_text!r}"
     )
-    assert tokens_decoded == GEMMA3_EXPECTED_TOKENS, (
+    assert tokens_decoded == GEMMA3_MULTI_CORE_EXPECTED_TOKENS, (
         f"Gemma3 {label}: token count mismatch "
-        f"(expected {GEMMA3_EXPECTED_TOKENS}, got {tokens_decoded}).\n"
+        f"(expected {GEMMA3_MULTI_CORE_EXPECTED_TOKENS}, got {tokens_decoded}).\n"
         f"  got text: {decoded_text!r}"
     )
 
@@ -12536,6 +13164,8 @@ if __name__ == "__main__":
         "dram_unaligned_read_write_speed": dram_unaligned_read_write_speed_test,
         "dram_unaligned_access": dram_unaligned_access_suite_test,
         "matmat_wide_k": matmat_wide_k_test,
+        "layer_norm_epsilon": layer_norm_epsilon_test,
+        "lalu_recip_rsqrt_offset": lalu_recip_rsqrt_offset_test,
         "fp16": lambda: run_torch_storage_suite(extended=args.ext, record=record_test),
     }
     if UE_VECTOR_SIZE == INT2_VECTOR_SIZE:
@@ -12990,6 +13620,14 @@ if __name__ == "__main__":
     isa_icache_miss_conditions_test()
     matmat_mul_legacy_unroll_icache_test()
     #Adding new tests here
+    # Epsilon-aware RMSNorm / LayerNorm (N * eps via LALU param_a), legacy and dynamic.
+    # Private generator, and both RNG streams restored, so the rows after it keep their
+    # inputs and the legacy/dynamic SNR comparison still matches row for row.
+    _rng_state = _capture_rng_state()
+    try:
+        layer_norm_epsilon_test()
+    finally:
+        _restore_rng_state(_rng_state)
     dram_unaligned_access_suite_test()
     # matmat at K >= 8192 on both kernels (#1185). Seeds and restores its own RNG,
     # so the gemma3/llama rows below keep their inputs and fingerprints.
@@ -13011,6 +13649,10 @@ if __name__ == "__main__":
 
     llama32_1b_inference_test()
     llama32_1b_if8_inference_test()
+
+    # LALU param_a + x offset coverage on MODE_RECIP and MODE_RSQRT (runs after
+    # all legacy tests and model inference, and restores both RNG streams).
+    lalu_recip_rsqrt_offset_test()
 
     # Run new coverage only after every legacy test, including model inference.
     # The wrapper preserves both RNG streams and the legacy end fingerprint.

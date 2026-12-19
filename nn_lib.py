@@ -357,7 +357,8 @@ def smart_bf16_permute_core(ue, dims, permute_indices, input_dram_addr, output_d
 def rms_norm_core_dram_post_add(ue, M: int, N: int,
                                 A_DRAM_ADDR: int, B_DRAM_ADDR: int,
                                 ADDOUTPUT_DRAM_ADDR: int, NORMOUTPUT_DRAM_ADDR: int,
-                                GAMMA_DRAM_ADDR: int | None = None) -> int:
+                                GAMMA_DRAM_ADDR: int | None = None,
+                                *, epsilon: float | None = None) -> int:
     """rms_norm(A + B). Writes both the pre-norm sum (residual) and the normed output."""
     gamma_sram_addr = URAM_B_BASE
     params_sram_addr = gamma_sram_addr
@@ -389,7 +390,7 @@ def rms_norm_core_dram_post_add(ue, M: int, N: int,
                                       element_size=chunk_elements)
         for j in range(m_take):
             ue.rms_norm_core(vector_A_sram_addr + j * N * 2, vector_A_sram_addr + j * N * 2,
-                             N, gamma_sram_addr)
+                             N, gamma_sram_addr, epsilon=epsilon)
         ue.sram_to_accelerator_memory(sram_address=vector_A_sram_addr,
                                       accelerator_dram_address=NORMOUTPUT_DRAM_ADDR + i * N * 2,
                                       element_size=chunk_elements)
@@ -404,7 +405,8 @@ def layer_norm_core_dram_post_add(ue, M: int, N: int,
                                   A_DRAM_ADDR: int, B_DRAM_ADDR: int,
                                   ADDOUTPUT_DRAM_ADDR: int, NORMOUTPUT_DRAM_ADDR: int,
                                   GAMMA_DRAM_ADDR: int | None = None,
-                                  BETA_DRAM_ADDR: int | None = None) -> int:
+                                  BETA_DRAM_ADDR: int | None = None,
+                                  *, epsilon: float | None = None) -> int:
     """layer_norm(A + B). Writes both the pre-norm sum and the normed output."""
     zeros_sram_addr = URAM_B_BASE
 
@@ -451,7 +453,8 @@ def layer_norm_core_dram_post_add(ue, M: int, N: int,
                                       element_size=chunk_elements)
         for j in range(m_take):
             ue.layer_norm_core(vector_A_sram_addr + j * N * 2, vector_A_sram_addr + j * N * 2,
-                               N, zeros_sram_addr, gamma_sram_addr, beta_sram_addr)
+                               N, zeros_sram_addr, gamma_sram_addr, beta_sram_addr,
+                               epsilon=epsilon)
         ue.sram_to_accelerator_memory(sram_address=vector_A_sram_addr,
                                       accelerator_dram_address=NORMOUTPUT_DRAM_ADDR + i * N * 2,
                                       element_size=chunk_elements)
@@ -813,7 +816,8 @@ def decode_flash_attention_core(ue, head_dim: int, kv_len: int,
                                 IDENTITY_DRAM_ADDR: int = None,
                                 BIAS_DRAM_ADDR: int = None,
                                 debug_mode: bool = False, SM_OUTPUT_DRAM_ADDR: int = None,
-                                num_q_heads: int = 1, bias_row_stride: int = None) -> int:
+                                num_q_heads: int = 1, bias_row_stride: int = None,
+                                *, softmax_epsilon: float | None = None) -> int:
     """Decode attention: V^T transpose, scaled Q@K^T, softmax, sm@V^T. GQA via
     ``num_q_heads``. Returns FLOP count."""
     from user_dma_core import UE_FMAX_CONTEXT_SIZE
@@ -976,7 +980,7 @@ def decode_flash_attention_core(ue, head_dim: int, kv_len: int,
                 ue.start_queue_for_bf16_softmax_operation(fmax_context_addr=row_idx + m_take_chunk_idx,
                                                          vector_sram_start_addr=uram_a_start_addr + row_idx * N * bytes_per_element,
                                                          output_sram_wb_addr=uram_a_start_addr + row_idx * N * bytes_per_element,
-                                                         N=N)
+                                                         N=N, epsilon=softmax_epsilon)
 
             if debug_mode:
                 ue.sram_to_accelerator_memory(sram_address=uram_a_start_addr,
@@ -1046,7 +1050,8 @@ def prefill_flash_attention_core(ue, head_dim: int, seq_len: int,
                                  Q_DRAM_ADDR: int, K_DRAM_ADDR: int, V_DRAM_ADDR: int,
                                  OUTPUT_DRAM_ADDR: int, SCRATCH_DRAM_ADDR: int,
                                  IDENTITY_DRAM_ADDR: int, BIAS_DRAM_ADDR: int = None,
-                                 num_q_heads: int = 1) -> int:
+                                 num_q_heads: int = 1,
+                                 *, softmax_epsilon: float | None = None) -> int:
     """GQA-batched prefill attention. V^T once, then Q@K^T + softmax + sm@V^T per
     Q head. Returns FLOP count."""
     from user_dma_core import UE_FMAX_CONTEXT_SIZE
@@ -1169,7 +1174,8 @@ def prefill_flash_attention_core(ue, head_dim: int, seq_len: int,
                     ue.start_queue_for_bf16_softmax_operation(
                         fmax_context_addr=row + si,
                         vector_sram_start_addr=a_sram + row * N_q * bpe,
-                        output_sram_wb_addr=a_sram + row * N_q * bpe, N=N_q)
+                        output_sram_wb_addr=a_sram + row * N_q * bpe, N=N_q,
+                        epsilon=softmax_epsilon)
 
                 vt_chunk = min((URAM_NEAR_FULL_ELEMENTS // seq_len // UE_VECTOR_SIZE) * UE_VECTOR_SIZE,
                                ((URAM_FULL_ELEMENTS - s_take * seq_len) // s_take // UE_VECTOR_SIZE) * UE_VECTOR_SIZE,

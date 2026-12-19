@@ -428,7 +428,8 @@ class BonsaiModel:
                 BIAS_DRAM_ADDR=addr('causal_masks'),
                 OUTPUT_DRAM_ADDR=addr('attention')+head*ratio*self.d*2,
                 SCRATCH_DRAM_ADDR=addr('attention_scratch'), IDENTITY_DRAM_ADDR=addr('identity'),
-                gpr_batch_reg=batch, gpr_aligned_seq_len_reg=sequence, gpr_bias_addr=bias)
+                gpr_batch_reg=batch, gpr_aligned_seq_len_reg=sequence, gpr_bias_addr=bias,
+                softmax_epsilon=1e-6)  # guard: a fully masked row gives 0, not NaN
         self._project([(prefix+'attn_output.weight', addr('attention'), addr('attention_output'), False)])
         self._elementwise(addr('hidden'), addr('attention_output'), addr('hidden'), self.h, core.UE_MODE.ELTWISE_ADD)
         self._norm(addr('hidden'), addr('normalized'), prefix+'ffn_norm.weight')
