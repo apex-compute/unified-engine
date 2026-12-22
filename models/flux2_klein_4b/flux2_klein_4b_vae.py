@@ -90,6 +90,7 @@ import ue_sram  # noqa: E402
 
 LINE = UE_VECTOR_SIZE * 2          # one 64-lane bf16 URAM line (bytes)
 URAM_B = 0x80000                   # URAM bank B byte offset
+SOFTMAX_EPSILON = 1e-10             # mid-block attention softmax guard: 1 / (eps + sum(exp))
 NEWTON_ITERS = 40                  # rsqrt from y0 = 2^-10 up to 1e3
 MAP_ALIGN = 256 * 1024             # map buffers are padded so round-based ops may overrun
 K_PIECE = 8192                     # ladder reduction piece (rows) per matmul
@@ -1058,7 +1059,8 @@ class Flux2VaeOneShot:
                                        Q_DRAM_ADDR=q.addr + r0 * C * 2, K_DRAM_ADDR=k.addr, V_DRAM_ADDR=v.addr,
                                        BIAS_DRAM_ADDR=self.consts["ATT_BIAS"] + r0 * seq * 2,
                                        OUTPUT_DRAM_ADDR=out.addr + r0 * C * 2, SCRATCH_DRAM_ADDR=st["SCRATCH"][e],
-                                       IDENTITY_DRAM_ADDR=self.consts["IDENT64"])
+                                       IDENTITY_DRAM_ADDR=self.consts["IDENT64"],
+                                       softmax_epsilon=SOFTMAX_EPSILON)
             if e == 0:
                 self.ue._flops_acc += 4 * seq * seq * C
         self._B()

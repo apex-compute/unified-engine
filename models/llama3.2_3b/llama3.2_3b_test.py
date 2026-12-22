@@ -501,6 +501,10 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
 
         fi = self._cfg["file_info"]
         model = self._cfg["model"]
+        # HF config.json rms_norm_eps (1e-5 for Llama 3.2), added as N * eps on the LALU RSQRT step;
+        # softmax adds a small guard epsilon to sum(exp) (1 / (eps + sum)).
+        self.rms_norm_eps = float(model.get("rms_norm_eps", 1e-5))
+        self.softmax_epsilon = 1e-10
         paths = self._cfg["paths"]
 
         self.vector_length = fi["hidden_size"]
@@ -812,7 +816,7 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
                     gpr_seq_len=self.gpr_seq_len,
                     template_seq_len=seq_len,
                 )
-            total_flops += self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
+            total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
                               OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off,
                               gpr_M_reg=self.gpr_seq_len)
 
@@ -919,7 +923,7 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
                 # Scaled dot-product attention for this KV head's qpkv query heads,
                 # called inline per KV head (unified_attention_core replaces the old
                 # shared flash_attention_core subroutine + JUMP_ABS call-site pattern).
-                attn_result = self.unified_attention_core(
+                attn_result = self.unified_attention_core(softmax_epsilon=self.softmax_epsilon,
                     batch=q_seq_len,
                     aligned_seq_len=aligned_seq_len,
                     head_dim=ahd,
@@ -977,7 +981,7 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
             # [row_offset, row_offset + rows) of every buffer and reads the shared weights.
             if prefill_scheduler is None:
                 # LLaMA: post_attention_layernorm IS the pre-FFN norm
-                total_flops += self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
                                   OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off,
                                   gpr_M_reg=self.gpr_seq_len)
                 total_flops += self.matmat_mul_core(M=seq_len, K=self.vector_length, N=self.mlp_elements,
@@ -1023,7 +1027,7 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
                     # primary, r6 (gpr_q_seq_len) must survive, the next layer's attention reads it.
                     m = ue.alloc_isa_reg()
                     ue.generate_instruction_add_set(m, ctx.rows)
-                    _mlp_flops[0] += ue.rms_norm_core_dram(M=ctx.rows, N=self.vector_length,
+                    _mlp_flops[0] += ue.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=ctx.rows, N=self.vector_length,
                         A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, vlb),
                         OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_PRE_MLP_NORM_DRAM, vlb),
                         GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off, gpr_M_reg=m) or 0
@@ -1082,7 +1086,7 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
                 if layer_idx != 0:
                     self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, sram_address=sram(0x10000), element_size=self.vector_length)
                     self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_INPUT_DRAM, element_size=self.vector_length)
-                total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
                               OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off)
                 total_flops += self._decode_projection(M=1, K=self.vector_length, N=self.head_dim * self.group_size,
                     A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_Q_DRAM,
@@ -1185,7 +1189,7 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
                     # Scaled dot-product attention for this KV head's qpkv query heads,
                     # called inline per KV head (unified_attention_core replaces the old
                     # shared decoder_group_attention_core subroutine + JUMP_ABS call-site).
-                    attn_result = self.unified_attention_core(
+                    attn_result = self.unified_attention_core(softmax_epsilon=self.softmax_epsilon,
                         batch=qpkv,
                         aligned_seq_len=decoder_aligned_seq_len,
                         head_dim=ahd,
@@ -1216,7 +1220,7 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
                 self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, element_size=self.vector_length)
 
                 # LLaMA: post_attention_layernorm IS the pre-FFN norm
-                total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
                               OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off)
 
                 total_flops += self._decode_projection(M=1, K=self.vector_length, N=self.mlp_elements,
@@ -1242,7 +1246,7 @@ class Llama32_3b_UnifiedEngine(UnifiedEngine):
                 self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, element_size=self.vector_length)
 
         if layer_size == self.LAYER_SIZE:
-            total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_OUTPUT_DRAM,
+            total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_OUTPUT_DRAM,
                 OUTPUT_DRAM_ADDR=self.OUTPUT_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_OUTPUT_NORM_GAMMA)
             penalty_kwargs = dict(C_DRAM_ADDR=self.PENALTY_BIAS_DRAM, bias_mode="broadcast_N") \
                 if bool(getattr(self, "fpga_penalty", False)) else {}

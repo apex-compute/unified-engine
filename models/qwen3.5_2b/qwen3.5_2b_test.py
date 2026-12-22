@@ -14,8 +14,8 @@ Key architectural specifics (see notes_qwen3.5_2b.md for rationale):
   - Partial rotary (first 64 of 256 head dims), theta = 10_000_000.
   - FP4_64 quantization for all large projections; BF16 kept for norms / SSM
     scalars (in_proj_b, in_proj_a, conv1d).
-  - FPGA rms_norm_core has no eps — overridden with a padding trick so the
-    numerics match HF.
+  - RMSNorm / LayerNorm epsilon goes through the LALU param_a ``epsilon`` API
+    (N * eps added on the RSQRT step); softmax uses ``softmax_epsilon``.
   - Identity matrix used by bf16_transpose_core / flash_attention_core is
     cached globally; also one torch.eye(N) per N is cached for SiLU via
     identity-matmul.
@@ -78,6 +78,14 @@ from ue_sram import sram, bank_elements, near_full_elements, is_reduced         
 BF16 = 2
 MODEL_PATH = "/srv/model_files/Qwen3.5-2B-ModelFiles/Qwen3.5-2B"
 CONFIG_PATH = _THIS.parent / "qwen3.5_2b_config.json"
+
+# Softmax guard epsilon: 1 / (eps + sum(exp)), so a fully masked row gives 0, not NaN.
+SOFTMAX_EPSILON = 1e-10
+# Vision tower LayerNorms: HF Qwen3_5VisionBlock / PatchMerger hard-code nn.LayerNorm(eps=1e-6).
+VISION_LAYER_NORM_EPS = 1e-6
+# Gated DeltaNet Q/K l2norm: HF l2norm(x, eps=1e-6) = x * rsqrt(sum(x^2) + eps). It runs as an
+# RMSNorm (mean, not sum) with a 1/sqrt(Dk)-folded gamma, so its epsilon is eps / Dk.
+LINEAR_ATTN_L2NORM_EPS = 1e-6
 
 
 # ============================================================================
@@ -258,7 +266,7 @@ def _quiet():
 
 
 # ============================================================================
-# Qwen3_5_2b_UnifiedEngine — merges identity caching and eps-padded RMSNorm
+# Qwen3_5_2b_UnifiedEngine — identity caching
 # ============================================================================
 
 class Qwen3_5_2b_UnifiedEngine(UnifiedEngine):
@@ -268,8 +276,6 @@ class Qwen3_5_2b_UnifiedEngine(UnifiedEngine):
       - bf16_transpose_core / flash_attention_core_cached: reuse one cached
         8-KB identity slot instead of allocating per call.
       - dma_write: silently drop duplicate writes to the identity slot.
-      - rms_norm_core_dram: pad the row with sqrt(N·eps) so the HW RSQRT gives
-        1/sqrt(mean(x²) + eps) — HF-exact numerics without touching the HW API.
     """
 
     _IDENTITY_MAT_BYTES = UE_VECTOR_SIZE * UE_VECTOR_SIZE * 2   # 8192 B
@@ -296,7 +302,6 @@ class Qwen3_5_2b_UnifiedEngine(UnifiedEngine):
             self._model_end = 4 << 30
         self._identity_dram_addr = None
         self._identity_dram_written = False
-        self._eps_tail_cache: Dict[Tuple[int, float], Tuple[int, int]] = {}
         # Cache for recurrent_gated_delta_rule_core: each entry stores the
         # Instruction list emitted during the first (recording) call for a
         # given key, plus a list of scalar patch points so subsequent calls
@@ -368,6 +373,8 @@ class Qwen3_5_2b_UnifiedEngine(UnifiedEngine):
         self.lin_value_dim    = fi["linear_attn_value_dim"]
         self.lin_conv_dim     = fi["linear_attn_conv_dim"]
         mcfg = self._cfg["model"]
+        # HF text_config.rms_norm_eps (1e-6), added as N * eps on the LALU RSQRT step.
+        self.rms_norm_eps = float(mcfg.get("rms_norm_eps", 1e-6))
         self.linear_attn_layers = set(mcfg["linear_attn_layer_indices"])
         self.full_attn_layers   = set(mcfg["full_attn_layer_indices"])
         self.rope_theta = self._cfg["special"]["rope"]["theta_full"]
@@ -627,6 +634,7 @@ class Qwen3_5_2b_UnifiedEngine(UnifiedEngine):
             OUTPUT_DRAM_ADDR=kwargs["OUTPUT_DRAM_ADDR"],
             SCRATCH_DRAM_ADDR=kwargs["SCRATCH_DRAM_ADDR"],
             IDENTITY_DRAM_ADDR=kwargs["IDENTITY_DRAM_ADDR"],
+            softmax_epsilon=SOFTMAX_EPSILON,
         )
 
     def dma_write(self, device, addr, data, size):
@@ -677,57 +685,6 @@ class Qwen3_5_2b_UnifiedEngine(UnifiedEngine):
         self.start_execute_from_dram(prog_addr)
         self.wait_queue(2.0)
         self.clear_capture_buffer()
-
-    # ---- RMSNorm with eps via padding trick --------------------------------
-    def _build_eps_tail(self, N: int, eps: float) -> Tuple[int, int]:
-        key = (N, eps)
-        if key in self._eps_tail_cache:
-            return self._eps_tail_cache[key]
-        row_size = (N + 1 + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE
-        tail_len = row_size * UE_VECTOR_SIZE - N
-        tail = torch.zeros(tail_len, dtype=torch.float32)
-        tail[0] = math.sqrt(N * eps)
-        tail_bf = tail.to(torch.bfloat16).contiguous().cpu()
-        addr = self.allocate_params_dram(tail_len * 2)
-        super().dma_write(DMA_DEVICE_H2C, addr, tail_bf, tail_len * 2)
-        self._eps_tail_cache[key] = (addr, tail_len)
-        return self._eps_tail_cache[key]
-
-    def rms_norm_core_dram(self, M: int, N: int,
-                           A_DRAM_ADDR: int, OUTPUT_DRAM_ADDR: int,
-                           GAMMA_DRAM_ADDR: int, eps: float = 1e-6) -> None:
-        bpe = 2
-        tail_addr, tail_len = self._build_eps_tail(N, eps)
-        N_pad = N + 1
-        padded_row_size = (N_pad + UE_VECTOR_SIZE - 1) // UE_VECTOR_SIZE
-        vector_sram = 0x00000
-        gamma_sram  = 0x80000
-
-        self.accelerator_memory_to_sram(GAMMA_DRAM_ADDR, gamma_sram, N)
-        # Hoist the tail-pad load out of the per-row loop: the tail is the
-        # same constant [sqrt(N*eps), 0, 0, ...] for every row of this call,
-        # and the per-row DMA only writes positions 0..N-1 so the pad at
-        # positions N..N+tail_len-1 is preserved across iterations.
-        self.accelerator_memory_to_sram(
-            tail_addr, vector_sram + N * bpe, tail_len)
-        for i in range(M):
-            self.accelerator_memory_to_sram(
-                A_DRAM_ADDR + i * N * bpe, vector_sram, N)
-            vu_type, vu_addr = self.sram_address_to_uram_address(vector_sram)
-            self.ue_arithmetic_op(
-                0, 0, 1, 0, 0,
-                LALU_MODE.MODE_RSQRT.value,
-                self.float_to_bf19(float(math.sqrt(N))),
-                vu_type, 0, 0,
-                URAM_WRITE_SRC.URAM_WB_DISABLE.value,
-                UE_MODE.RMS, 0, vu_addr, 0, padded_row_size, 0, 0, 0,
-            )
-            self.start_queue_broadcast(
-                UE_MODE.MUL_BROADCAST, BROADCAST_MODE.LALU_RESULT,
-                vector_sram, vector_sram, N)
-            self.eltwise_mul_core(vector_sram, gamma_sram, vector_sram, N)
-            self.sram_to_accelerator_memory(
-                vector_sram, OUTPUT_DRAM_ADDR + i * N * bpe, N)
 
     # ---- Cached recurrence: emit ONCE, patch scalars per step --------------
     def recurrent_gated_delta_rule_core(self, T, num_heads, Dk, Dv,
@@ -1201,13 +1158,6 @@ class Qwen3_5_2b_UnifiedEngine(UnifiedEngine):
         if T_aligned % UE_VECTOR_SIZE:
             T_aligned = ((T_aligned // UE_VECTOR_SIZE) + 1) * UE_VECTOR_SIZE
         self.max_context_aligned = T_aligned
-
-        # Build eps tails for every N we'll use (must sit below layer-weight
-        # region so per-layer pointer resets don't orphan them — but we
-        # upload weights only once now, so this ordering is just defensive).
-        self._build_eps_tail(self.hidden_size, 1e-6)
-        self._build_eps_tail(self.full_head_dim, 1e-6)
-        self._build_eps_tail(self.lin_head_k_dim, 1e-6)
 
         # L2 gammas for linear-attn Q/K normalization.
         Dk = self.lin_head_k_dim
@@ -2922,14 +2872,16 @@ def _bytes_to_insts(b) -> list:
 # one DMA-write/execute round trip, instead of paying that cost per primitive.
 
 def run_rms_norm_dram(ue, M: int, N: int, X_DRAM: int, GAMMA_DRAM: int,
-                      batched: bool = False) -> int:
+                      batched: bool = False, eps: float | None = None) -> int:
+    """RMSNorm with ``eps`` (default: the model's rms_norm_eps) via the LALU epsilon API."""
+    eps = ue.rms_norm_eps if eps is None else eps
     OUT = _alloc_tensor(ue, M * N)
     if not batched:
         ue.start_capture()
-    key = ("rms_norm", M, N, X_DRAM, OUT, GAMMA_DRAM)
+    key = ("rms_norm", M, N, X_DRAM, OUT, GAMMA_DRAM, eps)
     _cached_emit(ue, key, lambda: ue.rms_norm_core_dram(
         M=M, N=N, A_DRAM_ADDR=X_DRAM,
-        OUTPUT_DRAM_ADDR=OUT, GAMMA_DRAM_ADDR=GAMMA_DRAM))
+        OUTPUT_DRAM_ADDR=OUT, GAMMA_DRAM_ADDR=GAMMA_DRAM, epsilon=eps))
     if not batched:
         _exec_captured(ue)
     return OUT
@@ -3341,10 +3293,12 @@ def _run_linear_attn_layer(ue, X_DRAM: int, layer_idx: int, T: int,
 
     Q_L2_DRAM = run_rms_norm_dram(ue, M=T * num_vh, N=Dk,
                                   X_DRAM=Q_SPLIT_DRAM,
-                                  GAMMA_DRAM=ue._gamma_q_l2, batched=True)
+                                  GAMMA_DRAM=ue._gamma_q_l2, batched=True,
+                                  eps=LINEAR_ATTN_L2NORM_EPS / Dk)
     K_L2_DRAM = run_rms_norm_dram(ue, M=T * num_vh, N=Dk,
                                   X_DRAM=K_SPLIT_DRAM,
-                                  GAMMA_DRAM=ue._gamma_k_l2, batched=True)
+                                  GAMMA_DRAM=ue._gamma_k_l2, batched=True,
+                                  eps=LINEAR_ATTN_L2NORM_EPS / Dk)
     # For T=1: BETA_PAD uses sigmoid=False (raw projection) so FPGA can compute
     # 1/β = 1 + exp(-raw_beta) without a host round-trip.
     # For T>1: use sigmoid=True (host reads sigmoid output directly).
@@ -4735,7 +4689,7 @@ def _run_fpga_vision_encoder_compact(ue, model_dir: str, hf_inputs, setup_only: 
     # Phase 3: 24 layers (BLOCK_OUT is the running residual stream).
     for li in range(DEPTH):
         L = layer_addrs[li]
-        _vis_flops += ue.layer_norm_core_dram(M=N_P, N=HIDDEN, A_DRAM_ADDR=BLOCK_OUT,
+        _vis_flops += ue.layer_norm_core_dram(epsilon=VISION_LAYER_NORM_EPS, M=N_P, N=HIDDEN, A_DRAM_ADDR=BLOCK_OUT,
             OUTPUT_DRAM_ADDR=LN1_OUT, GAMMA_DRAM_ADDR=L["LN1_W"],
             BETA_DRAM_ADDR=L["LN1_B"], gpr_M_reg=ln_reg, ZEROS_DRAM_ADDR=VIS_ZEROS,
             INV_N_DRAM_ADDR=ln_inv_n)
@@ -4783,7 +4737,7 @@ def _run_fpga_vision_encoder_compact(ue, model_dir: str, hf_inputs, setup_only: 
             is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=L["PROJ_W_SCALE"],
             gpr_M_reg=vis_M)
         _emit_residual_add(BLOCK_OUT, ATTN_PROJ, POST_ATTN)
-        _vis_flops += ue.layer_norm_core_dram(M=N_P, N=HIDDEN, A_DRAM_ADDR=POST_ATTN,
+        _vis_flops += ue.layer_norm_core_dram(epsilon=VISION_LAYER_NORM_EPS, M=N_P, N=HIDDEN, A_DRAM_ADDR=POST_ATTN,
             OUTPUT_DRAM_ADDR=LN2_OUT, GAMMA_DRAM_ADDR=L["LN2_W"],
             BETA_DRAM_ADDR=L["LN2_B"], gpr_M_reg=ln_reg, ZEROS_DRAM_ADDR=VIS_ZEROS,
             INV_N_DRAM_ADDR=ln_inv_n)
@@ -4800,7 +4754,7 @@ def _run_fpga_vision_encoder_compact(ue, model_dir: str, hf_inputs, setup_only: 
         _emit_residual_add(POST_ATTN, FC2_OUT, BLOCK_OUT)
 
     # Phase 4: merger (spatial-merge implicit via M=N_M, K=K_FC reshape).
-    _vis_flops += ue.layer_norm_core_dram(M=N_P, N=HIDDEN, A_DRAM_ADDR=BLOCK_OUT,
+    _vis_flops += ue.layer_norm_core_dram(epsilon=VISION_LAYER_NORM_EPS, M=N_P, N=HIDDEN, A_DRAM_ADDR=BLOCK_OUT,
         OUTPUT_DRAM_ADDR=MG_LN_OUT, GAMMA_DRAM_ADDR=MG_LN_W, BETA_DRAM_ADDR=MG_LN_B,
         gpr_M_reg=ln_reg, ZEROS_DRAM_ADDR=VIS_ZEROS, INV_N_DRAM_ADDR=ln_inv_n)
     ue.generate_instruction_add_set(vis_M, N_M)
@@ -5034,7 +4988,7 @@ def _run_fpga_vision_encoder_legacy(ue, model_dir: str, hf_inputs) -> torch.Tens
         in_dram = PATCH_PLUS_POS if li == 0 else BLOCK_OUT
         L = layer_addrs[li]
         ue.start_capture()
-        ue.layer_norm_core_dram(M=N_P, N=HIDDEN,
+        ue.layer_norm_core_dram(epsilon=VISION_LAYER_NORM_EPS, M=N_P, N=HIDDEN,
             A_DRAM_ADDR=in_dram, OUTPUT_DRAM_ADDR=LN1_OUT,
             GAMMA_DRAM_ADDR=L["LN1_W"], BETA_DRAM_ADDR=L["LN1_B"])
         ue.matmat_mul_core(M=N_P, K=HIDDEN, N=QKV_DIM,
@@ -5110,7 +5064,7 @@ def _run_fpga_vision_encoder_legacy(ue, model_dir: str, hf_inputs) -> torch.Tens
             ue.eltwise_add_core(URAM_A_BASE, URAM_B_BASE, URAM_A_BASE, c)
             ue.sram_to_accelerator_memory(URAM_A_BASE, POST_ATTN + off, c)
             elems_done += c
-        ue.layer_norm_core_dram(M=N_P, N=HIDDEN,
+        ue.layer_norm_core_dram(epsilon=VISION_LAYER_NORM_EPS, M=N_P, N=HIDDEN,
             A_DRAM_ADDR=POST_ATTN, OUTPUT_DRAM_ADDR=LN2_OUT,
             GAMMA_DRAM_ADDR=L["LN2_W"], BETA_DRAM_ADDR=L["LN2_B"])
         ue.matmat_mul_core(M=N_P, K=HIDDEN, N=MLP_INT,
@@ -5137,7 +5091,7 @@ def _run_fpga_vision_encoder_legacy(ue, model_dir: str, hf_inputs) -> torch.Tens
     print(f"({time.time()-t_l:.1f}s)")
 
     ue.start_capture()
-    ue.layer_norm_core_dram(M=N_P, N=HIDDEN,
+    ue.layer_norm_core_dram(epsilon=VISION_LAYER_NORM_EPS, M=N_P, N=HIDDEN,
         A_DRAM_ADDR=BLOCK_OUT, OUTPUT_DRAM_ADDR=MG_LN_OUT,
         GAMMA_DRAM_ADDR=MG_LN_W, BETA_DRAM_ADDR=MG_LN_B)
     ue.matmat_mul_core(M=N_M, K=K_FC, N=K_FC,

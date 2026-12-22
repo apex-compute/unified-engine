@@ -64,6 +64,11 @@ IF4_BLOCK_BYTES = IF4_SCALE_BYTES + IF4_DATA_BYTES     # 34
 class Qwen25VLVisionMixin:
     """Vision-encoder methods for Qwen25VL_UnifiedEngine (see module docstring)."""
 
+    # Vision RMSNorm eps (block norm1/norm2 and merger ln_q): HF
+    # Qwen2_5_VisionTransformer hard-codes Qwen2RMSNorm(eps=1e-6); the checkpoint's
+    # vision_config has no eps field.
+    VIS_RMS_NORM_EPS = 1e-6
+
     # ---- weight loading ---------------------------------------------------
 
     def _vision_dims(self) -> dict:
@@ -782,7 +787,7 @@ class Qwen25VLVisionMixin:
 
             # --- attention ---
             if sched is None:
-                flops += self.rms_norm_core_dram(
+                flops += self.rms_norm_core_dram(epsilon=self.VIS_RMS_NORM_EPS,
                     M=VS, N=VH, A_DRAM_ADDR=IN, OUTPUT_DRAM_ADDR=self.VIS_NORM_OUT,
                     GAMMA_DRAM_ADDR=w["norm1_weight"], gpr_M_reg=self._prime_M(VS)) or 0
                 # Q+K and V projections at their REAL width (N = 2*VH / VH,
@@ -803,7 +808,7 @@ class Qwen25VLVisionMixin:
                 def _proj(ctx, w=w, IN=IN, acc=acc):
                     m = gate_m_regs[ctx.engine_idx]
                     ctx.ue.generate_instruction_add_set(m, ctx.rows)
-                    acc[0] += ctx.ue.rms_norm_core_dram(
+                    acc[0] += ctx.ue.rms_norm_core_dram(epsilon=self.VIS_RMS_NORM_EPS,
                         M=ctx.rows, N=VH,
                         A_DRAM_ADDR=ctx.rows_addr(IN, h_row),
                         OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_NORM_OUT, h_row),
@@ -895,7 +900,7 @@ class Qwen25VLVisionMixin:
                     off = h * head_stride
                     _acc = [0]
                     _attn_kernel(
-                        self, VD_PAD, aligned_S, _acc=_acc,
+                        self, VD_PAD, aligned_S, _acc=_acc, softmax_epsilon=self.SOFTMAX_EPSILON,
                         Q_DRAM_ADDR=self.VIS_Q_HM + off,
                         K_DRAM_ADDR=self.VIS_K_HM + off,
                         V_DRAM_ADDR=self.VIS_V_HM + off,
@@ -909,7 +914,7 @@ class Qwen25VLVisionMixin:
                 # heads' planes of OUT_HM and uses its own private scratch.
                 attn_acc = [0]
                 sched.head_sharded_attention(
-                    VN, aligned_S, VD_PAD,
+                    VN, aligned_S, VD_PAD, softmax_epsilon=self.SOFTMAX_EPSILON,
                     Q_addr=self.VIS_Q_HM, K_addr=self.VIS_K_HM,
                     V_addr=self.VIS_V_HM, OUT_addr=self.VIS_OUT_HM,
                     IDENTITY_addr=self._vis_identity_dram,
@@ -937,7 +942,7 @@ class Qwen25VLVisionMixin:
 
 
                 # --- SwiGLU MLP ---
-                flops += self.rms_norm_core_dram(
+                flops += self.rms_norm_core_dram(epsilon=self.VIS_RMS_NORM_EPS,
                     M=VS, N=VH, A_DRAM_ADDR=self.VIS_RESIDUAL,
                     OUTPUT_DRAM_ADDR=self.VIS_NORM_OUT,
                     GAMMA_DRAM_ADDR=w["norm2_weight"], gpr_M_reg=self._prime_M(VS)) or 0
@@ -979,7 +984,7 @@ class Qwen25VLVisionMixin:
                         dram_out=ctx.rows_addr(self.VIS_RESIDUAL, h_row),
                         mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m) or 0
                     ctx.ue.generate_instruction_add_set(m, ctx.rows)
-                    acc[0] += ctx.ue.rms_norm_core_dram(
+                    acc[0] += ctx.ue.rms_norm_core_dram(epsilon=self.VIS_RMS_NORM_EPS,
                         M=ctx.rows, N=VH,
                         A_DRAM_ADDR=ctx.rows_addr(self.VIS_RESIDUAL, h_row),
                         OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_NORM_OUT, h_row),
@@ -1015,7 +1020,7 @@ class Qwen25VLVisionMixin:
 
         # --- merger ---
         final = self.VIS_IO_A if VL % 2 == 0 else self.VIS_IO_B
-        flops += self.rms_norm_core_dram(
+        flops += self.rms_norm_core_dram(epsilon=self.VIS_RMS_NORM_EPS,
             M=VS, N=VH, A_DRAM_ADDR=final, OUTPUT_DRAM_ADDR=self.VIS_POST_NORM,
             GAMMA_DRAM_ADDR=self.merger_ln_q_weight,
             gpr_M_reg=self._prime_M(VS)) or 0

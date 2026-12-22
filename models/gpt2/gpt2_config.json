@@ -21,6 +21,7 @@
     "bytes_per_element": 2
   },
   "model": {
+    "layer_norm_epsilon": 1e-05,
     "max_context_size": 1024,
     "prefill_context_size": 256,
     "prefill_max_seq_len": 256,

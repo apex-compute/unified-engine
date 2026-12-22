@@ -106,6 +106,15 @@ LH, LML, QH, KVH, HD, LI, VOCAB = (T["hidden_size"], T["num_layers"], T["num_hea
 LQW, KVW = QH * HD, KVH * HD            # 2048 query lanes, 1024 key / value lanes (LM and expert alike)
 EH, EI, NWAY = X["hidden_size"], X["intermediate_size"], X["num_action_tokens"]
 BPE = 2
+# Norm / softmax epsilons (LALU param_a), from the active config (A2E_CONFIG), which mirrors the HF
+# config.json, or from the host reference (alpamayo2_edge_cpu_reference.py) where HF hard-codes them.
+LM_RMS_EPS = T["rms_norm_eps"]                      # vlm text_config.rms_norm_eps (LM decoder norms)
+EXP_RMS_EPS = X.get("rms_norm_eps", LM_RMS_EPS)     # expert_config.llm_config.rms_norm_eps (expert stack + final norm)
+VIS_LN_EPS = V["layer_norm_eps"]                    # vlm vision_config.layer_norm_eps (layer_norm1/2, post_layernorm)
+PROJ_LN_EPS = C.get("layer_norm_eps", 1e-6)         # projector pre-norm: reference hard-codes 1e-6
+ADAPTER_LN_EPS = 1e-6                               # alpamini parallel-adapter norm (alpamini_cpu_reference.py)
+AIP_EPS = 1e-5                                      # action_in_proj trunk RMSNorms + output LayerNorm (reference)
+SOFTMAX_EPSILON = 1e-10                              # softmax guard: 1 / (eps + sum(exp)); fully masked row -> 0, not NaN
 
 
 def _pj_k_parts():
@@ -622,7 +631,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
                                  mode=UE_MODE.MUL_BROADCAST, scalar=1.0 / math.sqrt(VDP), gpr_M_reg=batch_reg)
         if want("score"):       # bias = one row (it only hides the pad keys): loaded once, not per query row
             ue.matmat_mul_core(M=n, K=VDP, N=N, A_DRAM_ADDR=scaled_q, B_DRAM_ADDR=k, OUTPUT_DRAM_ADDR=score,
-                               softmax_enable=True, C_DRAM_ADDR=bias, bias_mode="broadcast_N",
+                               softmax_enable=True, softmax_epsilon=SOFTMAX_EPSILON, C_DRAM_ADDR=bias, bias_mode="broadcast_N",
                                gpr_M_reg=batch_reg)      # K, N fixed: one strided write-back, not a DMA per row
         if want("pv"):
             ue.matmat_mul_core(M=n, K=N, N=VD, A_DRAM_ADDR=score, B_DRAM_ADDR=v_t, OUTPUT_DRAM_ADDR=out,
@@ -647,7 +656,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
             la = self.vw["layers"][li]
             h_in, h_out = (b["IO_A"], b["IO_B"]) if li % 2 == 0 else (b["IO_B"], b["IO_A"])
             L = f"L{li}"
-            add(f"{L}.norm1", lambda h_in=h_in, la=la: ue.layer_norm_core_dram(
+            add(f"{L}.norm1", lambda h_in=h_in, la=la: ue.layer_norm_core_dram(epsilon=VIS_LN_EPS,
                 M=n, N=VH, A_DRAM_ADDR=h_in, OUTPUT_DRAM_ADDR=b["NORM"],
                 GAMMA_DRAM_ADDR=la["ln1_w"], BETA_DRAM_ADDR=la["ln1_b"]), b["NORM"], (n, VH))
             for pj in "qk":
@@ -680,7 +689,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
                 fc2_mm = lambda rows, a, o, la=la, f=fc2_mm: self._st_rows(E, rows, VIP, VH, a, la["st_fc2"], o, f)
             add(f"{L}.o_proj", lambda f=o_mm: f(n, b["ATTN"], b["O_PROJ"]), b["O_PROJ"], (n, VH))
             add(f"{L}.norm2", lambda h_in=h_in, la=la: layer_norm_core_dram_post_add(
-                ue, M=n, N=VH, A_DRAM_ADDR=h_in, B_DRAM_ADDR=b["O_PROJ"],
+                ue, epsilon=VIS_LN_EPS, M=n, N=VH, A_DRAM_ADDR=h_in, B_DRAM_ADDR=b["O_PROJ"],
                 ADDOUTPUT_DRAM_ADDR=b["RESID"], NORMOUTPUT_DRAM_ADDR=b["NORM"],
                 GAMMA_DRAM_ADDR=la["ln2_w"], BETA_DRAM_ADDR=la["ln2_b"]), b["NORM"], (n, VH))
             parts = la["mlp_parts"]
@@ -709,7 +718,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
                 # Parallel adapter: block output += up(gelu(down(LayerNorm(block input)))). The buffers
                 # are the ones the block is done with: NORM (norm, then the sum), MLP (the rank-wide
                 # hidden rows), O_PROJ (the adapter's output).
-                add(f"{L}.ad_norm", lambda h_in=h_in, ad=ad: ue.layer_norm_core_dram(
+                add(f"{L}.ad_norm", lambda h_in=h_in, ad=ad: ue.layer_norm_core_dram(epsilon=ADAPTER_LN_EPS,
                     M=n, N=VH, A_DRAM_ADDR=h_in, OUTPUT_DRAM_ADDR=b["NORM"],
                     GAMMA_DRAM_ADDR=ad["ln_w"], BETA_DRAM_ADDR=ad["ln_b"]), b["NORM"], (n, VH))
                 add(f"{L}.ad_down", lambda ad=ad: self._mm(E, n, VH, ad["rank"], b["NORM"], ad["down"], b["MLP"],
@@ -724,7 +733,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
                 ue, size=n * VH, A_DRAM_ADDR=b["RESID"], B_DRAM_ADDR=tail, OUTPUT_DRAM_ADDR=h_out),
                 h_out, (n, VH))
         final = b["IO_A"] if VDEPTH % 2 == 0 else b["IO_B"]
-        add("post_norm", lambda: ue.layer_norm_core_dram(
+        add("post_norm", lambda: ue.layer_norm_core_dram(epsilon=VIS_LN_EPS,
             M=n, N=VH, A_DRAM_ADDR=final, OUTPUT_DRAM_ADDR=b["POST"],
             GAMMA_DRAM_ADDR=self.vw["post_w"], BETA_DRAM_ADDR=self.vw["post_b"]), b["POST"], (n, VH))
         return steps
@@ -983,7 +992,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
                 self._shard_tail(E, li - 1, n, G, IO[(li - 1) % 2] + c0 * VH * BPE, IO[li % 2] + c0 * VH * BPE)
             h = IO[li % 2] + c0 * VH * BPE
             if li == VDEPTH:                                                # post-norm, real rows -> OUT
-                ue.layer_norm_core_dram(M=n, N=VH, A_DRAM_ADDR=h, OUTPUT_DRAM_ADDR=b["POST"],
+                ue.layer_norm_core_dram(epsilon=VIS_LN_EPS, M=n, N=VH, A_DRAM_ADDR=h, OUTPUT_DRAM_ADDR=b["POST"],
                                         GAMMA_DRAM_ADDR=self.vw["post_w"], BETA_DRAM_ADDR=self.vw["post_b"])
                 rpc = _fit_rows(128, VH)
                 for k, a, _e, c in segs:
@@ -996,7 +1005,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
                                                       accelerator_dram_address=sb["OUT"] + (im["out_off"] + r0) * VH * BPE)
                 continue
             la = self.vw["layers"][li]
-            ue.layer_norm_core_dram(M=n, N=VH, A_DRAM_ADDR=h, OUTPUT_DRAM_ADDR=b["NORM"],
+            ue.layer_norm_core_dram(epsilon=VIS_LN_EPS, M=n, N=VH, A_DRAM_ADDR=h, OUTPUT_DRAM_ADDR=b["NORM"],
                                     GAMMA_DRAM_ADDR=la["ln1_w"], BETA_DRAM_ADDR=la["ln1_b"])
             for pj in "qk":
                 self._mm(E, n, VH, VN * VD, b["NORM"], la[pj], sb["S" + pj.upper()] + G * VN * VDP * BPE, la[pj + "_b"], strip=True)
@@ -1021,7 +1030,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
         if la["st_fc2"]:
             fc2_mm = lambda rows, a, o, f=fc2_mm: self._st_rows(E, rows, VIP, VH, a, la["st_fc2"], o, f)
         o_mm(n, self.buf["SATTN"] + G * VOW * BPE, b["O_PROJ"])
-        layer_norm_core_dram_post_add(ue, M=n, N=VH, A_DRAM_ADDR=h_in, B_DRAM_ADDR=b["O_PROJ"],
+        layer_norm_core_dram_post_add(ue, epsilon=VIS_LN_EPS, M=n, N=VH, A_DRAM_ADDR=h_in, B_DRAM_ADDR=b["O_PROJ"],
                                       ADDOUTPUT_DRAM_ADDR=b["RESID"], NORMOUTPUT_DRAM_ADDR=b["NORM"],
                                       GAMMA_DRAM_ADDR=la["ln2_w"], BETA_DRAM_ADDR=la["ln2_b"])
         parts = la["mlp_parts"]
@@ -1042,7 +1051,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
         tail = b["MLP_OUT"]
         ad = la.get("ad")
         if ad:
-            ue.layer_norm_core_dram(M=n, N=VH, A_DRAM_ADDR=h_in, OUTPUT_DRAM_ADDR=b["NORM"],
+            ue.layer_norm_core_dram(epsilon=ADAPTER_LN_EPS, M=n, N=VH, A_DRAM_ADDR=h_in, OUTPUT_DRAM_ADDR=b["NORM"],
                                     GAMMA_DRAM_ADDR=ad["ln_w"], BETA_DRAM_ADDR=ad["ln_b"])
             self._mm(E, n, VH, ad["rank"], b["NORM"], ad["down"], b["MLP"], ad["down_b"], gelu=True)
             self._mm(E, n, ad["rank"], VH, b["MLP"], ad["up"], b["O_PROJ"], ad["up_b"])
@@ -1107,7 +1116,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
         ue.reset_isa_reg_counter()
         r_tok = ue.alloc_isa_reg()
         ue.generate_instruction_add_set(r_tok, n)
-        ue.layer_norm_core_dram(M=n * MERGE2, N=VH, A_DRAM_ADDR=b["OUT"] + t0 * PJ_IN * BPE,
+        ue.layer_norm_core_dram(epsilon=PROJ_LN_EPS, M=n * MERGE2, N=VH, A_DRAM_ADDR=b["OUT"] + t0 * PJ_IN * BPE,
                                 OUTPUT_DRAM_ADDR=b["PJ_LN"] + t0 * PJ_IN * BPE,
                                 GAMMA_DRAM_ADDR=pw["ln_w"], BETA_DRAM_ADDR=pw["ln_b"])
         parts = pw["k_parts"]
@@ -1481,7 +1490,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
                                  scalar=1.0 / math.sqrt(HD), gpr_M_reg=batch_reg)
         if want("score"):       # row_mask: every row of the mask is the same, so one row is loaded once
             ue.matmat_mul_core(M=M, K=HD, N=kv_len, A_DRAM_ADDR=p["SQ"], B_DRAM_ADDR=k, OUTPUT_DRAM_ADDR=p["SCORE"],
-                               softmax_enable=True, C_DRAM_ADDR=mask, bias_mode="broadcast_N" if row_mask else "full_matrix",
+                               softmax_enable=True, softmax_epsilon=SOFTMAX_EPSILON, C_DRAM_ADDR=mask, bias_mode="broadcast_N" if row_mask else "full_matrix",
                                gpr_M_reg=batch_reg)      # K, N fixed: one strided write-back, not a DMA per row
         if want("pv"):
             ue.matmat_mul_core(M=M, K=kv_len, N=HD, A_DRAM_ADDR=p["SCORE"], B_DRAM_ADDR=v_t, OUTPUT_DRAM_ADDR=out,
@@ -1530,8 +1539,10 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
             fn.st = st              # _emit_ops makes its weight sums before the round that runs it
             ops.append((f"{L}.{label}", ("mm", N), fn, OUT, (M, N)))
 
+        eps = EXP_RMS_EPS if tag == "E" else LM_RMS_EPS      # expert stack vs LM stack (P / D / S)
+
         def norm(label, src, dst, gamma):
-            row(label, lambda E, r0, n: E.ue.rms_norm_core_dram(
+            row(label, lambda E, r0, n: E.ue.rms_norm_core_dram(epsilon=eps,
                 M=n, N=H, A_DRAM_ADDR=src + r0 * H * BPE, OUTPUT_DRAM_ADDR=dst + r0 * H * BPE,
                 GAMMA_DRAM_ADDR=gamma, gpr_M_reg=E.r_M), dst, (M, H))
 
@@ -1743,7 +1754,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
         self.stage_ops = {}
         if decode:
             ops, x = self._stack_ops("D", 1, LH, self.lw["layers"], b["ROPE_CUR"], self.CUR, CAP, b["MASK_DEC"])
-            ops.append(("D.norm", ("row",), lambda E, r0, n, c0, cn, x=x: E.ue.rms_norm_core_dram(
+            ops.append(("D.norm", ("row",), lambda E, r0, n, c0, cn, x=x: E.ue.rms_norm_core_dram(epsilon=LM_RMS_EPS,
                 M=1, N=LH, A_DRAM_ADDR=x, OUTPUT_DRAM_ADDR=b["HID"], GAMMA_DRAM_ADDR=self.lw["norm"], gpr_M_reg=E.r_M),
                 b["HID"], (1, LH)))
             ops.append(("D.head", ("mm", VOCAB), lambda E, r0, n, c0, cn: self._mmw(
@@ -1772,7 +1783,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
         # action expert: action_in_proj trunk (primary) -> 28 expert layers -> norm -> velocity head
         e, n = self.ew, NWAY
         solo = lambda label, fn, addr, shape: (label, ("solo",), lambda E, r0, nn, c0, cn: fn(E), addr, shape)
-        rms = lambda E, src, dst, gamma: E.ue.rms_norm_core_dram(M=n, N=EH, A_DRAM_ADDR=src, OUTPUT_DRAM_ADDR=dst,
+        rms = lambda E, src, dst, gamma, eps=AIP_EPS: E.ue.rms_norm_core_dram(epsilon=eps, M=n, N=EH, A_DRAM_ADDR=src, OUTPUT_DRAM_ADDR=dst,
                                                                 GAMMA_DRAM_ADDR=gamma, gpr_M_reg=E.r_M)
         V64 = UE_VECTOR_SIZE
         ops = [
@@ -1781,13 +1792,13 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
             solo("A.t3", lambda E: self._mmw(E, n, EH, EH, b["E2"], e["t3"], b["E1"], e["t3_b"], silu_enable=True), b["E1"], (n, EH)),
             solo("A.t5", lambda E: rms(E, b["E1"], b["E2"], e["t5"]), b["E2"], (n, EH)),
             solo("A.t6", lambda E: self._mmw(E, n, EH, EH, b["E2"], e["t6"], b["E1"], e["t6_b"]), b["E1"], (n, EH)),
-            solo("A.ln", lambda E: E.ue.layer_norm_core_dram(M=n, N=EH, A_DRAM_ADDR=b["E1"], OUTPUT_DRAM_ADDR=b["X_A"],
+            solo("A.ln", lambda E: E.ue.layer_norm_core_dram(epsilon=AIP_EPS, M=n, N=EH, A_DRAM_ADDR=b["E1"], OUTPUT_DRAM_ADDR=b["X_A"],
                                                            GAMMA_DRAM_ADDR=e["ln_w"], BETA_DRAM_ADDR=e["ln_b"]), b["X_A"], (n, EH)),
         ]
         layers, x = self._stack_ops("E", n, EH, e["layers"], b["ROPE_EXP"], self.E0, CAP, b["MASK_EXP"])
         ops += layers
         ops += [
-            solo("E.norm", lambda E, x=x: rms(E, x, b["E1"], e["norm"]), b["E1"], (n, EH)),
+            solo("E.norm", lambda E, x=x: rms(E, x, b["E1"], e["norm"], eps=EXP_RMS_EPS), b["E1"], (n, EH)),
             solo("E.vel", lambda E: self._mmw(E, n, EH, V64, b["E1"], e["out"], b["VOUT"], e["out_b"]), b["VOUT"], (n, V64)),
         ]
         self._compile("expert", lambda ops=ops: self._emit_ops(ops, n, "cols"), parallel=True)
@@ -1945,7 +1956,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
                         copy(E.ue, score, n * N)
                         continue
                     self._flops_acc += 2 * n * VDP * N
-                    kw = dict(softmax_enable=True, C_DRAM_ADDR=self.mask[big["key"]], bias_mode="broadcast_N") if kind == "softmax" else {}
+                    kw = dict(softmax_enable=True, softmax_epsilon=SOFTMAX_EPSILON, C_DRAM_ADDR=self.mask[big["key"]], bias_mode="broadcast_N") if kind == "softmax" else {}
                     E.ue.matmat_mul_core(M=n, K=VDP, N=N, A_DRAM_ADDR=score + N * N * BPE, B_DRAM_ADDR=pb["K_HM"] + h * N * VDP * BPE,
                                          OUTPUT_DRAM_ADDR=score, gpr_M_reg=E.r_M, **kw)
             return lambda: self._round(body)
@@ -1963,7 +1974,7 @@ class Alpamayo2Edge_UnifiedEngine(UnifiedEngine):
                                 copy(E.ue, pv["SCORE"], M * kv)
                                 continue
                             self._flops_acc += 2 * M * HD * kv
-                            kw = dict(softmax_enable=True, C_DRAM_ADDR=mask, bias_mode="broadcast_N" if row_mask else "full_matrix") if kind == "softmax" else {}
+                            kw = dict(softmax_enable=True, softmax_epsilon=SOFTMAX_EPSILON, C_DRAM_ADDR=mask, bias_mode="broadcast_N" if row_mask else "full_matrix") if kind == "softmax" else {}
                             E.ue.matmat_mul_core(M=M, K=HD, N=kv, A_DRAM_ADDR=pv["SQ"], B_DRAM_ADDR=self._kv("KC", li, kvh),
                                                  OUTPUT_DRAM_ADDR=pv["SCORE"], gpr_M_reg=E.r_M, **kw)
             return lambda: self._round(body)

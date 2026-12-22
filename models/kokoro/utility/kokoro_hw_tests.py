@@ -697,7 +697,7 @@ def instance_norm1d_via_layernorm_test(C: int = 64, T: int = 128):
     ue.start_capture()
     # Native gamma/beta omitted -> layer_norm_core_dram defaults them to a neutral ones(N) vector /
     # None (see user_dma_core.py lines 4028-4034), i.e. plain InstanceNorm with no affine baked in.
-    total_flops = ue.layer_norm_core_dram(M=C, N=T, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=NORMED)
+    total_flops = ue.layer_norm_core_dram(M=C, N=T, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=NORMED, epsilon=0.0)
     # Apply the AdaIN affine separately: y = (1+gamma)*normed + beta, gamma/beta tiled to [C, T]
     # host-side since only a single global scalar broadcast is exposed (see header note).
     total_flops += ue.eltwise_core_dram(C, T, NORMED, GTILE, OUT, UE_MODE.ELTWISE_MUL)
@@ -822,7 +822,7 @@ def adain1d_norm_formula_test(shapes=None, snr_threshold_db: float = 40.0,
         O = ue.allocate_tensor_dram(C * N * 2)
 
         ue.start_capture()
-        ue.layer_norm_core_dram(M=C, N=N, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=O)
+        ue.layer_norm_core_dram(M=C, N=N, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=O, epsilon=0.0)
         ue.stop_capture()
         ue.generate_instruction_halt()
         prog = ue.get_program_dram_addr()
@@ -865,6 +865,7 @@ def adain1d_norm_formula_test(shapes=None, snr_threshold_db: float = 40.0,
             gpr_M_reg=m_reg, gpr_N_reg=n_reg, gpr_sqrt_n_reg=sqrt_reg,
             gpr_a_addr=a_reg, gpr_out_addr=out_reg, gpr_gamma_addr=g_reg, gpr_beta_addr=None,
             gpr_invn_addr=invn_reg, gpr_mask_addr=mask_reg,
+            epsilon=0.0,
         )
         ue.stop_capture()
         ue.generate_instruction_halt()
@@ -1109,7 +1110,7 @@ def adain1d_frozen_device_test(C_list=(512, 256), real_T_list=(348, 78, 992, 173
             M=C, N=N_cap, A_DRAM_ADDR=XCT, OUTPUT_DRAM_ADDR=NCT,
             gpr_M_reg=m_c_reg, gpr_N_reg=n_reg, gpr_sqrt_n_reg=sqrt_reg,
             GAMMA_DRAM_ADDR=ONES, BETA_DRAM_ADDR=None, ZEROS_DRAM_ADDR=ZROW,
-            INV_N_DRAM_ADDR=INV, MASK_DRAM_ADDR=MASK)
+            INV_N_DRAM_ADDR=INV, MASK_DRAM_ADDR=MASK, epsilon=0.0)
         # 6. normed [N_cap, C] = transpose(normed_ct [C, N_cap])
         ue.bf16_transpose_core(M=C, N=N_cap, INPUT_DRAM_ADDR=NCT, OUTPUT_DRAM_ADDR=NORMED,
                                IDENTITY_DRAM_ADDR=IDENT, gpr_M_reg=m_c_reg)

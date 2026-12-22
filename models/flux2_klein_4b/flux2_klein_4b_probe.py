@@ -204,7 +204,7 @@ class Probe:
         ue = self.ue
         x = torch.randn(ue.NI, ue.D).to(torch.bfloat16)
         ue.dma_to_accelerator_memory(ue.Q, x)
-        secs, n = self.run("rms_heads", lambda: ue._rms(ue.NI * ue.NH, ue.HD, ue.Q, ue.QN, ue.dbl_w(0, "img_norm_q"), "MH_IMG"))
+        secs, n = self.run("rms_heads", lambda: ue._rms(ue.NI * ue.NH, ue.HD, ue.Q, ue.QN, ue.dbl_w(0, "img_norm_q"), "MH_IMG", eps=ue.DIT_EPS))
         g = self.dbl_vec(0, "img_norm_q")
         want = ref._rms_norm(x.view(ue.NI, ue.NH, ue.HD), g, 1e-6).reshape(ue.NI, ue.D)
         got = ue.dma_from_accelerator_memory(ue.QN, (ue.NI, ue.D))
@@ -313,7 +313,7 @@ class Probe:
         def emit():
             ue._mm(ue.NI, ue.D, ue.D, ue.HN, ue.Q, "IMG", ue.dbl_B(0, "img_q"))
             ue._elt(ue.NI, ue.D, ue.Q, None, ue.QN, UE_MODE.MUL_BROADCAST, "IMG", scalar=1.0)
-            ue._rms(ue.NI * ue.NH, ue.HD, ue.Q, ue.KN, ue.dbl_w(0, "img_norm_q"), "MH_IMG")
+            ue._rms(ue.NI * ue.NH, ue.HD, ue.Q, ue.KN, ue.dbl_w(0, "img_norm_q"), "MH_IMG", eps=ue.DIT_EPS)
         secs, n = self.run("mm_then_rows", emit)
         w = self.dbl_weight(0, "img_q")
         want = x.float() @ w.float().T

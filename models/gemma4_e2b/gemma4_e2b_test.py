@@ -1577,6 +1577,12 @@ class Gemma4_UnifiedEngine(Gemma4LMMixin, Gemma4VisionMixin,
         fi = self._cfg["file_info"]
         model = self._cfg["model"]
         paths = self._cfg["paths"]
+        # HF config.json text_config / vision_config rms_norm_eps (1e-6), added as N * eps on the
+        # LALU RSQRT step (audio reads audio_config.rms_norm_eps into AUD_RMS_EPS); softmax adds a
+        # small guard epsilon to sum(exp) (1 / (eps + sum)), so a fully masked row gives 0, not NaN.
+        self.rms_norm_eps = float(model.get("rms_norm_eps", 1e-6))
+        self.vision_rms_norm_eps = float(model.get("vision_rms_norm_eps", 1e-6))
+        self.softmax_epsilon = 1e-10
 
         self.vector_length = fi["hidden_size"]
         self.head_dim = fi["head_dim"]  # 512 (max, for uniform sizing)

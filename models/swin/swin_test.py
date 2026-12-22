@@ -768,13 +768,16 @@ def weight_bin_generate(output_path: str | None = None, config_path: str | None 
 # DRAM partition over 4 GB address space:
 #   2 GB params  /  1 GB activations  /  1 GB programs
 # ---------------------------------------------------------------------------
+# Softmax guard on the LALU RECIP: 1 / (eps + sum(exp)). A fully masked row gives 0, not NaN.
+SOFTMAX_EPS = 1e-10
+
 SWIN_PARAMS_BASE  = 0x00000000   # 0.0 GB — 1 GB for weights, biases, norms, unpad/pool weights
 SWIN_TENSOR_BASE  = 0x40000000   # 1.0 GB — 1 GB for intermediate activations, scratch buffers
 SWIN_PROGRAM_BASE = 0x80000000   # 2.0 GB — 2 GB for compiled instruction programs
 
 
 class Swin_UnifiedEngine(UnifiedEngine):
-    ARTIFACT_VERSION = 3  # dynamic LayerNorm row-count + persistent zeros/1-N operands
+    ARTIFACT_VERSION = 4  # 4: LayerNorm epsilon (LALU param_a); 3: dynamic LayerNorm row-count + persistent zeros/1-N operands
     """Swin-Large on Unified Engine FPGA accelerator."""
 
     # --- Architecture constants (Swin-Large patch4-window12-384-in22k) ---
@@ -853,6 +856,9 @@ class Swin_UnifiedEngine(UnifiedEngine):
         self._model_end = self._params_dram_base + self.MODEL_MAP_BYTES
         cfg = self.load_config(script_dir=script_dir)
         self.cfg = cfg
+        # HF SwinConfig.layer_norm_eps (microsoft/swin-large-patch4-window12-384-in22k: 1e-5),
+        # mirrored in swin_config.json model.layer_norm_eps; used by every Swin nn.LayerNorm.
+        self.LN_EPS = float(cfg["model"].get("layer_norm_eps", 1e-5))
         self.script_dir = script_dir
         self.weights_bin = weights_bin or os.path.join(script_dir, cfg["paths"]["weights_bin"])
 
@@ -1595,6 +1601,7 @@ class Swin_UnifiedEngine(UnifiedEngine):
 
             # Patch embedding LayerNorm
             ue.layer_norm_core_dram(
+                epsilon=self.LN_EPS,
                 M=n, N=N_pre,
                 A_DRAM_ADDR=self.PATCH_OUTPUT_DRAM + t0 * N_pre * 2,
                 OUTPUT_DRAM_ADDR=self.EMBED_OUTPUT_DRAM + t0 * N_pre * 2,
@@ -1693,6 +1700,7 @@ class Swin_UnifiedEngine(UnifiedEngine):
                         return
                     _pbi_set_on(ue, gpr_ln, n)
                     ue.layer_norm_core_dram(
+                        epsilon=self.LN_EPS,
                         M=n, N=dim,
                         A_DRAM_ADDR=layer_input_addr + t0 * dim * 2,
                         OUTPUT_DRAM_ADDR=st['ln_output'] + t0 * dim * 2,
@@ -1829,6 +1837,7 @@ class Swin_UnifiedEngine(UnifiedEngine):
                         STAGE_BIAS_DRAM_ADDR=self._pe(s, 'flash_stage_bias', e),
                         _silent=True,
                         gpr_M_reg=gpr_mm,
+                        softmax_epsilon=SOFTMAX_EPS,
                     )
                     if _fm is not None:
                         # The attention body is captured once as a subroutine and called once per
@@ -1908,6 +1917,7 @@ class Swin_UnifiedEngine(UnifiedEngine):
                     # --- 13. Pre-MLP LayerNorm ---
                     _pbi_set_on(ue, gpr_ln, n)
                     ue.layer_norm_core_dram(
+                        epsilon=self.LN_EPS,
                         M=n, N=dim,
                         A_DRAM_ADDR=st['residual1'] + t0 * dim * 2,
                         OUTPUT_DRAM_ADDR=st['mlp_ln'] + t0 * dim * 2,
@@ -1977,6 +1987,7 @@ class Swin_UnifiedEngine(UnifiedEngine):
                         return
                     _pbi_set_on(ue, gpr_ln, n)
                     ue.layer_norm_core_dram(
+                        epsilon=self.LN_EPS,
                         M=n, N=4 * dim,
                         A_DRAM_ADDR=st['merge_buf'] + t0 * 4 * dim * 2,
                         OUTPUT_DRAM_ADDR=st['merge_buf'] + t0 * 4 * dim * 2,
@@ -2006,6 +2017,7 @@ class Swin_UnifiedEngine(UnifiedEngine):
                 return
             # Final LayerNorm
             ue.layer_norm_core_dram(
+                epsilon=self.LN_EPS,
                 M=final_M, N=final_C,
                 A_DRAM_ADDR=self.stage_tensors[3]['layer_input'],
                 OUTPUT_DRAM_ADDR=self.FINAL_LN_OUTPUT_DRAM,

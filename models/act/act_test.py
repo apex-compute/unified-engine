@@ -145,6 +145,10 @@ class ACT_UnifiedEngine(UnifiedEngine):
     S = 2 + N_CAMS * FEAT_H * FEAT_W  # 602
     SP = pad64(S)                    # 640
     BN_EPS = 1e-5
+    # lerobot ACT: every encoder/decoder norm is nn.LayerNorm(dim_model) -> torch default eps 1e-5
+    # (lerobot/policies/act/modeling_act.py norm1/norm2/norm3/norm).
+    LN_EPS = 1e-5
+    SOFTMAX_EPS = 1e-10
 
     # ResNet-18 stage table (after the stem+pool at 120x160x64)
     STAGES = [  # (name, C_out, stride, H_out, W_out)
@@ -654,7 +658,7 @@ class ACT_UnifiedEngine(UnifiedEngine):
             r = self._prime_M(ue, M)
             ue.layer_norm_core_dram(M=M, N=self.D, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=OUT,
                                     GAMMA_DRAM_ADDR=gb[0], BETA_DRAM_ADDR=gb[1], ZEROS_DRAM_ADDR=self.ZERO_ROW,
-                                    gpr_M_reg=r)
+                                    gpr_M_reg=r, epsilon=self.LN_EPS)
 
     def memcpy(self, ue, SRC, DST, numel):
         off = 0
@@ -670,7 +674,8 @@ class ACT_UnifiedEngine(UnifiedEngine):
                                   Q_DRAM_ADDR=Q, K_DRAM_ADDR=K, V_DRAM_ADDR=V,
                                   BIAS_DRAM_ADDR=MASK, OUTPUT_DRAM_ADDR=OUT,
                                   SCRATCH_DRAM_ADDR=self.ATT_SCRATCH[ei],
-                                  IDENTITY_DRAM_ADDR=self.IDENTITY_64)
+                                  IDENTITY_DRAM_ADDR=self.IDENTITY_64,
+                                  softmax_epsilon=self.SOFTMAX_EPS)
 
     # ------------------------------------------------------------------
     # Conv building blocks (padded-grid layout, sharded by grid rows)

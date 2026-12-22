@@ -111,7 +111,7 @@ def main():
                     batch=S, aligned_seq_len=S, head_dim=DP,
                     Q_DRAM_ADDR=buf["FQ"], K_DRAM_ADDR=buf["FK"], V_DRAM_ADDR=buf["FV"],
                     BIAS_DRAM_ADDR=buf["BIAS"], OUTPUT_DRAM_ADDR=buf["FO"],
-                    SCRATCH_DRAM_ADDR=buf["SCR"], IDENTITY_DRAM_ADDR=ident)
+                    SCRATCH_DRAM_ADDR=buf["SCR"], IDENTITY_DRAM_ADDR=ident, softmax_epsilon=0.0)
                 ue.accelerator_memory_to_sram(buf["FO"], 0x00000, S * DP)
                 ue.sram_to_accelerator_memory(0x00000, buf["RES128"] + h * col, S * DP,
                                               stride_bytes_per_chunk=col, stride_jump_bytes=row)
@@ -128,7 +128,7 @@ def main():
                     attention_split_hd(ue, S, S, DP, v_dim,
                                        buf["FQ"], buf["FK"], buf["FV"], buf["BIAS"],
                                        buf[out] + h * v_dim * bpe, buf["SCR"], ident,
-                                       out_row_stride=NH * v_dim)
+                                       out_row_stride=NH * v_dim, softmax_epsilon=0.0)
         return emit
 
     # CPU reference: the model's effective scale is 1/sqrt(128) on the padded Q.

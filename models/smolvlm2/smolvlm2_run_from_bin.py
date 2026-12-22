@@ -393,7 +393,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
         last_off = (seq_len - 1) * H * bpe
         self.clear_inst_id()
         self.start_capture()
-        self.rms_norm_core_dram(M=seq_len, N=H, A_DRAM_ADDR=self._prefill_final_buf,
+        self.rms_norm_core_dram(epsilon=self.RMS_NORM_EPS, M=seq_len, N=H, A_DRAM_ADDR=self._prefill_final_buf,
             OUTPUT_DRAM_ADDR=self.FINAL_NORM_DRAM, GAMMA_DRAM_ADDR=self.final_norm_addr)
         last_norm = self.FINAL_NORM_DRAM + last_off
         # Prefill LM-head stays fused in both modes (mirrors smolvlm2_test.run_prefill): quantized_matmat_core

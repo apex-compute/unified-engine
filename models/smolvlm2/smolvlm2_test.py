@@ -264,6 +264,11 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
     VOCAB_SIZE        = _cfg["lm"]["vocab_size"]
     ROPE_THETA        = _cfg["lm"]["rope_theta"]
     RMS_NORM_EPS      = _cfg["lm"]["rms_norm_eps"]
+    # Vision tower LayerNorm eps: the checkpoint's vision_config sets no layer_norm_eps, so
+    # it is the HF SmolVLMVisionConfig default (1e-6) used by layer_norm1/2 and post_layernorm.
+    VIS_LAYER_NORM_EPS = _cfg["vision"].get("layer_norm_eps", 1e-6)
+    # Softmax guard: 1 / (eps + sum(exp)), so a fully masked row gives 0, not NaN.
+    SOFTMAX_EPSILON   = 1e-10
     MAX_POSITION_EMBEDDINGS = _cfg["lm"]["max_position_embeddings"]
     # ISA register assignments (fixed, used by compile_decoder and run_decoder)
     V_CACHE_SIZE_REG = _cfg["fixed_isa_regs"]["V_CACHE_SIZE_REG"]
@@ -946,7 +951,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
             h_in  = self.VIS_IO_A_DRAM if layer_idx % 2 == 0 else self.VIS_IO_B_DRAM
             h_out = self.VIS_IO_B_DRAM if layer_idx % 2 == 0 else self.VIS_IO_A_DRAM
             # LN1 (PBI)
-            self.layer_norm_core_dram(M=S, N=H, A_DRAM_ADDR=h_in, OUTPUT_DRAM_ADDR=self.VIS_LN_OUT_DRAM,
+            self.layer_norm_core_dram(epsilon=self.VIS_LAYER_NORM_EPS, M=S, N=H, A_DRAM_ADDR=h_in, OUTPUT_DRAM_ADDR=self.VIS_LN_OUT_DRAM,
                 GAMMA_DRAM_ADDR=la['ln1_weight'], BETA_DRAM_ADDR=la['ln1_bias'], gpr_M_reg=vis_S_reg,
                 ZEROS_DRAM_ADDR=self.vis_zeros_addr, INV_N_DRAM_ADDR=self.vis_inv_n_addr)
             # Q/K/V projections (PBI)
@@ -964,7 +969,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
                     self.accelerator_memory_to_sram(src, 0x00000, elems,
                         stride_bytes_per_chunk=col_stride, stride_jump_bytes=row_jump)
                     self.sram_to_accelerator_memory(0x00000, dst, elems)
-                self.unified_attention_core(batch=S, aligned_seq_len=S, head_dim=D,
+                self.unified_attention_core(softmax_epsilon=self.SOFTMAX_EPSILON, batch=S, aligned_seq_len=S, head_dim=D,
                     Q_DRAM_ADDR=self.VIS_FLASH_Q_DRAM, K_DRAM_ADDR=self.VIS_FLASH_K_DRAM,
                     V_DRAM_ADDR=self.VIS_FLASH_V_DRAM, BIAS_DRAM_ADDR=self.VIS_ATTN_BIAS_DRAM,
                     OUTPUT_DRAM_ADDR=self.VIS_FLASH_OUT_DRAM, SCRATCH_DRAM_ADDR=self.VIS_ATTN_SCRATCH_DRAM,
@@ -978,7 +983,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
             vis_matmul(S, H, H, self.VIS_ATTN_RESULT_DRAM, la, 'o', self.VIS_O_PROJ_DRAM, bias=la['o_bias'])
             eltwise_add_core_dram(self, size=S * H, A_DRAM_ADDR=h_in, B_DRAM_ADDR=self.VIS_O_PROJ_DRAM,
                 OUTPUT_DRAM_ADDR=self.VIS_RESIDUAL_DRAM)
-            self.layer_norm_core_dram(M=S, N=H, A_DRAM_ADDR=self.VIS_RESIDUAL_DRAM, OUTPUT_DRAM_ADDR=self.VIS_LN_OUT_DRAM,
+            self.layer_norm_core_dram(epsilon=self.VIS_LAYER_NORM_EPS, M=S, N=H, A_DRAM_ADDR=self.VIS_RESIDUAL_DRAM, OUTPUT_DRAM_ADDR=self.VIS_LN_OUT_DRAM,
                 GAMMA_DRAM_ADDR=la['ln2_weight'], BETA_DRAM_ADDR=la['ln2_bias'], gpr_M_reg=vis_S_reg,
                 ZEROS_DRAM_ADDR=self.vis_zeros_addr, INV_N_DRAM_ADDR=self.vis_inv_n_addr)
             # MLP: fc1 + GELU, fc2, residual
@@ -989,7 +994,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
 
         # Post-layernorm (PBI), pixel shuffle, connector (M=64, static).
         final_vis = self.VIS_IO_A_DRAM if len(self.vis_layer_addrs) % 2 == 0 else self.VIS_IO_B_DRAM
-        self.layer_norm_core_dram(M=S, N=H, A_DRAM_ADDR=final_vis, OUTPUT_DRAM_ADDR=self.VIS_POST_LN_DRAM,
+        self.layer_norm_core_dram(epsilon=self.VIS_LAYER_NORM_EPS, M=S, N=H, A_DRAM_ADDR=final_vis, OUTPUT_DRAM_ADDR=self.VIS_POST_LN_DRAM,
             GAMMA_DRAM_ADDR=self.vis_post_ln_weight, BETA_DRAM_ADDR=self.vis_post_ln_bias, gpr_M_reg=vis_S_reg,
             ZEROS_DRAM_ADDR=self.vis_zeros_addr, INV_N_DRAM_ADDR=self.vis_inv_n_addr)
         smart_bf16_permute_core(self, dims=[8, 4, 8, 4, H], permute_indices=[0, 2, 1, 3, 4],
@@ -1251,7 +1256,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
                 gpr_M_reg=m_regs[ctx.engine_idx], **kw)
 
         def sh_layer_norm(ctx, A_base, OUT_base, gamma, beta):
-            ctx.ue.layer_norm_core_dram(
+            ctx.ue.layer_norm_core_dram(epsilon=self.VIS_LAYER_NORM_EPS,
                 M=ctx.rows, N=H,
                 A_DRAM_ADDR=ctx.rows_addr(A_base, H * bpe),
                 OUTPUT_DRAM_ADDR=ctx.rows_addr(OUT_base, H * bpe),
@@ -1305,7 +1310,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
                     ue.accelerator_memory_to_sram(src, 0x00000, n,
                         stride_bytes_per_chunk=col_stride, stride_jump_bytes=row_jump)
                     ue.sram_to_accelerator_memory(0x00000, dst, n)
-                ue.unified_attention_core(batch=ctx.rows, aligned_seq_len=S, head_dim=D,
+                ue.unified_attention_core(softmax_epsilon=self.SOFTMAX_EPSILON, batch=ctx.rows, aligned_seq_len=S, head_dim=D,
                     Q_DRAM_ADDR=FQ, K_DRAM_ADDR=FK, V_DRAM_ADDR=FV,
                     BIAS_DRAM_ADDR=self.VIS_ATTN_BIAS_DRAM,
                     OUTPUT_DRAM_ADDR=FO, SCRATCH_DRAM_ADDR=SCRATCH,
@@ -1358,7 +1363,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
 
         # Post-layernorm, pixel shuffle, connector (M=64, static). Primary only.
         final_vis = self.VIS_IO_A_DRAM if len(self.vis_layer_addrs) % 2 == 0 else self.VIS_IO_B_DRAM
-        self.layer_norm_core_dram(M=S, N=H, A_DRAM_ADDR=final_vis, OUTPUT_DRAM_ADDR=self.VIS_POST_LN_DRAM,
+        self.layer_norm_core_dram(epsilon=self.VIS_LAYER_NORM_EPS, M=S, N=H, A_DRAM_ADDR=final_vis, OUTPUT_DRAM_ADDR=self.VIS_POST_LN_DRAM,
             GAMMA_DRAM_ADDR=self.vis_post_ln_weight, BETA_DRAM_ADDR=self.vis_post_ln_bias, gpr_M_reg=vis_S_reg,
             ZEROS_DRAM_ADDR=self.vis_zeros_addr, INV_N_DRAM_ADDR=self.vis_inv_n_addr)
         smart_bf16_permute_core(self, dims=[8, 4, 8, 4, H], permute_indices=[0, 2, 1, 3, 4],
@@ -1580,7 +1585,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
                 pf_addr(ue, self.PF_GPR_ADDR_A, A, H * bpe)
                 pf_addr(ue, self.PF_GPR_ADDR_OUT, OUT, H * bpe)
                 ka = dict(gpr_a_addr=self.PF_GPR_ADDR_A, gpr_out_addr=self.PF_GPR_ADDR_OUT)
-            ue.rms_norm_core_dram(M=PM, N=H, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=OUT,
+            ue.rms_norm_core_dram(epsilon=self.RMS_NORM_EPS, M=PM, N=H, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=OUT,
                 GAMMA_DRAM_ADDR=gamma, gpr_M_reg=Mreg, **ka)
 
         def sh_elt(ue, a, b, out, N, mode):
@@ -1680,7 +1685,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
                 duplicate_gqa_rows(ue, sram(0x10000), FK)
                 ue.accelerator_memory_to_sram(v_cache, sram(0x20000, PM * D * bpe), PM * D)
                 duplicate_gqa_rows(ue, sram(0x20000), FV)
-                ue.unified_attention_core(batch=PM * G, aligned_seq_len=qmax, head_dim=D,
+                ue.unified_attention_core(softmax_epsilon=self.SOFTMAX_EPSILON, batch=PM * G, aligned_seq_len=qmax, head_dim=D,
                     Q_DRAM_ADDR=FQ, K_DRAM_ADDR=FK, V_DRAM_ADDR=FV,
                     BIAS_DRAM_ADDR=self.FLASH_BIAS_DRAM,
                     OUTPUT_DRAM_ADDR=FO, SCRATCH_DRAM_ADDR=FS,
@@ -2062,7 +2067,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
         last_off = (seq_len - 1) * H * bpe
         self.clear_inst_id()
         self.start_capture()
-        self.rms_norm_core_dram(M=seq_len, N=H, A_DRAM_ADDR=self._prefill_final_buf,
+        self.rms_norm_core_dram(epsilon=self.RMS_NORM_EPS, M=seq_len, N=H, A_DRAM_ADDR=self._prefill_final_buf,
             OUTPUT_DRAM_ADDR=self.FINAL_NORM_DRAM, GAMMA_DRAM_ADDR=self.final_norm_addr)
         last_norm = self.FINAL_NORM_DRAM + last_off
         # Prefill LM-head stays fused in both modes (see the decode LM-head note): quantized_matmat_core
@@ -2303,7 +2308,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
             h_out = self.LAYER0_OUTPUT_DRAM if layer_idx % 2 == 0 else self.LAYER0_INPUT_DRAM
 
             # RMS norm (input_layernorm)
-            _dec_flops += self.rms_norm_core_dram(M=1, N=H, A_DRAM_ADDR=h_in,
+            _dec_flops += self.rms_norm_core_dram(epsilon=self.RMS_NORM_EPS, M=1, N=H, A_DRAM_ADDR=h_in,
                 OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=la['ln1_gamma'])
             # Q/K/V projections
             _dec_flops += lm_matmul(1, H, H,                     self.LAYER0_PRE_NORM_DRAM, 'q', la, self.LAYER0_Q_DRAM)
@@ -2365,7 +2370,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
                 # Scatter the group's Q [G, D] into the fixed FLASH_Q base (drop the per-group offset).
                 self.accelerator_memory_to_sram(self.LAYER0_Q_PERM_DRAM + q_start, sram(0x30000, G * D * bpe), G * D)
                 self.sram_to_accelerator_memory(sram(0x30000), self.FLASH_Q_DRAM, G * D)
-                _dec_flops += self.unified_attention_core(batch=G, aligned_seq_len=self.max_seq_len, head_dim=D,
+                _dec_flops += self.unified_attention_core(softmax_epsilon=self.SOFTMAX_EPSILON, batch=G, aligned_seq_len=self.max_seq_len, head_dim=D,
                     Q_DRAM_ADDR=self.FLASH_Q_DRAM, K_DRAM_ADDR=self.FLASH_K_DRAM,
                     V_DRAM_ADDR=self.FLASH_V_DRAM, BIAS_DRAM_ADDR=self.DECODE_BIAS_DRAM,
                     OUTPUT_DRAM_ADDR=self.FLASH_OUT_DRAM, SCRATCH_DRAM_ADDR=self.FLASH_SCRATCH_DRAM,
@@ -2377,7 +2382,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
             # O projection
             _dec_flops += lm_matmul(1, H, H, self.LAYER0_ATTN_OUT_DRAM, 'o', la, self.LAYER0_O_PROJ_DRAM)
             # Post-attn residual + RMS norm
-            _dec_flops += rms_norm_core_dram_post_add(self, M=1, N=H,
+            _dec_flops += rms_norm_core_dram_post_add(self, epsilon=self.RMS_NORM_EPS, M=1, N=H,
                 A_DRAM_ADDR=h_in, B_DRAM_ADDR=self.LAYER0_O_PROJ_DRAM,
                 ADDOUTPUT_DRAM_ADDR=self.LAYER0_RESIDUAL_DRAM,
                 NORMOUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM,
@@ -2394,7 +2399,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
 
         # Final norm + LM head
         final_buf = self.LAYER0_INPUT_DRAM if self.NUM_LAYERS % 2 == 0 else self.LAYER0_OUTPUT_DRAM
-        _dec_flops += self.rms_norm_core_dram(M=1, N=H, A_DRAM_ADDR=final_buf,
+        _dec_flops += self.rms_norm_core_dram(epsilon=self.RMS_NORM_EPS, M=1, N=H, A_DRAM_ADDR=final_buf,
             OUTPUT_DRAM_ADDR=self.FINAL_NORM_DRAM, GAMMA_DRAM_ADDR=self.final_norm_addr)
         # The LM-head always wires PENALTY_BIAS_DRAM as its C term (zeros = pure greedy).
         lm_head_kwargs = {

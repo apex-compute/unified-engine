@@ -151,16 +151,20 @@ def p_heads(t):
         t,
         "    Q_L2_DRAM = run_rms_norm_dram(ue, M=T * num_vh, N=Dk,\n"
         "                                  X_DRAM=Q_SPLIT_DRAM,\n"
-        "                                  GAMMA_DRAM=ue._gamma_q_l2, batched=True)\n"
+        "                                  GAMMA_DRAM=ue._gamma_q_l2, batched=True,\n"
+        "                                  eps=LINEAR_ATTN_L2NORM_EPS / Dk)\n"
         "    K_L2_DRAM = run_rms_norm_dram(ue, M=T * num_vh, N=Dk,\n"
         "                                  X_DRAM=K_SPLIT_DRAM,\n"
-        "                                  GAMMA_DRAM=ue._gamma_k_l2, batched=True)\n",
+        "                                  GAMMA_DRAM=ue._gamma_k_l2, batched=True,\n"
+        "                                  eps=LINEAR_ATTN_L2NORM_EPS / Dk)\n",
         "    Q_L2_DRAM = run_rms_norm_dram(ue, M=T * num_kh, N=Dk,\n"
         "                                  X_DRAM=Q_SPLIT_DRAM,\n"
-        "                                  GAMMA_DRAM=ue._gamma_q_l2, batched=True)\n"
+        "                                  GAMMA_DRAM=ue._gamma_q_l2, batched=True,\n"
+        "                                  eps=LINEAR_ATTN_L2NORM_EPS / Dk)\n"
         "    K_L2_DRAM = run_rms_norm_dram(ue, M=T * num_kh, N=Dk,\n"
         "                                  X_DRAM=K_SPLIT_DRAM,\n"
-        "                                  GAMMA_DRAM=ue._gamma_k_l2, batched=True)\n"
+        "                                  GAMMA_DRAM=ue._gamma_k_l2, batched=True,\n"
+        "                                  eps=LINEAR_ATTN_L2NORM_EPS / Dk)\n"
         "    if num_vh != num_kh:\n"
         "        # opt: each key head serves num_vh/num_kh value heads (repeat_interleave on the card)\n"
         "        _rep = num_vh // num_kh\n"
@@ -336,7 +340,8 @@ def p_vtshare(t):
         "                                   scalar=1.0 / (head_dim ** 0.5))\n"
         "            self.matmat_mul_core(M=batch, K=head_dim, N=seq_len, A_DRAM_ADDR=scaled_q,\n"
         "                                 B_DRAM_ADDR=kwargs[\"K_DRAM_ADDR\"], OUTPUT_DRAM_ADDR=score,\n"
-        "                                 softmax_enable=True, C_DRAM_ADDR=kwargs[\"BIAS_DRAM_ADDR\"],\n"
+        "                                 softmax_enable=True, softmax_epsilon=SOFTMAX_EPSILON,\n"
+        "                                 C_DRAM_ADDR=kwargs[\"BIAS_DRAM_ADDR\"],\n"
         "                                 bias_mode=\"full_matrix\")\n"
         "            return self.matmat_mul_core(M=batch, K=seq_len, N=head_dim, A_DRAM_ADDR=score,\n"
         "                                        B_DRAM_ADDR=v_t, OUTPUT_DRAM_ADDR=kwargs[\"OUTPUT_DRAM_ADDR\"])\n"
@@ -431,11 +436,13 @@ def p_dynlen(t):
         "dynlen/core")
     t = replace_once(
         t,
-        "                                 softmax_enable=True, C_DRAM_ADDR=kwargs[\"BIAS_DRAM_ADDR\"],\n"
+        "                                 softmax_enable=True, softmax_epsilon=SOFTMAX_EPSILON,\n"
+        "                                 C_DRAM_ADDR=kwargs[\"BIAS_DRAM_ADDR\"],\n"
         "                                 bias_mode=\"full_matrix\")\n"
         "            return self.matmat_mul_core(M=batch, K=seq_len, N=head_dim, A_DRAM_ADDR=score,\n"
         "                                        B_DRAM_ADDR=v_t, OUTPUT_DRAM_ADDR=kwargs[\"OUTPUT_DRAM_ADDR\"])\n",
-        "                                 softmax_enable=True, C_DRAM_ADDR=kwargs[\"BIAS_DRAM_ADDR\"],\n"
+        "                                 softmax_enable=True, softmax_epsilon=SOFTMAX_EPSILON,\n"
+        "                                 C_DRAM_ADDR=kwargs[\"BIAS_DRAM_ADDR\"],\n"
         "                                 bias_mode=\"full_matrix\", gpr_N_reg=len_reg)\n"
         "            return self.matmat_mul_core(M=batch, K=seq_len, N=head_dim, A_DRAM_ADDR=score,\n"
         "                                        B_DRAM_ADDR=v_t, OUTPUT_DRAM_ADDR=kwargs[\"OUTPUT_DRAM_ADDR\"],\n"
@@ -529,7 +536,8 @@ CTX16K_EMIT = '''            # ctx16k: transpose the 64-row V block that holds t
                                        A_DRAM_ADDR=SCRATCH_DRAM + h * full_head_dim * BF16,
                                        B_DRAM_ADDR=K_cache + (h // group_sz) * head_stride_bytes,
                                        OUTPUT_DRAM_ADDR=SC_ROW + h * T_aligned * BF16,
-                                       softmax_enable=True, C_DRAM_ADDR=ue._bias_dram, bias_mode="broadcast_N",
+                                       softmax_enable=True, softmax_epsilon=SOFTMAX_EPSILON,
+                                       C_DRAM_ADDR=ue._bias_dram, bias_mode="broadcast_N",
                                        gpr_N_reg=ue._ISA_ATTN_LEN_REG)
                 for _kh in range(num_kv_heads):
                     h0 = _kh * group_sz
@@ -715,6 +723,7 @@ def main():
         cfg["model"]["full_attn_layer_indices"] = [i for i, t in enumerate(tc["layer_types"]) if t == "full_attention"]
         cfg["model"]["linear_attn_layer_indices"] = [i for i, t in enumerate(tc["layer_types"]) if t != "full_attention"]
         cfg["special"]["embedding"]["vocab_size"] = tc["vocab_size"]
+        cfg["model"]["rms_norm_eps"] = tc["rms_norm_eps"]   # RMSNorm epsilon passed to the norm kernels
         print("rope theta: template %s, model %s | rms eps model %s | tied output layer: %s" % (
             cfg["special"]["rope"]["theta_full"], tc["rope_parameters"]["rope_theta"], tc["rms_norm_eps"],
             tc["tie_word_embeddings"]))

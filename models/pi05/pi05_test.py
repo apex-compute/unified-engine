@@ -410,6 +410,14 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
     VOCAB_SIZE        = _cfg["lm"]["vocab_size"]
     ROPE_THETA        = _cfg["lm"]["rope_theta"]
     RMS_NORM_EPS      = _cfg["lm"]["rms_norm_eps"]
+    # Action expert (gemma_300m) RMSNorm/AdaRMSNorm eps: openpi Gemma variants share
+    # 1e-6, and pi05_torch_ref.rms_norm / ada_rms_norm default eps=1e-6.
+    AE_RMS_NORM_EPS   = 1e-6
+    # SigLIP So400m LayerNorm eps: 1e-6 (flax nn.LayerNorm default used by openpi's
+    # siglip.py; HF SiglipVisionConfig.layer_norm_eps). NOTE pi05_torch_ref.vision_encode
+    # calls F.layer_norm without eps, i.e. torch's 1e-5.
+    VIS_LN_EPS        = 1e-6
+    SOFTMAX_EPS       = 1e-10
     OPS               = _cfg["ops"]
     LM_QUANT          = _cfg["ops"]["lm_quant"]
 
@@ -1681,7 +1689,8 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
                 BIAS_DRAM_ADDR=self.prefix_bias_dram,
                 OUTPUT_DRAM_ADDR=self.LAYER0_ATTN_OUT_DRAM + h * head_bytes,
                 SCRATCH_DRAM_ADDR=scratch,
-                IDENTITY_DRAM_ADDR=self.identity_addr)
+                IDENTITY_DRAM_ADDR=self.identity_addr,
+                softmax_epsilon=self.SOFTMAX_EPS)
             self._debug_op(f"layer{layer_idx}_head{h}", self.LAYER0_ATTN_OUT_DRAM + h * head_bytes, S * D, shape=(S, D), ue=ue)
             if layer_idx == 0 and self._prefix_snap:
                 self._dram_copy(head_bytes, self.LAYER0_ATTN_OUT_DRAM + h * head_bytes,
@@ -1862,7 +1871,8 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
                                          OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM + RH,
                                          GAMMA_DRAM_ADDR=la["ln1"],
                                          gpr_M_reg=prefix_R_reg, gpr_N_reg=prefix_N_reg,
-                                         gpr_sqrt_n_reg=prefix_sqrt_N_reg)
+                                         gpr_sqrt_n_reg=prefix_sqrt_N_reg,
+                                         epsilon=self.RMS_NORM_EPS)
                 self._debug_op(f"layer{layer_idx}_ln1", self.LAYER0_PRE_NORM_DRAM, S * H, shape=(S, H), ue=ue)
                 if layer_idx == 0 and self._prefix_snap:
                     self._dram_copy(S * H * bpe, self.LAYER0_PRE_NORM_DRAM, self.PREFIX_L0_SNAPSHOT_DRAM["ln1"])
@@ -2106,7 +2116,8 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
                                          OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM + RH,
                                          GAMMA_DRAM_ADDR=la["ln2"],
                                          gpr_M_reg=prefix_R_reg, gpr_N_reg=prefix_N_reg,
-                                         gpr_sqrt_n_reg=prefix_sqrt_N_reg)
+                                         gpr_sqrt_n_reg=prefix_sqrt_N_reg,
+                                         epsilon=self.RMS_NORM_EPS)
                 self._debug_op(f"layer{layer_idx}_ln2", self.LAYER0_PRE_NORM_DRAM, S * H, shape=(S, H), ue=ue)
                 if layer_idx == 0 and self._prefix_snap:
                     self._dram_copy(S * H * bpe, self.LAYER0_PRE_NORM_DRAM, self.PREFIX_L0_SNAPSHOT_DRAM["ln2"])
@@ -3871,7 +3882,7 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
                     OUTPUT_DRAM_ADDR=self.VIS_LN_OUT_DRAM + RH,
                     GAMMA_DRAM_ADDR=la['ln0_w'], BETA_DRAM_ADDR=la['ln0_b'], gpr_M_reg=vis_S_reg,
                     gpr_N_reg=vis_N_reg, gpr_sqrt_n_reg=vis_sqrt_N_reg,
-                    ZEROS_DRAM_ADDR=zeros_addr)
+                    ZEROS_DRAM_ADDR=zeros_addr, epsilon=self.VIS_LN_EPS)
                 self._debug_op(f"layer{layer_idx}_ln0", self.VIS_LN_OUT_DRAM, S * H, shape=(S, H), ue=ue)
                 # Q/K/V projections (PBI, IF4): ONE matmul each at the real N = NH*D,
                 # head h's D lanes written at the start of its DP-lane slot of the
@@ -3955,7 +3966,8 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
                         attention_split_hd(
                             ue, q_rows, S, DP, D, FQ, FK, FV, self.VIS_ZERO_BIAS_DRAM,
                             self.VIS_ATTN_UNPAD_DRAM + (q_row0 * HR + h * D) * bpe,
-                            ATTN_SCRATCH, self.identity_addr, out_row_stride=HR)
+                            ATTN_SCRATCH, self.identity_addr, out_row_stride=HR,
+                            softmax_epsilon=self.SOFTMAX_EPS)
                         continue
                     ue.unified_attention_core_dynamic(
                         batch=q_rows, aligned_seq_len=S, head_dim=DP,
@@ -3963,7 +3975,8 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
                         BIAS_DRAM_ADDR=self.VIS_ZERO_BIAS_DRAM,
                         OUTPUT_DRAM_ADDR=FO,
                         SCRATCH_DRAM_ADDR=ATTN_SCRATCH,
-                        IDENTITY_DRAM_ADDR=self.identity_addr)
+                        IDENTITY_DRAM_ADDR=self.identity_addr,
+                        softmax_epsilon=self.SOFTMAX_EPS)
                     ue.accelerator_memory_to_sram(FO, 0x00000, elems_q)
                     ue.sram_to_accelerator_memory(0x00000, self.VIS_ATTN_RESULT_DRAM + q_ofs + col,
                         elems_q, stride_bytes_per_chunk=col_stride, stride_jump_bytes=row_jump)
@@ -4004,7 +4017,7 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
                     OUTPUT_DRAM_ADDR=self.VIS_LN_OUT_DRAM + RH,
                     GAMMA_DRAM_ADDR=la['ln1_w'], BETA_DRAM_ADDR=la['ln1_b'], gpr_M_reg=vis_S_reg,
                     gpr_N_reg=vis_N_reg, gpr_sqrt_n_reg=vis_sqrt_N_reg,
-                    ZEROS_DRAM_ADDR=zeros_addr)
+                    ZEROS_DRAM_ADDR=zeros_addr, epsilon=self.VIS_LN_EPS)
                 self._debug_op(f"layer{layer_idx}_ln1", self.VIS_LN_OUT_DRAM, S * H, shape=(S, H), ue=ue)
                 # MLP: Dense_0 + GELU (sigmoid-approx — the engine's only hardware GELU; the
                 # reference uses tanh-approx GELU, a small documented numeric deviation),
@@ -4075,7 +4088,7 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
                 OUTPUT_DRAM_ADDR=self.VIS_POST_LN_DRAM + RH,
                 GAMMA_DRAM_ADDR=self.vis_encoder_norm_w, BETA_DRAM_ADDR=self.vis_encoder_norm_b,
                 gpr_M_reg=vis_S_reg, gpr_N_reg=vis_N_reg, gpr_sqrt_n_reg=vis_sqrt_N_reg,
-                ZEROS_DRAM_ADDR=zeros_addr)
+                ZEROS_DRAM_ADDR=zeros_addr, epsilon=self.VIS_LN_EPS)
             self._debug_op("encoder_norm", self.VIS_POST_LN_DRAM, S * H, shape=(S, H), ue=ue)
             vis_matmul(rows, H, HO, self.VIS_POST_LN_DRAM + RH,
                 {'head_data': self.vis_head_data, 'head_scale': self.vis_head_scale}, 'head',
@@ -4847,7 +4860,8 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
         # sqrt(N)/N runtime scalars primed in compile_denoise_loop (post-sync norm ABI).
         self.rms_norm_core_dram(M=M, N=H, A_DRAM_ADDR=x_dram, OUTPUT_DRAM_ADDR=self.AE_NORM_DRAM,
                                  GAMMA_DRAM_ADDR=self.AE_ONES_DRAM, gpr_M_reg=gpr_M_reg,
-                                 gpr_N_reg=self._ae_rms_N_reg, gpr_sqrt_n_reg=self._ae_rms_sqrt_reg)
+                                 gpr_N_reg=self._ae_rms_N_reg, gpr_sqrt_n_reg=self._ae_rms_sqrt_reg,
+                                 epsilon=self.AE_RMS_NORM_EPS)
         # 2. conditioning matmul: cond (1,H) @ dense (H,3H) -> modulation (1,3H), +bias
         # M=1 always -- one conditioning vector regardless of the caller's M. That is
         # NOT the same as "already minimal": M=1 only collapses the M loop, while the
@@ -5160,7 +5174,8 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
                     OUTPUT_DRAM_ADDR=self.AE_ATTN_OUT_DRAM + row0 * D * bpe,
                     SCRATCH_DRAM_ADDR=self.AE_UATTN_SCRATCH_SHARDED[i],
                     IDENTITY_DRAM_ADDR=self.identity_addr,
-                    V_T_DRAM_ADDR=v_t)               # shared V^T cache (None -> core transposes)
+                    V_T_DRAM_ADDR=v_t,               # shared V^T cache (None -> core transposes)
+                    softmax_epsilon=self.SOFTMAX_EPS)
 
         # join=True: _ae_o_proj_sharded's own opening rendezvous already fences
         # AE_ATTN_OUT_DRAM, but the o-proj is only ONE of this buffer's readers --
@@ -5676,7 +5691,7 @@ class Pi05Libero_UnifiedEngine(UnifiedEngine):
                     BIAS_DRAM_ADDR=self.AE_UATTN_BIAS_DRAM + _row0 * Tkv * 2,
                     OUTPUT_DRAM_ADDR=self.AE_ATTN_OUT_DRAM + _row0 * D * 2,
                     SCRATCH_DRAM_ADDR=self.AE_UATTN_SCRATCH_DRAM, IDENTITY_DRAM_ADDR=self.identity_addr,
-                    V_T_DRAM_ADDR=vt_addr)
+                    V_T_DRAM_ADDR=vt_addr, softmax_epsilon=self.SOFTMAX_EPS)
         self._debug_op(f"{_pfx}_flash_attn_out", self.AE_ATTN_OUT_DRAM, S * D, shape=(S, D))
         if getattr(self, "DENOISE_STEP0_PROBE", False) and step == 0 and layer_idx == 0:
             self._dram_copy(self.AE_HEADS * S * D * 2, self.AE_ATTN_OUT_DRAM, self.AE_P0_L0_ATTNRAW)  # all heads raw attn

@@ -298,6 +298,11 @@ class Flux2KleinEngine(_OfflineMixin, UnifiedEngine):
         self.TE_H, self.TE_NH, self.TE_NKV, self.TE_HD = te["hidden"], te["heads"], te["kv_heads"], te["head_dim"]
         self.TE_I, self.TE_L = te["intermediate"], te["num_layers_used"]
         self.TE_TAPS = list(te["tap_layers"])
+        # Norm / softmax epsilons (LALU param_a). TE: Qwen3 text_encoder/config.json rms_norm_eps;
+        # DiT: transformer/config.json eps (QK RMSNorms and the AdaLN LayerNorms).
+        self.TE_RMS_EPS = float(te["rms_eps"])
+        self.DIT_EPS = float(d["eps"])
+        self.SOFTMAX_EPSILON = 1e-10     # 1 / (eps + sum(exp)): a fully masked row gives 0, not NaN
         self.L, self.NI, self.S = geo.n_txt, geo.n_img, geo.n_joint
         self.STEPS = geo.num_inference_steps
         assert self.L % 64 == 0 and self.NI % 64 == 0, "text and image token counts must be multiples of 64"
@@ -838,12 +843,12 @@ class Flux2KleinEngine(_OfflineMixin, UnifiedEngine):
                                        dram_out=out + off, mode=mode, gpr_M_reg=self._reg_rows(kind, M), scalar=scalar)
         self.B()
 
-    def _rms(self, M, N, A, OUT, gamma, kind: str) -> None:
+    def _rms(self, M, N, A, OUT, gamma, kind: str, *, eps: float) -> None:
         r0, m = self._rows(M)
         if m:
             off = r0 * N * BPE
             self.cur.rms_norm_core_dram(M=m, N=N, A_DRAM_ADDR=A + off, OUTPUT_DRAM_ADDR=OUT + off,
-                                        GAMMA_DRAM_ADDR=gamma, gpr_M_reg=self._reg_rows(kind, M))
+                                        GAMMA_DRAM_ADDR=gamma, gpr_M_reg=self._reg_rows(kind, M), epsilon=eps)
         self.B()
 
     def _ln_mod(self, M, A, OUT, gamma, beta, kind: str) -> None:
@@ -854,7 +859,8 @@ class Flux2KleinEngine(_OfflineMixin, UnifiedEngine):
             off = r0 * self.D * BPE
             self.cur.layer_norm_core_dram(M=m, N=self.D, A_DRAM_ADDR=A + off, OUTPUT_DRAM_ADDR=OUT + off,
                                           GAMMA_DRAM_ADDR=gamma, BETA_DRAM_ADDR=beta, gpr_M_reg=self._reg_rows(kind, M),
-                                          ZEROS_DRAM_ADDR=self.LN_ZEROS[self.e], INV_N_DRAM_ADDR=self.LN_INV_N)
+                                          ZEROS_DRAM_ADDR=self.LN_ZEROS[self.e], INV_N_DRAM_ADDR=self.LN_INV_N,
+                                          epsilon=self.DIT_EPS)
         self.B()
 
     def _rope(self, M, group: int, hd: int, buf: int, table: int, kind: str) -> None:
@@ -938,7 +944,8 @@ class Flux2KleinEngine(_OfflineMixin, UnifiedEngine):
                 V_DRAM_ADDR=VH + kv * head_bytes, BIAS_DRAM_ADDR=BIAS,
                 OUTPUT_DRAM_ADDR=AH + h * head_bytes, SCRATCH_DRAM_ADDR=SCRATCH[self.e],
                 IDENTITY_DRAM_ADDR=self.IDENTITY,
-                gpr_batch_reg=self.R[batch_reg], gpr_aligned_seq_len_reg=self.R[aligned_reg]) or 0
+                gpr_batch_reg=self.R[batch_reg], gpr_aligned_seq_len_reg=self.R[aligned_reg],
+                softmax_epsilon=self.SOFTMAX_EPSILON) or 0
             self._flops_acc += f if f else 4 * seq * seq * hd
         # own heads only: no barrier needed before the permute back
         self._permute_heads(n_q_heads, q0, nq, seq, hd, OUT, AH, False)
@@ -958,12 +965,12 @@ class Flux2KleinEngine(_OfflineMixin, UnifiedEngine):
             if self.e == 0 and li % 9 == 0:
                 _log(f"    TE layer {li + 1}/{self.TE_L}")
             X, XO = self.TE_X[cur], self.TE_X[nxt]
-            self._rms(L, H, X, self.TE_XN, self.te_w(li, "attn_norm"), "TE")
+            self._rms(L, H, X, self.TE_XN, self.te_w(li, "attn_norm"), "TE", eps=self.TE_RMS_EPS)
             self._mm(L, H, nh * hd, self.TE_XN, self.TE_Q, "TE", self.te_B(li, "q"))
             self._mm(L, H, nkv * hd, self.TE_XN, self.TE_K, "TE", self.te_B(li, "k"))
             self._mm(L, H, nkv * hd, self.TE_XN, self.TE_V, "TE", self.te_B(li, "v"))
-            self._rms(L * nh, hd, self.TE_Q, self.TE_QN, self.te_w(li, "q_norm"), "MH_TE_Q")
-            self._rms(L * nkv, hd, self.TE_K, self.TE_KN, self.te_w(li, "k_norm"), "MH_TE_KV")
+            self._rms(L * nh, hd, self.TE_Q, self.TE_QN, self.te_w(li, "q_norm"), "MH_TE_Q", eps=self.TE_RMS_EPS)
+            self._rms(L * nkv, hd, self.TE_K, self.TE_KN, self.te_w(li, "k_norm"), "MH_TE_KV", eps=self.TE_RMS_EPS)
             self._rope(L, nh, hd, self.TE_QN, self.TE_ROPE, "TE")
             self._rope(L, nkv, hd, self.TE_KN, self.TE_ROPE, "TE")
             self._attention_heads(seq=L, n_q_heads=nh, n_kv_heads=nkv, hd=hd,
@@ -972,7 +979,7 @@ class Flux2KleinEngine(_OfflineMixin, UnifiedEngine):
                                   BIAS=self.TE_BIAS, SCRATCH=self.TE_SCRATCH, batch_reg="TE_B", aligned_reg="TE_AL")
             self._mm(L, nh * hd, H, self.TE_ATT, self.TE_O, "TE", self.te_B(li, "o"))
             self._elt(L, H, X, self.TE_O, self.TE_RES, UE_MODE.ELTWISE_ADD, "TE")
-            self._rms(L, H, self.TE_RES, self.TE_XN2, self.te_w(li, "ffn_norm"), "TE")
+            self._rms(L, H, self.TE_RES, self.TE_XN2, self.te_w(li, "ffn_norm"), "TE", eps=self.TE_RMS_EPS)
             self._mm(L, H, I, self.TE_XN2, self.TE_GATE, "TE", self.te_B(li, "gate"), st=("te", "gate"), silu_enable=True)
             self._mm(L, H, I, self.TE_XN2, self.TE_UP, "TE", self.te_B(li, "up"), st=("te", "up"))
             self._elt(L, I, self.TE_GATE, self.TE_UP, self.TE_MULT, UE_MODE.ELTWISE_MUL, "TE")
@@ -1068,8 +1075,8 @@ class Flux2KleinEngine(_OfflineMixin, UnifiedEngine):
             self._mm(M, D, D, self.HN + rb(r0), self.Q + rb(r0), kM, self.dbl_B(i, f"{s}_q"))
             self._mm(M, D, D, self.HN + rb(r0), self.K + rb(r0), kM, self.dbl_B(i, f"{s}_k"))
             self._mm(M, D, D, self.HN + rb(r0), self.V + rb(r0), kM, self.dbl_B(i, f"{s}_v"))
-            self._rms(M * nh, hd, self.Q + rb(r0), self.QN + rb(r0), self.dbl_w(i, f"{s}_norm_q"), kMH)
-            self._rms(M * nh, hd, self.K + rb(r0), self.KN + rb(r0), self.dbl_w(i, f"{s}_norm_k"), kMH)
+            self._rms(M * nh, hd, self.Q + rb(r0), self.QN + rb(r0), self.dbl_w(i, f"{s}_norm_q"), kMH, eps=self.DIT_EPS)
+            self._rms(M * nh, hd, self.K + rb(r0), self.KN + rb(r0), self.dbl_w(i, f"{s}_norm_k"), kMH, eps=self.DIT_EPS)
         self._rope_joint()
         self._joint_attention()
         for s, r0, M, kM, kMH in streams:
@@ -1097,8 +1104,8 @@ class Flux2KleinEngine(_OfflineMixin, UnifiedEngine):
         self._mm(S, D, D, self.HN, self.V, "S", self.sgl_B(i, "v"))
         self._mm(S, D, Dm, self.HN, self.MG, "S", self.sgl_B(i, "mlp_gate"), st=("sgl", "mlp_gate"), silu_enable=True)
         self._mm(S, D, Dm, self.HN, self.MU, "S", self.sgl_B(i, "mlp_up"), st=("sgl", "mlp_up"))
-        self._rms(S * nh, hd, self.Q, self.QN, self.sgl_w(i, "norm_q"), "MH_S")
-        self._rms(S * nh, hd, self.K, self.KN, self.sgl_w(i, "norm_k"), "MH_S")
+        self._rms(S * nh, hd, self.Q, self.QN, self.sgl_w(i, "norm_q"), "MH_S", eps=self.DIT_EPS)
+        self._rms(S * nh, hd, self.K, self.KN, self.sgl_w(i, "norm_k"), "MH_S", eps=self.DIT_EPS)
         self._rope_joint()
         self._joint_attention()
         self._elt(S, Dm, self.MG, self.MU, self.MM, UE_MODE.ELTWISE_MUL, "S")

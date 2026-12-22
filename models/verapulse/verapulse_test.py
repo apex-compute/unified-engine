@@ -1666,6 +1666,11 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
 
     # ---- expert (GQA g3) ----
     E_HIDDEN     = _cfg["expert"]["hidden_size"]          # 480  (NOT %64)
+    # Expert RMSNorm eps (config expert.rms_norm_eps, as the in-file torch oracle uses). The
+    # norms run over E_HIDDEN_PAD lanes with gamma pre-scaled by sqrt(E_HIDDEN/E_HIDDEN_PAD),
+    # so they pass epsilon_n=E_HIDDEN: lalu_a = E_HIDDEN*eps makes the fold exact WITH eps.
+    E_RMS_NORM_EPS = _cfg["expert"]["rms_norm_eps"]
+    SOFTMAX_EPS  = 1e-10
     E_HIDDEN_PAD = _cfg["expert"]["hidden_size_padded"]   # 512
     E_INTER      = _cfg["expert"]["intermediate_size"]    # 1280
     E_LAYERS     = _cfg["expert"]["num_layers"]           # 32
@@ -3597,7 +3602,7 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
                 M=rows, N=H, A_DRAM_ADDR=A + RH, OUTPUT_DRAM_ADDR=OUT + RH,
                 GAMMA_DRAM_ADDR=gamma, BETA_DRAM_ADDR=beta,
                 gpr_M_reg=m_reg, ZEROS_DRAM_ADDR=vis_zeros,
-                INV_N_DRAM_ADDR=self.vis_inv_n_addr)
+                INV_N_DRAM_ADDR=self.vis_inv_n_addr, epsilon=self.V_LN_EPS)
 
         def sh_residual(A, B, OUT, b_off=None):
             """One row-sharded eltwise add. FLAT: element i of B pairs with element i of
@@ -3746,7 +3751,8 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
                     OUTPUT_DRAM_ADDR=F_O,
                     SCRATCH_DRAM_ADDR=F_S,
                     IDENTITY_DRAM_ADDR=self.identity_addr,
-                    gpr_batch_reg=m_reg, gpr_aligned_seq_len_reg=s_reg)
+                    gpr_batch_reg=m_reg, gpr_aligned_seq_len_reg=s_reg,
+                    softmax_epsilon=self.SOFTMAX_EPS)
                 ue.accelerator_memory_to_sram(F_O, 0x00000, elems_q)
                 ue.sram_to_accelerator_memory(
                     0x00000, self.VIS_ATTN_RESULT_DRAM + col + RH, elems_q,
@@ -3798,7 +3804,7 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
                     GAMMA_DRAM_ADDR=self.vis_post_ln_weight,
                     BETA_DRAM_ADDR=self.vis_post_ln_bias, gpr_M_reg=s_reg,
                     ZEROS_DRAM_ADDR=self.vis_zeros_addr,
-                    INV_N_DRAM_ADDR=self.vis_inv_n_addr)
+                    INV_N_DRAM_ADDR=self.vis_inv_n_addr, epsilon=self.V_LN_EPS)
 
         # CONNECTOR. Deliberately OUTSIDE the `if primary:` above: the permute really
         # is primary-only, but the projection is not, and it used to run at width 1 for
@@ -4389,7 +4395,8 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
             BIAS_DRAM_ADDR=self.PREFIX_BIAS_DRAM,
             OUTPUT_DRAM_ADDR=FO, SCRATCH_DRAM_ADDR=FS,
             IDENTITY_DRAM_ADDR=self.identity_addr,
-            gpr_batch_reg=qb_reg, gpr_aligned_seq_len_reg=qb_reg)
+            gpr_batch_reg=qb_reg, gpr_aligned_seq_len_reg=qb_reg,
+            softmax_epsilon=self.SOFTMAX_EPS)
         for g in range(G):
             self._ae_strided_copy(ue, FO + g * D * bpe, G * D * bpe,
                                   self.LM_ATTN_RESULT_DRAM + (kv_b * G + g) * D * bpe,
@@ -4483,7 +4490,7 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
 
             ue.rms_norm_core_dram(M=PM, N=H, A_DRAM_ADDR=h_in,
                                   OUTPUT_DRAM_ADDR=self.LM_PRE_NORM_DRAM,
-                                  GAMMA_DRAM_ADDR=la["ln1_gamma"], gpr_M_reg=m_reg)
+                                  GAMMA_DRAM_ADDR=la["ln1_gamma"], gpr_M_reg=m_reg, epsilon=self.RMS_NORM_EPS)
             if self.PREFIX_BISECT and i == n_lm - 1:
                 # LM_PRE_NORM is written by BOTH norms in a layer; snapshot the first.
                 self._probe_copy(self.LM_PRE_NORM_DRAM, self.LM_P_NORM1_DRAM, PM * H)
@@ -4501,7 +4508,7 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
             # against a limit of 3, so it would unroll M statically 32 layers deep.
             ue.rms_norm_core_dram(M=PM, N=H, A_DRAM_ADDR=self.LM_RESIDUAL_DRAM,
                                   OUTPUT_DRAM_ADDR=self.LM_PRE_NORM_DRAM,
-                                  GAMMA_DRAM_ADDR=la["ln2_gamma"], gpr_M_reg=m_reg)
+                                  GAMMA_DRAM_ADDR=la["ln2_gamma"], gpr_M_reg=m_reg, epsilon=self.RMS_NORM_EPS)
             # SiLU: fused vs composed is a MEASURED experiment, not a preference.
             # The fused LALU silu_enable is piecewise-approximate -- pi05 measured -6 dB
             # from ONE of them. There are 32 here, one per layer, and the hardware's
@@ -4542,7 +4549,7 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
         final = self.LM_INPUT_DRAM if n_lm % 2 == 0 else self.LM_OUTPUT_DRAM
         ue.rms_norm_core_dram(M=PM, N=H, A_DRAM_ADDR=final,
                               OUTPUT_DRAM_ADDR=self.LM_PRE_NORM_DRAM,
-                              GAMMA_DRAM_ADDR=self.final_norm_addr, gpr_M_reg=m_reg)
+                              GAMMA_DRAM_ADDR=self.final_norm_addr, gpr_M_reg=m_reg, epsilon=self.RMS_NORM_EPS)
         self.PREFIX_HIDDEN_DRAM = self.LM_PRE_NORM_DRAM
 
         ue.generate_instruction_halt()
@@ -4804,7 +4811,7 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
                 x = ctx.unsafe_ue
                 nrm = PE("lm_norm", e)
                 x.rms_norm_core_dram(M=PM, N=H, A_DRAM_ADDR=h_in, OUTPUT_DRAM_ADDR=nrm,
-                                     GAMMA_DRAM_ADDR=la["ln1_gamma"], gpr_M_reg=m_regs[e])
+                                     GAMMA_DRAM_ADDR=la["ln1_gamma"], gpr_M_reg=m_regs[e], epsilon=self.RMS_NORM_EPS)
                 emit_matmul(ctx, PM, H, ctx.cols, nrm, la, "q", ctx.col_out("lm_q"),
                             split=True)
                 scatter_lane(x, ctx.col_out("lm_q"), self.LM_Q_DRAM,
@@ -4882,7 +4889,7 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
                 # split residual+norm: the fused post_add norm needs 4 advancing PBI
                 # pointers against a limit of 3.
                 x.rms_norm_core_dram(M=PM, N=H, A_DRAM_ADDR=resid, OUTPUT_DRAM_ADDR=nrm,
-                                     GAMMA_DRAM_ADDR=la["ln2_gamma"], gpr_M_reg=m_regs[e])
+                                     GAMMA_DRAM_ADDR=la["ln2_gamma"], gpr_M_reg=m_regs[e], epsilon=self.RMS_NORM_EPS)
                 gate, up, mult = (ctx.col_out("lm_gate"), ctx.col_out("lm_up"),
                                   ctx.col_out("lm_mult"))
                 if self.PREFIX_FUSED_SILU:
@@ -4931,7 +4938,7 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
         final = self.LM_INPUT_DRAM if n_lm % 2 == 0 else self.LM_OUTPUT_DRAM
         ue.rms_norm_core_dram(M=PM, N=H, A_DRAM_ADDR=final,
                               OUTPUT_DRAM_ADDR=self.LM_PRE_NORM_DRAM,
-                              GAMMA_DRAM_ADDR=self.final_norm_addr, gpr_M_reg=m_regs[0])
+                              GAMMA_DRAM_ADDR=self.final_norm_addr, gpr_M_reg=m_regs[0], epsilon=self.RMS_NORM_EPS)
         self.PREFIX_HIDDEN_DRAM = self.LM_PRE_NORM_DRAM
 
         # LIFO PER ENGINE (qb was allocated after m), and before finalize() closes the
@@ -5972,13 +5979,15 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
         if sched is None or sched.num_engines <= 1:
             self.rms_norm_core_dram(M=M, N=HP, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=OUT,
                                     GAMMA_DRAM_ADDR=gamma,
-                                    gpr_M_reg=self._ae_regs["m"])
+                                    gpr_M_reg=self._ae_regs["m"],
+                                    epsilon=self.E_RMS_NORM_EPS, epsilon_n=self.E_HIDDEN)
             return
         for e, (off, rows) in enumerate(self._ae_row_split(sched.num_engines)):
             b = off * HP * 2
             sched.engines[e].rms_norm_core_dram(
                 M=rows, N=HP, A_DRAM_ADDR=A + b, OUTPUT_DRAM_ADDR=OUT + b,
-                GAMMA_DRAM_ADDR=gamma, gpr_M_reg=self._ae_row_m_regs[e])
+                GAMMA_DRAM_ADDR=gamma, gpr_M_reg=self._ae_row_m_regs[e],
+                epsilon=self.E_RMS_NORM_EPS, epsilon_n=self.E_HIDDEN)
 
     def _ae_row_add(self, sched, A, B, OUT, M, HP):
         """Residual add [M, HP] = A + B, row-split across the engines."""
@@ -6924,7 +6933,8 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
                 BIAS_DRAM_ADDR=bias_a, OUTPUT_DRAM_ADDR=F_O,
                 SCRATCH_DRAM_ADDR=F_S,
                 IDENTITY_DRAM_ADDR=self.identity_addr,
-                gpr_batch_reg=batch_reg, gpr_aligned_seq_len_reg=seq_reg_e)
+                gpr_batch_reg=batch_reg, gpr_aligned_seq_len_reg=seq_reg_e,
+                softmax_epsilon=self.SOFTMAX_EPS)
 
             # un-stack [64,G,D] -> [64,960] at THIS group's head columns. The + head*D*2
             # in the destination base is trap #8: without it every head writes columns
@@ -7376,7 +7386,8 @@ class VeraPulse_UnifiedEngine(UnifiedEngine):
             ue.rms_norm_core_dram(M=M, N=HP, A_DRAM_ADDR=final_h,
                                   OUTPUT_DRAM_ADDR=self.AE_FINAL_DRAM,
                                   GAMMA_DRAM_ADDR=self.ae_final_norm_addr,
-                                  gpr_M_reg=regs["m"])
+                                  gpr_M_reg=regs["m"],
+                                  epsilon=self.E_RMS_NORM_EPS, epsilon_n=self.E_HIDDEN)
             # Euler update. dt is FOLDED INTO THE STORED action_out_proj weight and bias
             # (see _weight_init_head), so this matmul already produces dt*v and the
             # update is a plain add -- no on-device scalar multiply, no extra pass.

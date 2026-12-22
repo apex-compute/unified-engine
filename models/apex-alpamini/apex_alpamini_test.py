@@ -138,7 +138,8 @@ class ApexAlpamini_UnifiedEngine(M.Alpamini_UnifiedEngine):
         r_tok = ue.alloc_isa_reg()
         ue.generate_instruction_add_set(r_tok, n)
         ue.layer_norm_core_dram(M=n * m2, N=VH, A_DRAM_ADDR=a_vis, OUTPUT_DRAM_ADDR=a_ln,
-                                GAMMA_DRAM_ADDR=pw["ln_w"], BETA_DRAM_ADDR=pw["ln_b"])
+                                GAMMA_DRAM_ADDR=pw["ln_w"], BETA_DRAM_ADDR=pw["ln_b"],
+                                epsilon=A.PROJ_LN_EPS)   # reference projector norm eps (1e-6)
         ue.matmat_mul_core(M=n, K=K, N=HID, A_DRAM_ADDR=a_ln, B_DRAM_ADDR=pw["fc1"], OUTPUT_DRAM_ADDR=a_hid,
                            C_DRAM_ADDR=pw["fc1_b"], bias_mode="broadcast_N", gelu_enable=True, gpr_M_reg=r_tok)
         fc2 = lambda rows, a, o, r: ue.matmat_mul_core(M=rows, K=HID, N=PJ_OUT, A_DRAM_ADDR=a, B_DRAM_ADDR=pw["fc2"],

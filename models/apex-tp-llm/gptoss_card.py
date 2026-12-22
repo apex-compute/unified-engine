@@ -30,6 +30,7 @@ BF16 = 2
 VEC = 64
 SINK_COLS = 64
 NEG = -1.0e30                    # bf16 -inf stand-in for masks (exp underflows to 0)
+SOFTMAX_EPSILON = 1e-10           # softmax computes 1 / (eps + sum(exp)): a fully masked row gives 0, not NaN
 PV_CH = 512                      # T_ext is rounded up to a multiple of this
 KQ = 128                         # width of Q' / K' rows: [q or k (64) | one-hot head / sinks (64)]
 
@@ -52,7 +53,7 @@ REG_FIXED_MIN = 40                 # every register >= this is ours: the vendor'
 
 
 def load_base_port(name, work=None):
-    """The Qwen3.5 port module: its engine class (eps-padded RMSNorm, identity matrix, fast IF4 GEMV
+    """The Qwen3.5 port module: its engine class (identity matrix, fast IF4 GEMV
     wrapper, bounded allocators) and helpers are model-independent enough to build on."""
     work = os.path.expanduser(work or os.environ.get("APEX_TP_WORK", "~/apex_tp"))
     path = os.path.join(work, "models", "q35_9b", "qwen3.5_2b_test.py")
@@ -245,7 +246,8 @@ class GptOssShard:
         ue.ue_memcpy_to_dram(U.MEMCPY_TYPE.URAM.value, U.URAM_SECTION.URAM_A.value, U.URAM_START_ADDR, self.X, nb)
 
     def _rms(self, X, gamma, OUT):
-        self.ue.rms_norm_core_dram(M=1, N=self.H, A_DRAM_ADDR=X, OUTPUT_DRAM_ADDR=OUT, GAMMA_DRAM_ADDR=gamma, eps=self.eps)
+        self.ue.rms_norm_core_dram(M=1, N=self.H, A_DRAM_ADDR=X, OUTPUT_DRAM_ADDR=OUT, GAMMA_DRAM_ADDR=gamma,
+                                   epsilon=self.eps)
 
     def _scalar_to_lalu(self, vec_dram, onehot_dram):
         """LALU register := vec[i] for the one-hot e_i (dot product, ReLU-clamped: the weights are > 0)."""
@@ -315,7 +317,8 @@ class GptOssShard:
         # every head in ONE matmul: Q' [nq, KQ] . K'^T, softmax over [sink, visible keys], shared mask row,
         # rows packed [nq, R_LEN]; then P.V as ONE runtime-K matmul on the packed rows and the packed V^T
         ue.matmat_mul_core(M=nq, K=KQ, N=self.T_ext, A_DRAM_ADDR=self.QP, B_DRAM_ADDR=d["K"],
-                           OUTPUT_DRAM_ADDR=d["SC"], softmax_enable=True, C_DRAM_ADDR=d["MASK"],
+                           OUTPUT_DRAM_ADDR=d["SC"], softmax_enable=True, softmax_epsilon=SOFTMAX_EPSILON,
+                           C_DRAM_ADDR=d["MASK"],
                            bias_mode="broadcast_N", gpr_N_reg=R_LEN)
         ue.matmat_mul_core(M=nq, K=self.T_ext, N=HD, A_DRAM_ADDR=d["SC"], B_DRAM_ADDR=d["VT"],
                            OUTPUT_DRAM_ADDR=self.ATT, gpr_K_reg=R_LEN)
@@ -336,7 +339,7 @@ class GptOssShard:
             ue.generate_instruction_add_set(R_EXP[i], 0)
         # weights of the 4 picked experts: softmax over the 4 logits the host copied back (pads are -inf)
         ue.matmat_mul_core(M=1, K=VEC, N=VEC, A_DRAM_ADDR=lg4_addr, B_DRAM_ADDR=ue._identity_dram_addr,
-                           OUTPUT_DRAM_ADDR=self.W4, softmax_enable=True)
+                           OUTPUT_DRAM_ADDR=self.W4, softmax_enable=True, softmax_epsilon=SOFTMAX_EPSILON)
         for i in range(self.TOPK):
             ue.pad_capture_to_64b_boundary()
             ue.generate_instruction_add_set(R_RET, sh(prog_base + (ue.capture_count + 2) * self.INST))

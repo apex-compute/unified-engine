@@ -82,6 +82,11 @@ from multi_engine_shard import MultiEngineScheduler
 URAM_A_BASE = 0x00000
 URAM_B_BASE = 0x80000
 EPS = 1e-5
+# NeMo ConformerLayer norm_feed_forward1/norm_self_att/norm_conv/norm_feed_forward2/norm_out are
+# torch.nn.LayerNorm(d_model) (nemo/collections/asr/parts/submodules/conformer_modules.py) -> eps 1e-5.
+LN_EPS = 1e-5
+SOFTMAX_EPS = 1e-10
+MEL_NORM_EPS = 1e-5   # NeMo FilterbankFeatures per-feature normalization: (x - mean) / (std + 1e-5)
 
 def _make_add_set_bytes(dst_reg, immediate_value):
     """Build raw 32-byte ADD_SET instruction: dst_reg = immediate_value."""
@@ -1496,6 +1501,9 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
         vector_sram = 0x00000
         chunk_size = min(URAM_NEAR_FULL_ELEMENTS // N, self.n_mels)
         correction = math.sqrt(T_mel / N)
+        # NeMo normalizes by (std + 1e-5); the LALU RSQRT adds its offset to the
+        # sum of squares, so use the matching variance epsilon (1e-5)^2.
+        mel_lalu_a = self._norm_epsilon_lalu_a("compile_mel_norm", N, MEL_NORM_EPS ** 2)
 
         self.clear_capture_buffer()
         self.start_capture()
@@ -1516,7 +1524,7 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
                 self.start_queue_broadcast(UE_MODE.ADD_BROADCAST,
                     BROADCAST_MODE.LALU_RESULT_NEGATE, row, row, N)
                 self.eltwise_mul_core(row, mask_sram, row, N)
-                self.start_queue_for_bf16_rms_mean(row, N)
+                self.start_queue_for_bf16_rms_mean(row, N, lalu_a=mel_lalu_a)
                 self.start_queue_broadcast(UE_MODE.MUL_BROADCAST,
                     BROADCAST_MODE.LALU_RESULT, row, row, N)
                 self.broadcast_mul(correction, row, row, N)
@@ -1816,7 +1824,7 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
 
             # ===== FF1 (half-step residual, K-split) =====
             FF_HALF = FF // 2
-            self.layer_norm_core_dram(M=L_pad, N=D,A_DRAM_ADDR=self.INPUT_DRAM, OUTPUT_DRAM_ADDR=self.LN_OUT_DRAM,GAMMA_DRAM_ADDR=la["LN_FF1_WEIGHT"], BETA_DRAM_ADDR=la["LN_FF1_BIAS"])
+            self.layer_norm_core_dram(epsilon=LN_EPS, M=L_pad, N=D,A_DRAM_ADDR=self.INPUT_DRAM, OUTPUT_DRAM_ADDR=self.LN_OUT_DRAM,GAMMA_DRAM_ADDR=la["LN_FF1_WEIGHT"], BETA_DRAM_ADDR=la["LN_FF1_BIAS"])
             # Up-proj split: two (L_pad, D) @ (D, FF/2) = (L_pad, FF/2) with SiLU
             self._enc_matmul(L_pad, D, FF_HALF, self.LN_OUT_DRAM, la["FF1_W1_LO"], self.FF_MID_DRAM, silu_enable=True, gpr_M_reg=L_PAD_REG)
             self._enc_matmul(L_pad, D, FF_HALF, self.LN_OUT_DRAM, la["FF1_W1_HI"], self.FF_MID_DRAM + L_pad * FF_HALF * bpe, silu_enable=True, gpr_M_reg=L_PAD_REG)
@@ -1835,7 +1843,7 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
             total_flops += 2 * L_pad * D
 
             # ===== Self-attention =====
-            self.layer_norm_core_dram(M=L_pad, N=D, A_DRAM_ADDR=self.INPUT_DRAM, OUTPUT_DRAM_ADDR=self.LN_OUT_DRAM, GAMMA_DRAM_ADDR=la["LN_ATTN_WEIGHT"], BETA_DRAM_ADDR=la["LN_ATTN_BIAS"])
+            self.layer_norm_core_dram(epsilon=LN_EPS, M=L_pad, N=D, A_DRAM_ADDR=self.INPUT_DRAM, OUTPUT_DRAM_ADDR=self.LN_OUT_DRAM, GAMMA_DRAM_ADDR=la["LN_ATTN_WEIGHT"], BETA_DRAM_ADDR=la["LN_ATTN_BIAS"])
             self._enc_matmul(L_pad, D, D, self.LN_OUT_DRAM, la["ATTN_Q_W"], self.Q_DRAM, gpr_M_reg=L_PAD_REG)
             self._enc_matmul(L_pad, D, D, self.LN_OUT_DRAM, la["ATTN_K_W"], self.K_DRAM, gpr_M_reg=L_PAD_REG)
             self._enc_matmul(L_pad, D, D, self.LN_OUT_DRAM, la["ATTN_V_W"], self.V_DRAM, gpr_M_reg=L_PAD_REG)
@@ -1881,7 +1889,7 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
                 self.broadcast_mul(scalar=inv_sqrt_dk, sram_start_addr=URAM_A_BASE, sram_wb_addr=URAM_A_BASE, element_size=score_elems)
                 self.sram_to_accelerator_memory(URAM_A_BASE, self.SCORE_DRAM, score_elems)
                 # Softmax + mask
-                self.matmat_mul_core(M=L_pad, K=L_pad, N=L_pad, A_DRAM_ADDR=self.SCORE_DRAM, B_DRAM_ADDR=self.IDENTITY_LPAD_DRAM, OUTPUT_DRAM_ADDR=self.SCORE_DRAM, softmax_enable=True, C_DRAM_ADDR=self.ATTN_MASK_DRAM, bias_mode="full_matrix", gpr_M_reg=L_PAD_REG)
+                self.matmat_mul_core(M=L_pad, K=L_pad, N=L_pad, A_DRAM_ADDR=self.SCORE_DRAM, B_DRAM_ADDR=self.IDENTITY_LPAD_DRAM, OUTPUT_DRAM_ADDR=self.SCORE_DRAM, softmax_enable=True, softmax_epsilon=SOFTMAX_EPS, C_DRAM_ADDR=self.ATTN_MASK_DRAM, bias_mode="full_matrix", gpr_M_reg=L_PAD_REG)
                 total_flops += 2 * L_pad * L_pad * L_pad  # softmax identity matmul
                 # V_h -> transpose -> attn @ V_h
                 self.accelerator_memory_to_sram(self.V_DRAM + h_off, URAM_A_BASE, L_pad * dk, stride_bytes_per_chunk=dk * bpe, stride_jump_bytes=D * bpe)
@@ -1903,7 +1911,7 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
             total_flops += L_pad * D
 
             # ===== Conv module =====
-            self.layer_norm_core_dram(M=L_pad, N=D, A_DRAM_ADDR=self.INPUT_DRAM, OUTPUT_DRAM_ADDR=self.LN_OUT_DRAM, GAMMA_DRAM_ADDR=la["LN_CONV_WEIGHT"], BETA_DRAM_ADDR=la["LN_CONV_BIAS"])
+            self.layer_norm_core_dram(epsilon=LN_EPS, M=L_pad, N=D, A_DRAM_ADDR=self.INPUT_DRAM, OUTPUT_DRAM_ADDR=self.LN_OUT_DRAM, GAMMA_DRAM_ADDR=la["LN_CONV_WEIGHT"], BETA_DRAM_ADDR=la["LN_CONV_BIAS"])
             self._enc_matmul(L_pad, D, D, self.LN_OUT_DRAM, la["CONV_PW1A_W"], self.CONV_A_DRAM, gpr_M_reg=L_PAD_REG)
             self._enc_matmul(L_pad, D, D, self.LN_OUT_DRAM, la["CONV_PW1B_W"], self.CONV_B_DRAM, sigmoid_enable=True, gpr_M_reg=L_PAD_REG)
             total_flops += 2 * 2 * L_pad * D * D
@@ -1935,7 +1943,7 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
             total_flops += L_pad * D
 
             # ===== FF2 (half-step residual, K-split) =====
-            self.layer_norm_core_dram(M=L_pad, N=D, A_DRAM_ADDR=self.INPUT_DRAM, OUTPUT_DRAM_ADDR=self.LN_OUT_DRAM, GAMMA_DRAM_ADDR=la["LN_FF2_WEIGHT"], BETA_DRAM_ADDR=la["LN_FF2_BIAS"])
+            self.layer_norm_core_dram(epsilon=LN_EPS, M=L_pad, N=D, A_DRAM_ADDR=self.INPUT_DRAM, OUTPUT_DRAM_ADDR=self.LN_OUT_DRAM, GAMMA_DRAM_ADDR=la["LN_FF2_WEIGHT"], BETA_DRAM_ADDR=la["LN_FF2_BIAS"])
             # Up-proj split
             self._enc_matmul(L_pad, D, FF_HALF, self.LN_OUT_DRAM, la["FF2_W1_LO"], self.FF_MID_DRAM, silu_enable=True, gpr_M_reg=L_PAD_REG)
             self._enc_matmul(L_pad, D, FF_HALF, self.LN_OUT_DRAM, la["FF2_W1_HI"], self.FF_MID_DRAM + L_pad * FF_HALF * bpe, silu_enable=True, gpr_M_reg=L_PAD_REG)
@@ -1953,7 +1961,7 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
                 OUTPUT_DRAM_ADDR=self.INPUT_DRAM)
             total_flops += 2 * L_pad * D
             # ===== Final LayerNorm =====
-            self.layer_norm_core_dram(M=L_pad, N=D, A_DRAM_ADDR=self.INPUT_DRAM, OUTPUT_DRAM_ADDR=self.INPUT_DRAM, GAMMA_DRAM_ADDR=la["LN_OUT_WEIGHT"], BETA_DRAM_ADDR=la["LN_OUT_BIAS"])
+            self.layer_norm_core_dram(epsilon=LN_EPS, M=L_pad, N=D, A_DRAM_ADDR=self.INPUT_DRAM, OUTPUT_DRAM_ADDR=self.INPUT_DRAM, GAMMA_DRAM_ADDR=la["LN_OUT_WEIGHT"], BETA_DRAM_ADDR=la["LN_OUT_BIAS"])
             _original_print(f"\r  Compiling encoder layer {layer_idx + 1}/{self.num_layers}", end="", flush=True)
 
         _original_print()  # newline after \r progress
@@ -1997,7 +2005,7 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
         D, bpe = self.d_model, self.bytes_per_element
         FF_HALF = self.ff_dim // 2
         off = r0 * D * bpe
-        ue.layer_norm_core_dram(M=n, N=D, A_DRAM_ADDR=self.INPUT_DRAM + off, OUTPUT_DRAM_ADDR=self.LN_OUT_DRAM + off,
+        ue.layer_norm_core_dram(epsilon=LN_EPS, M=n, N=D, A_DRAM_ADDR=self.INPUT_DRAM + off, OUTPUT_DRAM_ADDR=self.LN_OUT_DRAM + off,
                                 GAMMA_DRAM_ADDR=la[f"LN_{pfx}_WEIGHT"], BETA_DRAM_ADDR=la[f"LN_{pfx}_BIAS"])
         mid_lo = self.FF_MID_DRAM + r0 * FF_HALF * bpe                  # FF_MID = [L_pad, FF/2] LO | HI
         mid_hi = self.FF_MID_DRAM + (L_pad + r0) * FF_HALF * bpe
@@ -2022,7 +2030,7 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
         if n:
             off = r0 * D * bpe
             self._enc_ff_rows(ue, la, "FF1", r0, n, L_pad)
-            ue.layer_norm_core_dram(M=n, N=D, A_DRAM_ADDR=self.INPUT_DRAM + off, OUTPUT_DRAM_ADDR=self.LN_OUT_DRAM + off,
+            ue.layer_norm_core_dram(epsilon=LN_EPS, M=n, N=D, A_DRAM_ADDR=self.INPUT_DRAM + off, OUTPUT_DRAM_ADDR=self.LN_OUT_DRAM + off,
                                     GAMMA_DRAM_ADDR=la["LN_ATTN_WEIGHT"], BETA_DRAM_ADDR=la["LN_ATTN_BIAS"])
             for key, out in (("ATTN_Q_W", self.Q_DRAM), ("ATTN_K_W", self.K_DRAM), ("ATTN_V_W", self.V_DRAM)):
                 ue.matmat_mul_core(M=n, K=D, N=D, A_DRAM_ADDR=self.LN_OUT_DRAM + off,
@@ -2070,7 +2078,7 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
                          element_size=score_elems)
         ue.sram_to_accelerator_memory(URAM_A_BASE, SCORE, score_elems)
         ue.matmat_mul_core(M=L_pad, K=L_pad, N=L_pad, A_DRAM_ADDR=SCORE, B_DRAM_ADDR=self.IDENTITY_LPAD_DRAM,
-                           OUTPUT_DRAM_ADDR=SCORE, softmax_enable=True, C_DRAM_ADDR=self.ATTN_MASK_DRAM,
+                           OUTPUT_DRAM_ADDR=SCORE, softmax_enable=True, softmax_epsilon=SOFTMAX_EPS, C_DRAM_ADDR=self.ATTN_MASK_DRAM,
                            bias_mode="full_matrix", gpr_M_reg=l_reg)
         # V_h -> transpose -> attn @ V_h -> head h's columns of ATTN_OUT (256 B chunks, line aligned)
         ue.accelerator_memory_to_sram(self.V_DRAM + h_off, URAM_A_BASE, L_pad * dk, **col)
@@ -2092,7 +2100,7 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
         ue.matmat_mul_core(M=n, K=D, N=D, A_DRAM_ADDR=self.ATTN_OUT_DRAM + off,
                            B_DRAM_ADDR=la["ATTN_OUT_W"], OUTPUT_DRAM_ADDR=self.FF_OUT_DRAM + off)
         self._sram_add(ue, self.INPUT_DRAM + off, self.FF_OUT_DRAM + off, self.INPUT_DRAM + off, n * D)
-        ue.layer_norm_core_dram(M=n, N=D, A_DRAM_ADDR=self.INPUT_DRAM + off, OUTPUT_DRAM_ADDR=self.LN_OUT_DRAM + off,
+        ue.layer_norm_core_dram(epsilon=LN_EPS, M=n, N=D, A_DRAM_ADDR=self.INPUT_DRAM + off, OUTPUT_DRAM_ADDR=self.LN_OUT_DRAM + off,
                                 GAMMA_DRAM_ADDR=la["LN_CONV_WEIGHT"], BETA_DRAM_ADDR=la["LN_CONV_BIAS"])
         ue.matmat_mul_core(M=n, K=D, N=D, A_DRAM_ADDR=self.LN_OUT_DRAM + off,
                            B_DRAM_ADDR=la["CONV_PW1A_W"], OUTPUT_DRAM_ADDR=self.CONV_A_DRAM + off)
@@ -2148,7 +2156,7 @@ class Parakeet_UnifiedEngine(UnifiedEngine):
                            B_DRAM_ADDR=la["CONV_PW2_W"], OUTPUT_DRAM_ADDR=self.CONV_OUT_DRAM + off)
         self._sram_add(ue, self.INPUT_DRAM + off, self.CONV_OUT_DRAM + off, self.INPUT_DRAM + off, n * D)
         self._enc_ff_rows(ue, la, "FF2", r0, n, self._enc_L_pad)
-        ue.layer_norm_core_dram(M=n, N=D, A_DRAM_ADDR=self.INPUT_DRAM + off, OUTPUT_DRAM_ADDR=self.INPUT_DRAM + off,
+        ue.layer_norm_core_dram(epsilon=LN_EPS, M=n, N=D, A_DRAM_ADDR=self.INPUT_DRAM + off, OUTPUT_DRAM_ADDR=self.INPUT_DRAM + off,
                                 GAMMA_DRAM_ADDR=la["LN_OUT_WEIGHT"], BETA_DRAM_ADDR=la["LN_OUT_BIAS"])
 
     def _compile_encoder_sharded(self, L_pad, toeplitz_addrs, bn_tiled):

@@ -208,9 +208,14 @@ class VisionShard:
                 ue.matmat_mul_core(M=M, K=K, N=N, A_DRAM_ADDR=a, B_DRAM_ADDR=w, OUTPUT_DRAM_ADDR=out,
                                    C_DRAM_ADDR=bias, bias_mode="broadcast_N", gelu_enable=gelu, gpr_M_reg=reg)
 
-        def rms(M, N, a, out, gamma, reg):
+        # vision_config.rms_norm_eps (1e-6), added as N * eps on the LALU RSQRT step. The q/k/v norms run
+        # over the HDP padded dims with gammas scaled by sqrt(HD / HDP), so their epsilon is eps * HD / HDP.
+        eps = float(d.get("EPS", 1e-6))
+        eps_head = eps * d.get("HD", HDP) / HDP
+
+        def rms(M, N, a, out, gamma, reg, epsilon=eps):
             T.UnifiedEngine.rms_norm_core_dram(ue, M=M, N=N, A_DRAM_ADDR=a, OUTPUT_DRAM_ADDR=out,
-                                               GAMMA_DRAM_ADDR=gamma, gpr_M_reg=reg)
+                                               GAMMA_DRAM_ADDR=gamma, gpr_M_reg=reg, epsilon=epsilon)
 
         segs = []
         saved_regs = ue._isa_reg_counter
@@ -250,9 +255,9 @@ class VisionShard:
                         ue.ue_memcpy_to_dram(MT, US, U0, dst + h * hs + r0 * HDP * BF16, r * HDP * BF16)
                         r0 += r
             ue.generate_instruction_add_set(rM, hl * NP)
-            rms(hl * NP, HDP, B["Q"], B["Q"], L["q_norm"], rM)
-            rms(hl * NP, HDP, B["K"], B["K"], L["k_norm"], rM)
-            rms(hl * NP, HDP, B["V"], B["V"], A["v_norm"], rM)
+            rms(hl * NP, HDP, B["Q"], B["Q"], L["q_norm"], rM, eps_head)
+            rms(hl * NP, HDP, B["K"], B["K"], L["k_norm"], rM, eps_head)
+            rms(hl * NP, HDP, B["V"], B["V"], A["v_norm"], rM, eps_head)
             for buf in (B["Q"], B["K"]):
                 ue.rope_hf_core_dram(M=hl * NP, N=HDP, input_dram_addr=buf, output_dram_addr=buf,
                                      cos_dram_addr=B["ROPE"], sin_dram_addr=B["ROPE"] + HDP * BF16, gpr_M_reg=rM)
@@ -262,7 +267,7 @@ class VisionShard:
                                           Q_DRAM_ADDR=B["Q"] + h * hs, K_DRAM_ADDR=B["K"] + h * hs,
                                           V_DRAM_ADDR=B["V"] + h * hs, BIAS_DRAM_ADDR=I["BIAS"],
                                           OUTPUT_DRAM_ADDR=B["ATTN"] + h * hs, SCRATCH_DRAM_ADDR=B["SCRATCH"],
-                                          IDENTITY_DRAM_ADDR=B["EYE"], q_scale=1.0)
+                                          IDENTITY_DRAM_ADDR=B["EYE"], q_scale=1.0, softmax_epsilon=1e-10)
             for h in range(hl):
                 r0 = 0
                 while r0 < NP:
