@@ -4371,8 +4371,6 @@ def main():
     from multi_engine_decode import reset_engine_queues
     reset_engine_queues(args.multi_core)
 
-    _boot = user_dma_core.UnifiedEngine(BASE_ADDR=user_dma_core.UE_0_BASE_ADDR)
-    _boot.clear_dram()
 
     print(f"Using DMA device: {args.dev}")
     print(f"  H2C: {DMA_DEVICE_H2C}")

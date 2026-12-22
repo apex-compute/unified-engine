@@ -1813,7 +1813,7 @@ class UnifiedEngine:
         print(f"{DMA_DEVICE_USER} register access...")
         hw_version = self.get_hardware_version()
         print(f"HW version via user device: 0x{hw_version & 0xFFFFFFFF:08x}")
-        assert hw_version == 0xd29a20a7, f"HW version mismatch: got 0x{hw_version & 0xFFFFFFFF:08x}, expected 0xd29a20a7. Please update FPGA with update_d29a20a7.bin from the repo root using ./update_fpga.sh (released images: https://github.com/apex-compute/unified-engine/releases)"
+        assert hw_version == 0x9da50270, f"HW version mismatch: got 0x{hw_version & 0xFFFFFFFF:08x}, expected 0x9da50270. Please update FPGA with update_9da50270.bin from the repo root using ./update_fpga.sh (released images: https://github.com/apex-compute/unified-engine/releases)"
         if getattr(self, "conv_geometry_mode", CONV_GEOMETRY_LIVE_CSR) == CONV_GEOMETRY_QUEUE_CONFIG:
             # Convolution images have independent build stamps from the legacy
             # release. Explicit queue-CONFIG selection opts into that contract;
@@ -12128,30 +12128,6 @@ class UnifiedEngine:
         """Stop capturing instructions"""
         self.is_capture_on = False
         print(f"Capture stopped. Total instructions captured: {self.capture_count}, size: {self.capture_count * 32} bytes")
-
-    def clear_dram(self, chunk_size_bytes: int = 64 * 1024 * 1024) -> None:
-        if AVAILABLE_DRAM_SIZE_GB is None:
-            raise RuntimeError("HW_INFO register has not been read successfully")
-        # DMA instructions currently carry a 32-bit address. Clear the portion
-        # of register-reported DRAM that is reachable from DRAM_START_ADDR.
-        addressable_bytes = 0x1_0000_0000 - DRAM_START_ADDR
-        dram_total_bytes = min(AVAILABLE_DRAM_SIZE_GB * 1024**3, addressable_bytes)
-        dram_end_addr = DRAM_START_ADDR + dram_total_bytes - 1
-        fill = b'\xff' * chunk_size_bytes
-        offset = 0
-        bar_width = 40
-        print(f"Clearing addressable DRAM [{hex(DRAM_START_ADDR)}..{hex(dram_end_addr)}] "
-              f"({dram_total_bytes / 1024**3:.2f} GiB; "
-              f"HW_INFO reports {AVAILABLE_DRAM_SIZE_GB} GiB total)")
-        while offset < dram_total_bytes:
-            write_size = min(chunk_size_bytes, dram_total_bytes - offset)
-            self.dma_write(self.h2c_device, DRAM_START_ADDR + offset, fill[:write_size], write_size)
-            offset += write_size
-            pct = offset / dram_total_bytes
-            filled = int(bar_width * pct)
-            bar = '█' * filled + '░' * (bar_width - filled)
-            print(f"\r  [{bar}] {pct*100:5.1f}%  {offset/1024**2:.0f}/{dram_total_bytes/1024**2:.0f} MB", end='', flush=True)
-        print()
 
     def clear_capture_buffer(self):
         """Clear the capture buffer"""
