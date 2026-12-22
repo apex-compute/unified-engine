@@ -184,6 +184,16 @@ class SmolVLM2RuntimeAttentionStateMixin:
                         zero_tail,
                     )
 
+        # Prefill copies all padded rows of the K/V projections into the KV cache (after the
+        # tail above was zeroed), but the projection matmuls write only the real rows. Zero the
+        # projections so those pad rows are 0 and not what an earlier run left: a NaN there
+        # poisons P@V even where the softmax weight is 0.
+        proj_elems = max_context * num_kv_heads * head_dim
+        for proj_name in ("LAYER0_K_PROJ_DRAM", "LAYER0_V_PROJ_DRAM"):
+            if hasattr(self, proj_name):
+                self.dma_to_accelerator_memory(getattr(self, proj_name),
+                                               torch.zeros(proj_elems, dtype=torch.bfloat16))
+
         if hasattr(self, "FLASH_Q_DRAM") and hasattr(self, "FLASH_K_DRAM") and hasattr(self, "FLASH_V_DRAM"):
             flash_len = int(getattr(self, "PREFILL_QMAX", bucket_len) or bucket_len) * head_dim
             flash_q = torch.zeros((flash_len,), dtype=torch.bfloat16)
