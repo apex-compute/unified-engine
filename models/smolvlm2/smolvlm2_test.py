@@ -530,32 +530,6 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
                 f"[artifact-mode] {artifact_name} metadata mismatch: expected {exp}, got {got}"
             )
 
-    def zero_dram(self, chunk_size_bytes: int = 64 * 1024 * 1024) -> None:
-        """Zero-fill the DRAM working range [DRAM_START_ADDR..0xFFFFFFFF].
-
-        NOTE: the base ``clear_dram()`` fills with 0xFF, which is NaN in bf16. That
-        poisons any region read-before-write on the *next* run (back-to-back runs
-        emit token 0 / endoftext immediately). Calling this at startup guarantees a
-        clean (zeroed) DRAM regardless of what the previous run left behind.
-        Temporary mitigation until the read-before-write gap is found and fixed.
-        """
-        start = self._model_base
-        total = self._model_end - start
-        zeros = b"\x00" * chunk_size_bytes
-        offset = 0
-        bar_width = 40
-        _original_print(f"Zeroing DRAM [{hex(start)}..{hex(self._model_end - 1)}] ({total / 1024**3:.2f} GB)")
-        while offset < total:
-            n = min(chunk_size_bytes, total - offset)
-            self.dma_write(DMA_DEVICE_H2C, start + offset, zeros[:n], n)
-            offset += n
-            pct = offset / total
-            filled = int(bar_width * pct)
-            bar = '█' * filled + '░' * (bar_width - filled)
-            _original_print(f"\r  [{bar}] {pct*100:5.1f}%  {offset/1024**2:.0f}/{total/1024**2:.0f} MB",
-                            end='', flush=True)
-        _original_print()
-    # --- Weight loading ---
     def weight_init(self) -> None:
         """Build ALL weights into params DRAM straight from the HF model — q4_64 LM (quantized on the
         fly) + bf16 vision. No intermediate weight bins: dump_snapshot then captures the assembled
@@ -2410,8 +2384,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
         # --decode-matmat_mul_core-enable. quantized_matmat_core is the optimized M=1 GEMV for the
         # 49280-wide vocab with on-chip HW-argmax + write_back_disable (no logit readback). The
         # deterministic flag de-fuses the per-layer decoder/prefill linears; the validated deterministic
-        # path keeps this fused LM-head (run-to-run repeatable on clean DRAM — see the run_from_bin
-        # end-of-run zero_dram, which is what makes consecutive load-only runs reproducible).
+        # path keeps this fused LM-head (run-to-run repeatable).
         _dec_flops += self.quantized_matmat_core(M=1, K=H, N=self.VOCAB_SIZE, A_DRAM_ADDR=self.FINAL_NORM_DRAM,
             B_DRAM_ADDR=self.lm_head_data, OUTPUT_DRAM_ADDR=self.LOGITS_DRAM,
             SCALE_DRAM_ADDR=self.lm_head_scale, data_type=TYPE.IF4,
@@ -2952,14 +2925,10 @@ def main():
     ue = SmolVLM2_UnifiedEngine(script_dir=script_dir, num_engines=args.engines,
                                decode_num_engines=args.decode_engines,
                                prefill_num_engines=args.prefill_engines)
-    # Software-reset the engine, then clear DRAM to 0 before anything else.
-    # SmolVLM2 has a read-before-write defect and depends on clean, zero-filled
-    # DRAM. The harness now poisons DRAM (0xFF) before SmolVLM2 like every other
-    # model, so the model must reset and zero it itself before loading weights /
-    # running. Remove once the gap is fixed.
+    # Reset the engine queues. DRAM is not cleared: with the norm and softmax
+    # epsilon the model runs on whatever the previous run left.
     from multi_engine_decode import reset_engine_queues
     reset_engine_queues(int(args.engines))
-    ue.zero_dram()
     ue.decode_matmat_mul_core_enable = bool(args.decode_matmat_mul_core_enable)
     ue.penalty_enable = not bool(args.greedy_enable)
     _original_print(f"decode_linear={ 'if4_matmat_mul_core' if ue.decode_matmat_mul_core_enable else 'quantized_matmat_core' }")

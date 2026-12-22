@@ -9083,13 +9083,11 @@ def main():
                      help="After the denoise run, read back the device-computed (N,1024) "
                           "AdaRMSNorm conditioning table and report per-step + overall SNR "
                           "against the exact host oracle.")
-    # Every other entry point in the repo (user_hw_test.py:6047, multi_engine_hw_test.py,
-    # randomize_dram.py, the *_run_from_bin.py set) takes --dev/--base-addr and calls
-    # set_dma_device; this file did not, so it silently inherited the user_dma_core
-    # module defaults (/dev/xdma0_*, UE_0_BASE_ADDR=0x02000000). That matters most under
-    # model_auto_test.py, which calls set_dma_device(dev) for the DRAM-poison step and
-    # then launches this script as a SUBPROCESS -- a fresh interpreter where that call
-    # never happened, so a non-default --dev was honored for the poison and dropped here.
+    # Every other entry point in the repo (user_hw_test.py, multi_engine_hw_test.py,
+    # the *_run_from_bin.py set) takes --dev/--base-addr and calls set_dma_device; this
+    # file did not, so it silently inherited the user_dma_core module defaults
+    # (/dev/xdma0_*, UE_0_BASE_ADDR=0x02000000). model_auto_test.py launches this script
+    # as a SUBPROCESS, a fresh interpreter, so a non-default --dev must be passed here.
     ap.add_argument("--dev", type=str, default="xdma0",
                      help="DMA device name (e.g. xdma0, xdma1). Default: xdma0.")
     ap.add_argument("--device", type=str, default="kintex7",

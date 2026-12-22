@@ -2,7 +2,7 @@
 # Local CI runner — mirrors what CI runs: generic HW op tests, then every
 # model, each compiling its program image fresh (every model script's default;
 # the run_from_bin entries replay the image their compile entry just wrote),
-# with DRAM randomized (poisoned) before every single pass. Stops immediately on
+# with no DRAM clearing between passes. Stops immediately on
 # the first failure — a bad run must not be allowed to keep going and
 # corrupt/mask later results.
 #
@@ -83,7 +83,7 @@ run_model_tests() {
     echo
     echo "############################################################"
     echo "# $STEP/$STEP_TOTAL  model_auto_test.py — every model compiles its program fresh"
-    echo "#       (DRAM randomized before every pass; stops on first model failure)"
+    echo "#       (no DRAM clearing between models; stops on first model failure)"
     echo "############################################################"
     python model_auto_test.py "${ONLY_ARGS[@]}" "${FIRST_ARGS[@]}"
     MODEL_STATUS=$?

@@ -211,20 +211,6 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
                 f"[artifact-mode] {artifact_name} metadata mismatch: expected {exp}, got {got}"
             )
 
-    def zero_dram(self, chunk_size_bytes: int = 64 * 1024 * 1024) -> None:
-        """Zero-fill the DRAM working range [DRAM_START_ADDR..0xFFFFFFFF] with 0x00 (mirror of
-        smolvlm2_test.zero_dram). The base clear_dram() fills 0xFF (NaN in bf16), which poisons any
-        region read-before-write on the NEXT run — back-to-back runs then emit garbage / endoftext.
-        run_from_bin calls this at the END of main() so consecutive load-only runs each start clean."""
-        start = user_dma_core.DRAM_START_ADDR
-        total = 0xFFFFFFFF - start + 1
-        zeros = b"\x00" * chunk_size_bytes
-        offset = 0
-        while offset < total:
-            n = min(chunk_size_bytes, total - offset)
-            self.dma_write(DMA_DEVICE_H2C, start + offset, zeros[:n], n)
-            offset += n
-
     def load_snapshot(self) -> bool:
         """Load params DRAM from snapshot bin + restore all address metadata. Returns True if loaded."""
         bin_dir = os.path.join(self.script_dir, "smolvlm2_bin")

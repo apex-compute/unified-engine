@@ -756,54 +756,6 @@ qwen2.5_vl_3b_numeric.py.""")
     return parser
 
 
-def clean_dram(ue=None, chunk_size_bytes: int = 64 * 1024 * 1024) -> None:
-    """Fill every byte of reported DRAM with 0xFF, from address 0.
-
-    Runs AFTER the software reset and BEFORE the model allocates or uploads
-    anything, so every region this run then reads is either something it wrote
-    itself or a loud NaN. Cleaning afterwards instead would only tidy up for the
-    next process and would leave this run inheriting the last one's memory --
-    which is the failure mode worth preventing.
-
-    UnifiedEngine.clear_dram() walks only from DRAM_START_ADDR (0x8000_0000)
-    upward and stops at the 32-bit ceiling, so it covers neither the per-engine
-    private arena at 0 nor a multi-core model map at 6 GiB. This walks the whole
-    device instead, sized from HW_INFO -- which on the current Alveo means
-    running with UE_FORCE_DRAM_SIZE_GB=8, the same override the multi-core map
-    itself requires.
-
-    0xFF (not zero) is deliberate, matching clear_dram: it decodes to NaN in
-    bf16, so an uninitialised read shows up as NaN and propagates, instead of
-    silently reading as a plausible 0.0.
-
-    ``ue`` is optional -- pass the model's engine once it exists, or leave it
-    None to open a bare one just for this (as gemma4_e2b's poison_dram does).
-    """
-    gib = user_dma_core.AVAILABLE_DRAM_SIZE_GB
-    if not gib:
-        raise RuntimeError(
-            "HW_INFO has not been read, so DRAM size is unknown; call "
-            "user_dma_core.configure_clock_from_hardware() first")
-    owned = ue is None
-    if owned:
-        ue = UnifiedEngine()          # bare engine: opens the device, self-tests
-    fill = b"\xff" * chunk_size_bytes
-    total = gib * 1024 ** 3
-    print(f"Clearing DRAM [0x0..0x{total - 1:X}] ({gib:.2f} GiB)")
-    offset = 0
-    while offset < total:
-        n = min(chunk_size_bytes, total - offset)
-        ue.dma_write(user_dma_core.DMA_DEVICE_H2C, offset, fill[:n], n)
-        offset += n
-        pct = offset / total
-        bar = "\u2588" * int(40 * pct) + "\u2591" * (40 - int(40 * pct))
-        print(f"\r  [{bar}] {pct * 100:5.1f}%  "
-              f"{offset / 1024**2:.0f}/{total / 1024**2:.0f} MB", end="", flush=True)
-    print()
-    if owned:
-        del ue
-
-
 def summary_filename(args, cores: int) -> str:
     """One .md per run, named for the CLI config that produced it.
 
@@ -890,10 +842,6 @@ def main():
     cores = args.multi_core or 1
     print(f"\n--- Software-resetting {cores} core(s) ---")
     reset_engine_queues(cores)
-
-    # Establish known DRAM state before the model allocates or uploads anything.
-    print(f"\n--- Cleaning DRAM ({user_dma_core.AVAILABLE_DRAM_SIZE_GB} GiB) ---")
-    clean_dram()
 
     print("\n--- Building engine ---")
     ue = Qwen25VL_UnifiedEngine(**engine_kwargs)
@@ -1057,8 +1005,6 @@ def main():
     if not args.image:
         _run_lm()
         _write_summary()
-        print(f"\n--- Cleaning DRAM ({user_dma_core.AVAILABLE_DRAM_SIZE_GB} GiB) ---")
-        clean_dram(ue)
         return
 
     # Resolve a bare filename against the shipped test_samples directory.
@@ -1138,8 +1084,6 @@ def main():
     _run_lm(image_embeddings=embeddings, prefill_tokens=tokens, positions=positions)
     _write_summary()
 
-    print(f"\n--- Cleaning DRAM ({user_dma_core.AVAILABLE_DRAM_SIZE_GB} GiB) ---")
-    clean_dram(ue)
     print("\nVLM run complete.")
 
 

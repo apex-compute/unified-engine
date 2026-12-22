@@ -5306,7 +5306,7 @@ def main():
     # Ordering is critical: `prepare_inference` must be called EXACTLY ONCE per
     # engine and AFTER all vision work.  A second prepare, OR executing the vision
     # encoder after prepare, silently corrupts the LM decode (→ all-`!`) and is
-    # NOT recoverable by software_reset / clear_dram.  The encoder uses
+    # NOT recoverable by software_reset.  The encoder uses
     # params/program at base 0xD0000000; we reset the bump pointers afterward so
     # the LM gets that same base.
     #

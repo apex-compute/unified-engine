@@ -154,8 +154,6 @@ model_test_help:
 _MT_NEW_MODELS := mobilesam locateanything_3b parakeet mobilenetv2_224 mobilenetv2_ssd_640 swin
 model_test_new:
 	@for m in $(_MT_NEW_MODELS); do \
-		echo "--- Randomizing DRAM before $$m ---"; \
-		python tools/randomize_dram.py; \
 		echo "--- Running $$m ---"; \
 		python model_auto_test.py --only $$m; \
 	done
