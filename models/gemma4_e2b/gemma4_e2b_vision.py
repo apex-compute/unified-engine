@@ -607,7 +607,7 @@ class Gemma4VisionMixin:
             qkv_in = [clips[p]["input"] for p in ("q_proj", "k_proj", "v_proj")]
             share = all(x == qkv_in[0] for x in qkv_in)
             if gate_scheduler is None:
-                self._vis_flops += self.rms_norm_core_dram(M=S, N=H, A_DRAM_ADDR=IN, OUTPUT_DRAM_ADDR=self.VIS_NORM_OUT, GAMMA_DRAM_ADDR=w['input_layernorm'], gpr_M_reg=self._prime_M(S))
+                self._vis_flops += self.rms_norm_core_dram(epsilon=self.vision_rms_norm_eps, M=S, N=H, A_DRAM_ADDR=IN, OUTPUT_DRAM_ADDR=self.VIS_NORM_OUT, GAMMA_DRAM_ADDR=w['input_layernorm'], gpr_M_reg=self._prime_M(S))
                 if share:
                     self._vis_flops += self.activation_core(M=S * H // 64, N=64, A_DRAM_ADDR=self.VIS_NORM_OUT, OUTPUT_DRAM_ADDR=self.VIS_INPUT_CLIP_H_SCRATCH, IDENTITY_DRAM_ADDR=self.VIS_IDENTITY_64, activation="clamp", clamp_min=qkv_in[0][0], clamp_max=qkv_in[0][1], gpr_M_reg=self._prime_M(S * H // 64))
                 for proj, out in (("q_proj", self.VIS_Q_DRAM), ("k_proj", self.VIS_K_DRAM),
@@ -616,8 +616,8 @@ class Gemma4VisionMixin:
                     if not share:
                         self._vis_flops += self.activation_core(M=S * H // 64, N=64, A_DRAM_ADDR=self.VIS_NORM_OUT, OUTPUT_DRAM_ADDR=self.VIS_INPUT_CLIP_H_SCRATCH, IDENTITY_DRAM_ADDR=self.VIS_IDENTITY_64, activation="clamp", clamp_min=c['input'][0], clamp_max=c['input'][1], gpr_M_reg=self._prime_M(S * H // 64))
                     self._vis_flops += _projection_core(M=S, K=H, N=NH * HD, A_DRAM_ADDR=self.VIS_INPUT_CLIP_H_SCRATCH, B_DRAM_ADDR=w[proj]['data'], OUTPUT_DRAM_ADDR=out, is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=w[proj]['scale'], gelu_enable=False, clamp_enable=(c['output'][0] is not None), clamp_min=(0.0 if c['output'][0] is None else c['output'][0]), clamp_max=(float('inf') if c['output'][1] is None else c['output'][1]), gpr_M_reg=self._prime_M(S))
-                self._vis_flops += self.rms_norm_core_dram(M=S * NH, N=HD, A_DRAM_ADDR=self.VIS_Q_DRAM, OUTPUT_DRAM_ADDR=self.VIS_Q_NORM, GAMMA_DRAM_ADDR=w['q_norm'], gpr_M_reg=self._prime_M(S * NH))
-                self._vis_flops += self.rms_norm_core_dram(M=S * NH, N=HD, A_DRAM_ADDR=self.VIS_K_DRAM, OUTPUT_DRAM_ADDR=self.VIS_K_NORM, GAMMA_DRAM_ADDR=w['k_norm'], gpr_M_reg=self._prime_M(S * NH))
+                self._vis_flops += self.rms_norm_core_dram(epsilon=self.vision_rms_norm_eps, M=S * NH, N=HD, A_DRAM_ADDR=self.VIS_Q_DRAM, OUTPUT_DRAM_ADDR=self.VIS_Q_NORM, GAMMA_DRAM_ADDR=w['q_norm'], gpr_M_reg=self._prime_M(S * NH))
+                self._vis_flops += self.rms_norm_core_dram(epsilon=self.vision_rms_norm_eps, M=S * NH, N=HD, A_DRAM_ADDR=self.VIS_K_DRAM, OUTPUT_DRAM_ADDR=self.VIS_K_NORM, GAMMA_DRAM_ADDR=w['k_norm'], gpr_M_reg=self._prime_M(S * NH))
             else:
                 # Complete pre-attention projection phase only. RoPE, layout
                 # permutation, and attention remain outside this region.
@@ -627,7 +627,7 @@ class Gemma4VisionMixin:
                     clamp_rows = ctx.rows * H // 64
                     qk_norm_rows = ctx.rows * NH
                     ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
-                    shard_flops[0] += ctx.ue.rms_norm_core_dram(M=ctx.rows, N=H, A_DRAM_ADDR=ctx.rows_addr(IN, H * bpe), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_NORM_OUT, H * bpe), GAMMA_DRAM_ADDR=w['input_layernorm'], gpr_M_reg=m_reg)
+                    shard_flops[0] += ctx.ue.rms_norm_core_dram(epsilon=self.vision_rms_norm_eps, M=ctx.rows, N=H, A_DRAM_ADDR=ctx.rows_addr(IN, H * bpe), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_NORM_OUT, H * bpe), GAMMA_DRAM_ADDR=w['input_layernorm'], gpr_M_reg=m_reg)
                     if share:
                         ctx.ue.generate_instruction_add_set(m_reg, clamp_rows)
                         shard_flops[0] += ctx.ue.activation_core(M=clamp_rows, N=64, A_DRAM_ADDR=ctx.rows_addr(self.VIS_NORM_OUT, H * bpe), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_INPUT_CLIP_H_SCRATCH, H * bpe), IDENTITY_DRAM_ADDR=self.VIS_IDENTITY_64, activation="clamp", clamp_min=qkv_in[0][0], clamp_max=qkv_in[0][1], gpr_M_reg=m_reg)
@@ -640,13 +640,13 @@ class Gemma4VisionMixin:
                         ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
                         shard_flops[0] += ctx.ue.matmat_mul_core(M=ctx.rows, K=H, N=NH * HD, A_DRAM_ADDR=ctx.rows_addr(self.VIS_INPUT_CLIP_H_SCRATCH, H * bpe), B_DRAM_ADDR=w[proj]['data'], OUTPUT_DRAM_ADDR=ctx.rows_addr(out, NH * HD * bpe), is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=w[proj]['scale'], gelu_enable=False, clamp_enable=(c['output'][0] is not None), clamp_min=(0.0 if c['output'][0] is None else c['output'][0]), clamp_max=(float('inf') if c['output'][1] is None else c['output'][1]), gpr_M_reg=m_reg)
                     ctx.ue.generate_instruction_add_set(m_reg, qk_norm_rows)
-                    shard_flops[0] += ctx.ue.rms_norm_core_dram(M=qk_norm_rows, N=HD, A_DRAM_ADDR=ctx.rows_addr(self.VIS_Q_DRAM, NH * HD * bpe), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_Q_NORM, NH * HD * bpe), GAMMA_DRAM_ADDR=w['q_norm'], gpr_M_reg=m_reg)
+                    shard_flops[0] += ctx.ue.rms_norm_core_dram(epsilon=self.vision_rms_norm_eps, M=qk_norm_rows, N=HD, A_DRAM_ADDR=ctx.rows_addr(self.VIS_Q_DRAM, NH * HD * bpe), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_Q_NORM, NH * HD * bpe), GAMMA_DRAM_ADDR=w['q_norm'], gpr_M_reg=m_reg)
                     ctx.ue.generate_instruction_add_set(m_reg, qk_norm_rows)
-                    shard_flops[0] += ctx.ue.rms_norm_core_dram(M=qk_norm_rows, N=HD, A_DRAM_ADDR=ctx.rows_addr(self.VIS_K_DRAM, NH * HD * bpe), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_K_NORM, NH * HD * bpe), GAMMA_DRAM_ADDR=w['k_norm'], gpr_M_reg=m_reg)
+                    shard_flops[0] += ctx.ue.rms_norm_core_dram(epsilon=self.vision_rms_norm_eps, M=qk_norm_rows, N=HD, A_DRAM_ADDR=ctx.rows_addr(self.VIS_K_DRAM, NH * HD * bpe), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_K_NORM, NH * HD * bpe), GAMMA_DRAM_ADDR=w['k_norm'], gpr_M_reg=m_reg)
                 gate_scheduler.sharded_region(S, _emit_projection_shard)
                 self._vis_flops += shard_flops[0]
             _checkpoint(f"L{li}_proj")
-            self._vis_flops += self.rms_norm_core_dram(M=S * NH, N=HD, A_DRAM_ADDR=self.VIS_V_DRAM, OUTPUT_DRAM_ADDR=self.VIS_V_DRAM, GAMMA_DRAM_ADDR=self.VIS_V_NORM_ONES_GAMMA, gpr_M_reg=self._prime_M(S * NH))
+            self._vis_flops += self.rms_norm_core_dram(epsilon=self.vision_rms_norm_eps, M=S * NH, N=HD, A_DRAM_ADDR=self.VIS_V_DRAM, OUTPUT_DRAM_ADDR=self.VIS_V_DRAM, GAMMA_DRAM_ADDR=self.VIS_V_NORM_ONES_GAMMA, gpr_M_reg=self._prime_M(S * NH))
             # RoPE (rotate-half via a swap matmul + tiled cos/sin eltwise) uses
             # the library UnifiedEngine.rope_hf_matmul_core directly, wiring the
             # model-owned swap matrix / rot scratch / host-tiled cos/sin here.
@@ -720,7 +720,7 @@ class Gemma4VisionMixin:
                     self.generate_instruction_add_set(batch_reg, S)
                     aligned_seq_reg = self.alloc_isa_reg()
                     self.generate_instruction_add_set(aligned_seq_reg, aligned_S)
-                    flops = self.unified_attention_core(
+                    flops = self.unified_attention_core(softmax_epsilon=self.softmax_epsilon,
                         batch=S, aligned_seq_len=aligned_S, head_dim=HD,
                         Q_DRAM_ADDR=self.VIS_FLASH_Q_HM + base, K_DRAM_ADDR=self.VIS_FLASH_K_HM + base,
                         V_DRAM_ADDR=self.VIS_FLASH_V_HM + base, BIAS_DRAM_ADDR=self.VIS_FLASH_BIAS,
@@ -749,6 +749,7 @@ class Gemma4VisionMixin:
                     ue.generate_instruction_add_set(batch_reg, S)
                     aligned_seq_reg = ue.alloc_isa_reg()
                     ue.generate_instruction_add_set(aligned_seq_reg, seq_len)
+                    # softmax_epsilon arrives in kwargs from head_sharded_attention.
                     flops = ue.unified_attention_core(
                         batch=S, aligned_seq_len=seq_len, head_dim=head_dim,
                         gpr_batch_reg=batch_reg,
@@ -772,7 +773,7 @@ class Gemma4VisionMixin:
                     # No-op at <= 12 engines (NH == 12), but it keeps the
                     # region from collapsing onto the primary should a wider
                     # bitstream ever run more engines than the tower has heads.
-                    max_engines=NH)
+                    max_engines=NH, softmax_epsilon=self.softmax_epsilon)
                 self._vis_flops += attn_flops[0]
             # head-major attn output [NH, aligned_S, HD] -> interleaved VIS_Q_DRAM [S, NH, HD]
             self.bf16_permute_dram_core(NH, S, HD, self.VIS_FLASH_OUT_HM, self.VIS_Q_DRAM,
@@ -784,9 +785,9 @@ class Gemma4VisionMixin:
             if gate_scheduler is None:
                 self._vis_flops += self.activation_core(M=S * NH * HD // 64, N=64, A_DRAM_ADDR=self.VIS_Q_DRAM, OUTPUT_DRAM_ADDR=self.VIS_INPUT_CLIP_H_SCRATCH, IDENTITY_DRAM_ADDR=self.VIS_IDENTITY_64, activation="clamp", clamp_min=co['input'][0], clamp_max=co['input'][1], gpr_M_reg=self._prime_M(S * NH * HD // 64))
                 self._vis_flops += _projection_core(M=S, K=NH * HD, N=H, A_DRAM_ADDR=self.VIS_INPUT_CLIP_H_SCRATCH, B_DRAM_ADDR=w['o_proj']['data'], OUTPUT_DRAM_ADDR=self.VIS_ATTN_OUT, is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=w['o_proj']['scale'], gelu_enable=False, clamp_enable=(co['output'][0] is not None), clamp_min=(0.0 if co['output'][0] is None else co['output'][0]), clamp_max=(float('inf') if co['output'][1] is None else co['output'][1]), gpr_M_reg=self._prime_M(S))
-                self._vis_flops += self.rms_norm_core_dram(M=S, N=H, A_DRAM_ADDR=self.VIS_ATTN_OUT, OUTPUT_DRAM_ADDR=self.VIS_POST_ATTN_NORM, GAMMA_DRAM_ADDR=w['post_attention_layernorm'], gpr_M_reg=self._prime_M(S))
+                self._vis_flops += self.rms_norm_core_dram(epsilon=self.vision_rms_norm_eps, M=S, N=H, A_DRAM_ADDR=self.VIS_ATTN_OUT, OUTPUT_DRAM_ADDR=self.VIS_POST_ATTN_NORM, GAMMA_DRAM_ADDR=w['post_attention_layernorm'], gpr_M_reg=self._prime_M(S))
                 self._vis_flops += self.eltwise_core_dram(M=S, N=S * H // S, dram_a=IN, dram_b=self.VIS_POST_ATTN_NORM, dram_out=self.VIS_POST_ATTN_RES, mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=self._prime_M(S))
-                self._vis_flops += self.rms_norm_core_dram(M=S, N=H, A_DRAM_ADDR=self.VIS_POST_ATTN_RES, OUTPUT_DRAM_ADDR=self.VIS_PRE_FFN_NORM, GAMMA_DRAM_ADDR=w['pre_feedforward_layernorm'], gpr_M_reg=self._prime_M(S))
+                self._vis_flops += self.rms_norm_core_dram(epsilon=self.vision_rms_norm_eps, M=S, N=H, A_DRAM_ADDR=self.VIS_POST_ATTN_RES, OUTPUT_DRAM_ADDR=self.VIS_PRE_FFN_NORM, GAMMA_DRAM_ADDR=w['pre_feedforward_layernorm'], gpr_M_reg=self._prime_M(S))
                 self._vis_flops += self.activation_core(M=S * H // 64, N=64, A_DRAM_ADDR=self.VIS_PRE_FFN_NORM, OUTPUT_DRAM_ADDR=self.VIS_INPUT_CLIP_H_SCRATCH, IDENTITY_DRAM_ADDR=self.VIS_IDENTITY_64, activation="clamp", clamp_min=cg['input'][0], clamp_max=cg['input'][1], gpr_M_reg=self._prime_M(S * H // 64))
                 self._vis_flops += _projection_core(M=S, K=H, N=MLP, A_DRAM_ADDR=self.VIS_INPUT_CLIP_H_SCRATCH, B_DRAM_ADDR=w['gate_proj']['data'], OUTPUT_DRAM_ADDR=self.VIS_MLP_GATE, is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=w['gate_proj']['scale'], gelu_enable=True, clamp_enable=(None is not None), clamp_min=(0.0 if None is None else None), clamp_max=(float('inf') if None is None else None), gpr_M_reg=self._prime_M(S))
                 self._vis_flops += self.activation_core(M=S * MLP // 64, N=64, A_DRAM_ADDR=self.VIS_MLP_GATE, OUTPUT_DRAM_ADDR=self.VIS_MLP_GATE, IDENTITY_DRAM_ADDR=self.VIS_IDENTITY_64, activation="clamp", clamp_min=cg['output'][0], clamp_max=cg['output'][1], gpr_M_reg=self._prime_M(S * MLP // 64))
@@ -797,7 +798,7 @@ class Gemma4VisionMixin:
                 self._vis_flops += self.eltwise_core_dram(M=S, N=S * MLP // S, dram_a=self.VIS_MLP_GATE, dram_b=self.VIS_MLP_UP, dram_out=self.VIS_MLP_MULT, mode=UE_MODE.ELTWISE_MUL, gpr_M_reg=self._prime_M(S))
                 self._vis_flops += self.activation_core(M=S * MLP // 64, N=64, A_DRAM_ADDR=self.VIS_MLP_MULT, OUTPUT_DRAM_ADDR=self.VIS_INPUT_CLIP_MLP_SCRATCH, IDENTITY_DRAM_ADDR=self.VIS_IDENTITY_64, activation="clamp", clamp_min=cd['input'][0], clamp_max=cd['input'][1], gpr_M_reg=self._prime_M(S * MLP // 64))
                 self._vis_flops += _projection_core(M=S, K=MLP, N=H, A_DRAM_ADDR=self.VIS_INPUT_CLIP_MLP_SCRATCH, B_DRAM_ADDR=w['down_proj']['data'], OUTPUT_DRAM_ADDR=self.VIS_MLP_DOWN, is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=w['down_proj']['scale'], gelu_enable=False, clamp_enable=(cd['output'][0] is not None), clamp_min=(0.0 if cd['output'][0] is None else cd['output'][0]), clamp_max=(float('inf') if cd['output'][1] is None else cd['output'][1]), gpr_M_reg=self._prime_M(S))
-                self._vis_flops += self.rms_norm_core_dram(M=S, N=H, A_DRAM_ADDR=self.VIS_MLP_DOWN, OUTPUT_DRAM_ADDR=self.VIS_POST_FFN_NORM, GAMMA_DRAM_ADDR=w['post_feedforward_layernorm'], gpr_M_reg=self._prime_M(S))
+                self._vis_flops += self.rms_norm_core_dram(epsilon=self.vision_rms_norm_eps, M=S, N=H, A_DRAM_ADDR=self.VIS_MLP_DOWN, OUTPUT_DRAM_ADDR=self.VIS_POST_FFN_NORM, GAMMA_DRAM_ADDR=w['post_feedforward_layernorm'], gpr_M_reg=self._prime_M(S))
                 self._vis_flops += self.eltwise_core_dram(M=S, N=S * H // S, dram_a=self.VIS_POST_ATTN_RES, dram_b=self.VIS_POST_FFN_NORM, dram_out=OUT, mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=self._prime_M(S))
             else:
                 # One row-sharded region covers the complete post-attention
@@ -813,11 +814,11 @@ class Gemma4VisionMixin:
                     ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
                     shard_flops[0] += ctx.ue.matmat_mul_core(M=ctx.rows, K=NH * HD, N=H, A_DRAM_ADDR=ctx.rows_addr(self.VIS_INPUT_CLIP_H_SCRATCH, H * bpe), B_DRAM_ADDR=w['o_proj']['data'], OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_ATTN_OUT, H * bpe), is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=w['o_proj']['scale'], gelu_enable=False, clamp_enable=(co['output'][0] is not None), clamp_min=(0.0 if co['output'][0] is None else co['output'][0]), clamp_max=(float('inf') if co['output'][1] is None else co['output'][1]), gpr_M_reg=m_reg)
                     ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
-                    shard_flops[0] += ctx.ue.rms_norm_core_dram(M=ctx.rows, N=H, A_DRAM_ADDR=ctx.rows_addr(self.VIS_ATTN_OUT, H * bpe), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_POST_ATTN_NORM, H * bpe), GAMMA_DRAM_ADDR=w['post_attention_layernorm'], gpr_M_reg=m_reg)
+                    shard_flops[0] += ctx.ue.rms_norm_core_dram(epsilon=self.vision_rms_norm_eps, M=ctx.rows, N=H, A_DRAM_ADDR=ctx.rows_addr(self.VIS_ATTN_OUT, H * bpe), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_POST_ATTN_NORM, H * bpe), GAMMA_DRAM_ADDR=w['post_attention_layernorm'], gpr_M_reg=m_reg)
                     ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
                     shard_flops[0] += ctx.ue.eltwise_core_dram(M=ctx.rows, N=H, dram_a=ctx.rows_addr(IN, H * bpe), dram_b=ctx.rows_addr(self.VIS_POST_ATTN_NORM, H * bpe), dram_out=ctx.rows_addr(self.VIS_POST_ATTN_RES, H * bpe), mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m_reg)
                     ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
-                    shard_flops[0] += ctx.ue.rms_norm_core_dram(M=ctx.rows, N=H, A_DRAM_ADDR=ctx.rows_addr(self.VIS_POST_ATTN_RES, H * bpe), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_PRE_FFN_NORM, H * bpe), GAMMA_DRAM_ADDR=w['pre_feedforward_layernorm'], gpr_M_reg=m_reg)
+                    shard_flops[0] += ctx.ue.rms_norm_core_dram(epsilon=self.vision_rms_norm_eps, M=ctx.rows, N=H, A_DRAM_ADDR=ctx.rows_addr(self.VIS_POST_ATTN_RES, H * bpe), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_PRE_FFN_NORM, H * bpe), GAMMA_DRAM_ADDR=w['pre_feedforward_layernorm'], gpr_M_reg=m_reg)
                     ctx.ue.generate_instruction_add_set(m_reg, clamp_rows_h)
                     shard_flops[0] += ctx.ue.activation_core(M=clamp_rows_h, N=64, A_DRAM_ADDR=ctx.rows_addr(self.VIS_PRE_FFN_NORM, H * bpe), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_INPUT_CLIP_H_SCRATCH, H * bpe), IDENTITY_DRAM_ADDR=self.VIS_IDENTITY_64, activation="clamp", clamp_min=cg['input'][0], clamp_max=cg['input'][1], gpr_M_reg=m_reg)
                     ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
@@ -836,7 +837,7 @@ class Gemma4VisionMixin:
                     ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
                     shard_flops[0] += ctx.ue.matmat_mul_core(M=ctx.rows, K=MLP, N=H, A_DRAM_ADDR=ctx.rows_addr(self.VIS_INPUT_CLIP_MLP_SCRATCH, MLP * bpe), B_DRAM_ADDR=w['down_proj']['data'], OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_MLP_DOWN, H * bpe), is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=w['down_proj']['scale'], gelu_enable=False, clamp_enable=(cd['output'][0] is not None), clamp_min=(0.0 if cd['output'][0] is None else cd['output'][0]), clamp_max=(float('inf') if cd['output'][1] is None else cd['output'][1]), gpr_M_reg=m_reg)
                     ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
-                    shard_flops[0] += ctx.ue.rms_norm_core_dram(M=ctx.rows, N=H, A_DRAM_ADDR=ctx.rows_addr(self.VIS_MLP_DOWN, H * bpe), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_POST_FFN_NORM, H * bpe), GAMMA_DRAM_ADDR=w['post_feedforward_layernorm'], gpr_M_reg=m_reg)
+                    shard_flops[0] += ctx.ue.rms_norm_core_dram(epsilon=self.vision_rms_norm_eps, M=ctx.rows, N=H, A_DRAM_ADDR=ctx.rows_addr(self.VIS_MLP_DOWN, H * bpe), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_POST_FFN_NORM, H * bpe), GAMMA_DRAM_ADDR=w['post_feedforward_layernorm'], gpr_M_reg=m_reg)
                     ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
                     shard_flops[0] += ctx.ue.eltwise_core_dram(M=ctx.rows, N=H, dram_a=ctx.rows_addr(self.VIS_POST_ATTN_RES, H * bpe), dram_b=ctx.rows_addr(self.VIS_POST_FFN_NORM, H * bpe), dram_out=ctx.rows_addr(OUT, H * bpe), mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m_reg)
                 gate_scheduler.sharded_region(S, _emit_post_attention_shard)
@@ -864,7 +865,7 @@ class Gemma4VisionMixin:
             B_DRAM_ADDR=self.VIS_HIDDEN_T, OUTPUT_DRAM_ADDR=self.VIS_POOL_OUT,
             is_B_quantized=False, gpr_M_reg=self._prime_M(N_SOFT))
         # embed_vision pre-projection RMSNorm (with_scale=False -> ones gamma).
-        self._vis_flops += self.rms_norm_core_dram(M=N_SOFT, N=H, A_DRAM_ADDR=self.VIS_POOL_OUT, OUTPUT_DRAM_ADDR=self.VIS_EMBED_NORMED, GAMMA_DRAM_ADDR=self.VIS_EMBED_NORM_GAMMA, gpr_M_reg=self._prime_M(N_SOFT))
+        self._vis_flops += self.rms_norm_core_dram(epsilon=self.vision_rms_norm_eps, M=N_SOFT, N=H, A_DRAM_ADDR=self.VIS_POOL_OUT, OUTPUT_DRAM_ADDR=self.VIS_EMBED_NORMED, GAMMA_DRAM_ADDR=self.VIS_EMBED_NORM_GAMMA, gpr_M_reg=self._prime_M(N_SOFT))
         # embed_vision projection: IF4 768 -> text_h.
         self._vis_flops += self.matmat_mul_core(M=N_SOFT, K=H, N=self.VIS_TEXT_H, A_DRAM_ADDR=self.VIS_EMBED_NORMED, B_DRAM_ADDR=self.VIS_EMBED_PROJ_INFO['data'], OUTPUT_DRAM_ADDR=self.VIS_EMBED_OUT, is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=self.VIS_EMBED_PROJ_INFO['scale'], gpr_M_reg=self._prime_M(N_SOFT))
         _checkpoint("pooler_tail")

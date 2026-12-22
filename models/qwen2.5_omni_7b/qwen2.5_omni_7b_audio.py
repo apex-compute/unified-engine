@@ -59,6 +59,12 @@ FLAG_PRECLEAR_PROGRAM_BYTES = 2 * INSTRUCTION_SIZE_BYTES
 class Qwen25OmniAudioMixin:
     """Thinker audio-encoder methods for the Qwen2.5-Omni concrete engine."""
 
+    # Audio-encoder LayerNorm eps (self_attn_layer_norm, final_layer_norm, ln_post):
+    # HF Qwen2_5OmniAudioEncoder builds them as nn.LayerNorm(d_model) with no eps
+    # argument, so it is the torch default 1e-5 (the checkpoint's audio_config has
+    # no eps field).
+    AUDIO_LAYER_NORM_EPS = 1e-5
+
     # ------------------------------------------------------------------
     # Configuration and manifest validation
     # ------------------------------------------------------------------
@@ -935,6 +941,7 @@ class Qwen25OmniAudioMixin:
                 ZEROS_DRAM_ADDR=self._audio_ln_zeros,
                 INV_N_DRAM_ADDR=self._audio_ln_inv_n,
                 gpr_M_reg=rows_reg,
+                epsilon=self.AUDIO_LAYER_NORM_EPS,
             ) or 0
 
         def matmul(
@@ -988,6 +995,7 @@ class Qwen25OmniAudioMixin:
                 ZEROS_DRAM_ADDR=self._audio_ln_zeros,
                 INV_N_DRAM_ADDR=self._audio_ln_inv_n,
                 gpr_M_reg=m_reg,
+                epsilon=self.AUDIO_LAYER_NORM_EPS,
             ) or 0
 
         def sharded_matmul(ctx, m_reg: int, k: int, n: int, src: int,
@@ -1203,6 +1211,7 @@ class Qwen25OmniAudioMixin:
                     bias_per_head=False,
                     scratch_name="audio_attention_scratch",
                     kernel=attention_kernel,
+                    softmax_epsilon=self.SOFTMAX_EPSILON,
                 )
                 flops += attention_flops[0]
 

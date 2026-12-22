@@ -447,8 +447,7 @@ def main():
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        log("shutting down, clearing card DRAM scratch")
-        ENGINE.clear_dram()
+        log("shutting down")
         server.shutdown()
 
 

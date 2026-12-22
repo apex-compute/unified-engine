@@ -1628,7 +1628,7 @@ class Gemma4LMMixin:
             OUTPUT_DRAM_ADDR=self.PER_LAYER_MODEL_PROJ_OUTPUT_DRAM)
         per_layer_rows_reg = self.alloc_isa_reg()
         self.generate_instruction_reg_mul_imm(per_layer_rows_reg, self.gpr_seq_len, self.LAYER_SIZE)
-        total_flops += self.rms_norm_core_dram(
+        total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps,
             M=per_layer_rows, N=per_layer_dim,
             A_DRAM_ADDR=self.PER_LAYER_MODEL_PROJ_OUTPUT_DRAM,
             OUTPUT_DRAM_ADDR=self.PER_LAYER_INPUTS_DRAM,
@@ -1669,7 +1669,7 @@ class Gemma4LMMixin:
             non_shared = layer_idx not in self._kv_shared_map
             q_fused = False   # set by the tiled projection path (one Q head per engine)
             if prefill_scheduler is None:
-                total_flops += self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=layer_input_addr,
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=seq_len, N=self.vector_length, A_DRAM_ADDR=layer_input_addr,
                                     OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off,
                                                     gpr_M_reg=self.gpr_seq_len)
                 total_flops += _projection_core(M=seq_len, K=self.vector_length, N=cur_q_size,
@@ -1685,7 +1685,7 @@ class Gemma4LMMixin:
                         A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_V_PROJ_QUANT + layer_off,
                         OUTPUT_DRAM_ADDR=self.LAYER0_FLASH_V_DRAM, is_B_quantized=True, data_type=TYPE.IF4,
                         SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_V_PROJ_SCALE + layer_off, gpr_M_reg=self.gpr_seq_len)
-                total_flops += self.rms_norm_core_dram(M=seq_len * self.num_q_heads, N=cur_head_dim, A_DRAM_ADDR=self.LAYER0_Q_DRAM,
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=seq_len * self.num_q_heads, N=cur_head_dim, A_DRAM_ADDR=self.LAYER0_Q_DRAM,
                                 OUTPUT_DRAM_ADDR=self.LAYER0_Q_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_NORM_GAMMA + layer_off,
                                                 gpr_M_reg=self.gpr_q_seq_len)
             elif self._tiled_map:
@@ -1696,7 +1696,7 @@ class Gemma4LMMixin:
                 def _emit_pre_norm(ctx):
                     m_reg = shard_m_regs[ctx.engine_idx]
                     ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
-                    shard_flops[0] += ctx.ue.rms_norm_core_dram(M=ctx.rows, N=self.vector_length, A_DRAM_ADDR=ctx.rows_addr(layer_input_addr, h_pitch), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_PRE_NORM_DRAM, h_pitch), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
+                    shard_flops[0] += ctx.ue.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=ctx.rows, N=self.vector_length, A_DRAM_ADDR=ctx.rows_addr(layer_input_addr, h_pitch), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_PRE_NORM_DRAM, h_pitch), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
                 prefill_scheduler.sharded_region(seq_len, _emit_pre_norm)
                 # ONE Q HEAD PER ENGINE. With as many engines as query heads,
                 # an engine's Q slice is exactly one head, so it writes that
@@ -1730,7 +1730,7 @@ class Gemma4LMMixin:
                     shard_flops[0] += _col_projection(
                         ctx, _q_sw, self.LAYER0_PRE_NORM_DRAM, raw, cur_head_dim, dense=True)
                     ue.generate_instruction_add_set(m_reg, seq_len)
-                    shard_flops[0] += ue.rms_norm_core_dram(
+                    shard_flops[0] += ue.rms_norm_core_dram(epsilon=self.rms_norm_eps,
                         M=seq_len, N=cur_head_dim, A_DRAM_ADDR=raw, OUTPUT_DRAM_ADDR=normed,
                         GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_NORM_GAMMA + layer_off,
                         gpr_M_reg=m_reg)
@@ -1777,7 +1777,7 @@ class Gemma4LMMixin:
                     m_reg = shard_m_regs[ctx.engine_idx]
                     q_rows = ctx.rows * self.num_q_heads
                     ctx.ue.generate_instruction_add_set(m_reg, q_rows)
-                    shard_flops[0] += ctx.ue.rms_norm_core_dram(M=q_rows, N=cur_head_dim, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_Q_DRAM, cur_q_size * self.bytes_per_element), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_Q_NORM_DRAM, cur_q_size * self.bytes_per_element), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
+                    shard_flops[0] += ctx.ue.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=q_rows, N=cur_head_dim, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_Q_DRAM, cur_q_size * self.bytes_per_element), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_Q_NORM_DRAM, cur_q_size * self.bytes_per_element), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
                 if not q_fused:
                     prefill_scheduler.sharded_region(seq_len, _emit_q_norm)
                 total_flops += shard_flops[0]
@@ -1786,14 +1786,14 @@ class Gemma4LMMixin:
                 def _emit_prefill_projection_shard(ctx):
                     m_reg = shard_m_regs[ctx.engine_idx]
                     ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
-                    shard_flops[0] += ctx.ue.rms_norm_core_dram(M=ctx.rows, N=self.vector_length, A_DRAM_ADDR=ctx.rows_addr(layer_input_addr, self.vector_length * self.bytes_per_element), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_PRE_NORM_DRAM, self.vector_length * self.bytes_per_element), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
+                    shard_flops[0] += ctx.ue.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=ctx.rows, N=self.vector_length, A_DRAM_ADDR=ctx.rows_addr(layer_input_addr, self.vector_length * self.bytes_per_element), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_PRE_NORM_DRAM, self.vector_length * self.bytes_per_element), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
                     shard_flops[0] += _shard_projection_core(ctx, M=ctx.rows, K=self.vector_length, N=cur_q_size, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_PRE_NORM_DRAM, self.vector_length * self.bytes_per_element), B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_Q_DRAM, cur_q_size * self.bytes_per_element), is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_PROJ_SCALE + layer_off)
                     if non_shared:
                         shard_flops[0] += _shard_projection_core(ctx, M=ctx.rows, K=self.vector_length, N=cur_k_size, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_PRE_NORM_DRAM, self.vector_length * self.bytes_per_element), B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_K_DRAM, cur_k_size * self.bytes_per_element), is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_PROJ_SCALE + layer_off)
                         shard_flops[0] += _shard_projection_core(ctx, M=ctx.rows, K=self.vector_length, N=cur_k_size, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_PRE_NORM_DRAM, self.vector_length * self.bytes_per_element), B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_V_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_FLASH_V_DRAM, cur_k_size * self.bytes_per_element), is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_V_PROJ_SCALE + layer_off)
                     q_rows = ctx.rows * self.num_q_heads
                     ctx.ue.generate_instruction_add_set(m_reg, q_rows)
-                    shard_flops[0] += ctx.ue.rms_norm_core_dram(M=q_rows, N=cur_head_dim, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_Q_DRAM, cur_q_size * self.bytes_per_element), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_Q_NORM_DRAM, cur_q_size * self.bytes_per_element), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
+                    shard_flops[0] += ctx.ue.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=q_rows, N=cur_head_dim, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_Q_DRAM, cur_q_size * self.bytes_per_element), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_Q_NORM_DRAM, cur_q_size * self.bytes_per_element), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
                 prefill_scheduler.sharded_region(seq_len, _emit_prefill_projection_shard)
                 total_flops += shard_flops[0]
 
@@ -1817,7 +1817,7 @@ class Gemma4LMMixin:
                     self.generate_instruction_reg_mul_imm(self.TMP_REG, _vi, ue_35bit_addr_shifter(cur_k_size * self.bytes_per_element))
                     self.generate_instruction_add_imm(self.TMP_REG, ue_35bit_addr_shifter(self.LAYER0_FLASH_V_DRAM + _kvh * cur_head_dim * self.bytes_per_element), self.TMP_REG)
                     self.accelerator_memory_to_sram(accelerator_dram_address=0, sram_address=0x10000, element_size=cur_head_dim, general_reg_src=self.TMP_REG)
-                    self.rms_norm_core(0x10000, 0x10000, cur_head_dim)  # no gamma
+                    self.rms_norm_core(0x10000, 0x10000, cur_head_dim, epsilon=self.rms_norm_eps)  # no gamma
                     self.generate_instruction_reg_mul_imm(self.TMP_REG, _vi, ue_35bit_addr_shifter(kv_row_bytes))
                     self.generate_instruction_add_imm(self.TMP_REG, ue_35bit_addr_shifter(v_cache_base + _kvh * self._kv_head_stride_for_layer[layer_idx]), self.TMP_REG)
                     if v_pos is not None:
@@ -1869,7 +1869,7 @@ class Gemma4LMMixin:
                 nkv = self.num_kv_heads
                 kv_rows = self.alloc_isa_reg()
                 self.generate_instruction_reg_mul_imm(kv_rows, self.gpr_seq_len, nkv)
-                total_flops += self.rms_norm_core_dram(M=seq_len * nkv, N=cur_head_dim, A_DRAM_ADDR=self.LAYER0_K_DRAM,
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=seq_len * nkv, N=cur_head_dim, A_DRAM_ADDR=self.LAYER0_K_DRAM,
                                 OUTPUT_DRAM_ADDR=self.LAYER0_K_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_NORM_GAMMA + layer_off,
                                 gpr_M_reg=kv_rows)
                 k_head_stride = self._kv_head_stride_for_layer[layer_idx]
@@ -1896,7 +1896,7 @@ class Gemma4LMMixin:
                 self.release_isa_reg()   # kv_rows
             elif non_shared:
                 # K norm (non-shared layers own their KV slot).
-                total_flops += self.rms_norm_core_dram(M=seq_len, N=cur_head_dim, A_DRAM_ADDR=self.LAYER0_K_DRAM,
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=seq_len, N=cur_head_dim, A_DRAM_ADDR=self.LAYER0_K_DRAM,
                                 OUTPUT_DRAM_ADDR=self.LAYER0_K_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_NORM_GAMMA + layer_off,
                                 gpr_M_reg=self.gpr_seq_len)
             k_single = non_shared and self.num_kv_heads == 1
@@ -2008,7 +2008,7 @@ class Gemma4LMMixin:
                 # Static core dimensions reserve max-capacity scratch. Ignore
                 # the core's exaggerated return value and account the real live
                 # prompt dimensions outside the core.
-                ue.unified_attention_core(
+                ue.unified_attention_core(softmax_epsilon=self.softmax_epsilon,
                     batch=self.max_prefill_seq_len,
                     aligned_seq_len=core_aligned,
                     head_dim=cur_head_dim,
@@ -2082,16 +2082,16 @@ class Gemma4LMMixin:
             _checkpoint(f"L{layer_idx}_attention")
             if prefill_scheduler is None:
                 total_flops += _projection_core(M=seq_len, K=cur_q_size, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_FLASH_OUTPUT_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_ATTN_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_ATTN_PROJ_SCALE + layer_off, gpr_M_reg=self.gpr_seq_len)
-                total_flops += self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, OUTPUT_DRAM_ADDR=self.LAYER0_POST_ATTN_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_POST_NORM_GAMMA + layer_off, gpr_M_reg=self.gpr_seq_len)
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, OUTPUT_DRAM_ADDR=self.LAYER0_POST_ATTN_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_POST_NORM_GAMMA + layer_off, gpr_M_reg=self.gpr_seq_len)
                 self.eltwise_core_dram(M=seq_len, N=self.vector_length, dram_a=layer_input_addr, dram_b=self.LAYER0_POST_ATTN_NORM_DRAM, dram_out=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=self.gpr_seq_len)
                 # No o_proj checkpoint: fold O projection into the "mlp" phase so the
                 # single-core profile matches the multi-core O+MLP sharded region.
-                total_flops += self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off, gpr_M_reg=self.gpr_seq_len)
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off, gpr_M_reg=self.gpr_seq_len)
                 total_flops += _projection_core(M=seq_len, K=self.vector_length, N=cur_mlp, A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_GATE_DRAM, is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_SCALE + layer_off, gelu_enable=True, gpr_M_reg=self.gpr_seq_len)
                 total_flops += _projection_core(M=seq_len, K=self.vector_length, N=cur_mlp, A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_UP_DRAM, is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_SCALE + layer_off, gpr_M_reg=self.gpr_seq_len)
                 self.eltwise_core_dram(M=seq_len, N=cur_mlp, dram_a=self.LAYER0_MLP_GATE_DRAM, dram_b=self.LAYER0_MLP_UP_DRAM, dram_out=self.LAYER0_MLP_MULT_DRAM, mode=UE_MODE.ELTWISE_MUL, gpr_M_reg=self.gpr_seq_len)
                 total_flops += _projection_core(M=seq_len, K=cur_mlp, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_MLP_MULT_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM, is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_SCALE + layer_off, gpr_M_reg=self.gpr_seq_len)
-                total_flops += self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM, OUTPUT_DRAM_ADDR=self.LAYER0_POST_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_POST_FFW_NORM_GAMMA + layer_off, gpr_M_reg=self.gpr_seq_len)
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM, OUTPUT_DRAM_ADDR=self.LAYER0_POST_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_POST_FFW_NORM_GAMMA + layer_off, gpr_M_reg=self.gpr_seq_len)
                 self.eltwise_core_dram(M=seq_len, N=self.vector_length, dram_a=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, dram_b=self.LAYER0_POST_MLP_NORM_DRAM, dram_out=self.LAYER0_OUTPUT_DRAM, mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=self.gpr_seq_len)
             else:
                 # COLUMN-PARALLEL O AND MLP, TILED MAP ONLY: the private
@@ -2119,11 +2119,11 @@ class Gemma4LMMixin:
                     def _emit_pre_mlp(ctx):
                         m_reg = shard_m_regs[ctx.engine_idx]
                         ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
-                        shard_flops[0] += ctx.ue.rms_norm_core_dram(M=ctx.rows, N=self.vector_length, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, h_pitch), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_POST_ATTN_NORM_DRAM, h_pitch), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_POST_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
+                        shard_flops[0] += ctx.ue.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=ctx.rows, N=self.vector_length, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, h_pitch), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_POST_ATTN_NORM_DRAM, h_pitch), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_POST_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
                         ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
                         ctx.ue.eltwise_core_dram(M=ctx.rows, N=self.vector_length, dram_a=ctx.rows_addr(layer_input_addr, h_pitch), dram_b=ctx.rows_addr(self.LAYER0_POST_ATTN_NORM_DRAM, h_pitch), dram_out=ctx.rows_addr(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, h_pitch), mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m_reg)
                         ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
-                        shard_flops[0] += ctx.ue.rms_norm_core_dram(M=ctx.rows, N=self.vector_length, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, h_pitch), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_PRE_MLP_NORM_DRAM, h_pitch), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
+                        shard_flops[0] += ctx.ue.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=ctx.rows, N=self.vector_length, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, h_pitch), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_PRE_MLP_NORM_DRAM, h_pitch), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
                     prefill_scheduler.sharded_region(seq_len, _emit_pre_mlp)
 
                     # COLUMNS. gate/up read their PRIVATE N-shard -- the same bytes
@@ -2213,7 +2213,7 @@ class Gemma4LMMixin:
                     def _emit_post_mlp(ctx):
                         m_reg = shard_m_regs[ctx.engine_idx]
                         ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
-                        shard_flops[0] += ctx.ue.rms_norm_core_dram(M=ctx.rows, N=self.vector_length, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_MLP_DOWN_DRAM, h_pitch), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_POST_MLP_NORM_DRAM, h_pitch), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_POST_FFW_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
+                        shard_flops[0] += ctx.ue.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=ctx.rows, N=self.vector_length, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_MLP_DOWN_DRAM, h_pitch), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_POST_MLP_NORM_DRAM, h_pitch), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_POST_FFW_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
                         ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
                         ctx.ue.eltwise_core_dram(M=ctx.rows, N=self.vector_length, dram_a=ctx.rows_addr(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, h_pitch), dram_b=ctx.rows_addr(self.LAYER0_POST_MLP_NORM_DRAM, h_pitch), dram_out=ctx.rows_addr(self.LAYER0_OUTPUT_DRAM, h_pitch), mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m_reg)
                     prefill_scheduler.sharded_region(seq_len, _emit_post_mlp)
@@ -2227,18 +2227,18 @@ class Gemma4LMMixin:
                         mlp_pitch = cur_mlp * self.bytes_per_element
                         shard_flops[0] += _shard_projection_core(ctx, M=ctx.rows, K=cur_q_size, N=self.vector_length, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_FLASH_OUTPUT_DRAM, q_pitch), B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_ATTN_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, h_pitch), is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_ATTN_PROJ_SCALE + layer_off)
                         ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
-                        shard_flops[0] += ctx.ue.rms_norm_core_dram(M=ctx.rows, N=self.vector_length, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, h_pitch), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_POST_ATTN_NORM_DRAM, h_pitch), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_POST_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
+                        shard_flops[0] += ctx.ue.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=ctx.rows, N=self.vector_length, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, h_pitch), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_POST_ATTN_NORM_DRAM, h_pitch), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_POST_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
                         ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
                         ctx.ue.eltwise_core_dram(M=ctx.rows, N=self.vector_length, dram_a=ctx.rows_addr(layer_input_addr, h_pitch), dram_b=ctx.rows_addr(self.LAYER0_POST_ATTN_NORM_DRAM, h_pitch), dram_out=ctx.rows_addr(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, h_pitch), mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m_reg)
                         ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
-                        shard_flops[0] += ctx.ue.rms_norm_core_dram(M=ctx.rows, N=self.vector_length, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, h_pitch), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_PRE_MLP_NORM_DRAM, h_pitch), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
+                        shard_flops[0] += ctx.ue.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=ctx.rows, N=self.vector_length, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, h_pitch), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_PRE_MLP_NORM_DRAM, h_pitch), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
                         shard_flops[0] += _shard_projection_core(ctx, M=ctx.rows, K=self.vector_length, N=cur_mlp, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_PRE_MLP_NORM_DRAM, h_pitch), B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_QUANT + layer_off, OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_MLP_GATE_DRAM, mlp_pitch), is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_SCALE + layer_off, gelu_enable=True)
                         shard_flops[0] += _shard_projection_core(ctx, M=ctx.rows, K=self.vector_length, N=cur_mlp, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_PRE_MLP_NORM_DRAM, h_pitch), B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_QUANT + layer_off, OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_MLP_UP_DRAM, mlp_pitch), is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_SCALE + layer_off)
                         ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
                         ctx.ue.eltwise_core_dram(M=ctx.rows, N=cur_mlp, dram_a=ctx.rows_addr(self.LAYER0_MLP_GATE_DRAM, mlp_pitch), dram_b=ctx.rows_addr(self.LAYER0_MLP_UP_DRAM, mlp_pitch), dram_out=ctx.rows_addr(self.LAYER0_MLP_MULT_DRAM, mlp_pitch), mode=UE_MODE.ELTWISE_MUL, gpr_M_reg=m_reg)
                         shard_flops[0] += _shard_projection_core(ctx, M=ctx.rows, K=cur_mlp, N=self.vector_length, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_MLP_MULT_DRAM, mlp_pitch), B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_QUANT + layer_off, OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_MLP_DOWN_DRAM, h_pitch), is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_SCALE + layer_off)
                         ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
-                        shard_flops[0] += ctx.ue.rms_norm_core_dram(M=ctx.rows, N=self.vector_length, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_MLP_DOWN_DRAM, h_pitch), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_POST_MLP_NORM_DRAM, h_pitch), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_POST_FFW_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
+                        shard_flops[0] += ctx.ue.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=ctx.rows, N=self.vector_length, A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_MLP_DOWN_DRAM, h_pitch), OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LAYER0_POST_MLP_NORM_DRAM, h_pitch), GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_POST_FFW_NORM_GAMMA + layer_off, gpr_M_reg=m_reg)
                         ctx.ue.generate_instruction_add_set(m_reg, ctx.rows)
                         ctx.ue.eltwise_core_dram(M=ctx.rows, N=self.vector_length, dram_a=ctx.rows_addr(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, h_pitch), dram_b=ctx.rows_addr(self.LAYER0_POST_MLP_NORM_DRAM, h_pitch), dram_out=ctx.rows_addr(self.LAYER0_OUTPUT_DRAM, h_pitch), mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m_reg)
                     prefill_scheduler.sharded_region(seq_len, _emit_prefill_post_attention_shard)
@@ -2289,7 +2289,7 @@ class Gemma4LMMixin:
                 B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PER_LAYER_PROJ + layer_off,
                 OUTPUT_DRAM_ADDR=self.LAYER0_PER_LAYER_PROJ_OUTPUT_DRAM,
                 gpr_M_reg=self.gpr_seq_len)
-            total_flops += self.rms_norm_core_dram(
+            total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps,
                 M=seq_len, N=N,
                 A_DRAM_ADDR=self.LAYER0_PER_LAYER_PROJ_OUTPUT_DRAM,
                 OUTPUT_DRAM_ADDR=self.LAYER0_PER_LAYER_PROJ_OUTPUT_DRAM,
@@ -2931,7 +2931,7 @@ class Gemma4LMMixin:
         per_layer_rows_reg = self.alloc_isa_reg()
         self.generate_instruction_reg_mul_imm(
             per_layer_rows_reg, gpr_one, self.LAYER_SIZE)
-        total_flops += self.rms_norm_core_dram(
+        total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps,
             M=self.LAYER_SIZE, N=per_layer_dim,
             A_DRAM_ADDR=self.PER_LAYER_MODEL_PROJ_OUTPUT_DRAM,
             OUTPUT_DRAM_ADDR=self.PER_LAYER_INPUTS_DRAM,
@@ -2975,7 +2975,7 @@ class Gemma4LMMixin:
                 #     consume it as the attention-residual source. So reading it
                 #     here and for the attention residual below is safe.
                 layer_input_addr = self.LAYER0_INPUT_DRAM if layer_idx == 0 else self.LAYER0_OUTPUT_DRAM
-                total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=layer_input_addr,
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=layer_input_addr,
                               OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off,
                               gpr_M_reg=gpr_one)
                 # Q/K/V projections: use per-layer dims.
@@ -3050,24 +3050,24 @@ class Gemma4LMMixin:
                     _v_slot_base = self.LAYER0_V_DRAM + self._kv_offset_for_layer[layer_idx]
                     for _kvh in range(self.num_kv_heads):
                         self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_FLASH_V_DRAM + _kvh * cur_head_dim * self.bytes_per_element, sram_address=0x10000, element_size=cur_head_dim)
-                        self.rms_norm_core(0x10000, 0x10000, cur_head_dim)  # no gamma
+                        self.rms_norm_core(0x10000, 0x10000, cur_head_dim, epsilon=self.rms_norm_eps)  # no gamma
                         self.generate_instruction_reg_mul_imm(self.TMP_REG, self.gpr_seq_len, ue_35bit_addr_shifter(_kv_row_bytes))
                         self.generate_instruction_add_imm(self.TMP_REG, ue_35bit_addr_shifter(_v_slot_base + _kvh * self._kv_head_stride_for_layer[layer_idx]), self.TMP_REG)
                         self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=0, element_size=cur_head_dim, general_reg_src=self.TMP_REG)
                     # RMS norm on K, one row per KV head.
                     if self.num_kv_heads == 1:
-                        total_flops += self.rms_norm_core_dram(M=1, N=cur_head_dim, A_DRAM_ADDR=self.LAYER0_K_DRAM,
+                        total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=cur_head_dim, A_DRAM_ADDR=self.LAYER0_K_DRAM,
                                       OUTPUT_DRAM_ADDR=self.LAYER0_K_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_NORM_GAMMA + layer_off,
                                       gpr_M_reg=gpr_one)
                     else:
-                        total_flops += self.rms_norm_core_dram(M=self.num_kv_heads, N=cur_head_dim, A_DRAM_ADDR=self.LAYER0_K_DRAM,
+                        total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=self.num_kv_heads, N=cur_head_dim, A_DRAM_ADDR=self.LAYER0_K_DRAM,
                                       OUTPUT_DRAM_ADDR=self.LAYER0_K_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_NORM_GAMMA + layer_off)
 
                 _checkpoint(f"L{layer_idx}_qkv_vproj")
 
                 # Q norm: M = num_q_heads (compile-time constant). Use legacy
                 # static-M path (no gpr_M_reg) since the head count doesn't vary.
-                total_flops += self.rms_norm_core_dram(M=self.num_q_heads, N=cur_head_dim, A_DRAM_ADDR=self.LAYER0_Q_DRAM,
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=self.num_q_heads, N=cur_head_dim, A_DRAM_ADDR=self.LAYER0_Q_DRAM,
                               OUTPUT_DRAM_ADDR=self.LAYER0_Q_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_NORM_GAMMA + layer_off)
 
                 ROPE_WEIGHT_ADDR = self.DRAM_ADDR_ROPE_GLOBAL if layer_idx in self._rope_global_layers else self.DRAM_ADDR_ROPE_LOCAL
@@ -3165,7 +3165,7 @@ class Gemma4LMMixin:
                     _k_base = kv_k_base + _kv_off
                     _v_base = kv_v_base + _kv_off
                     if _dec_sched is None:
-                        self.unified_attention_core(
+                        self.unified_attention_core(softmax_epsilon=self.softmax_epsilon,
                             batch=self.group_size,
                             aligned_seq_len=self.MAX_CONTEXT_SIZE,
                             head_dim=cur_head_dim,
@@ -3199,7 +3199,7 @@ class Gemma4LMMixin:
                             A_DRAM_ADDR=_q_addr,
                             B_DRAM_ADDR=_k_base,
                             OUTPUT_DRAM_ADDR=_score_addr,
-                            softmax_enable=True,
+                            softmax_enable=True, softmax_epsilon=self.softmax_epsilon,
                             C_DRAM_ADDR=bias_addr_layer, bias_mode="full_matrix",
                             gpr_M_reg=gpr_group_size, gpr_K_reg=_hd_reg,
                             gpr_N_reg=self.gpr_aligned_seq_len)
@@ -3363,7 +3363,7 @@ class Gemma4LMMixin:
                 self.accelerator_memory_to_sram(
                     self.DRAM_ADDR_LAYER0_POST_NORM_GAMMA + layer_off,
                     _vec_b, self.vector_length)
-                self.rms_norm_core(_vec_a, _vec_a, self.vector_length, _vec_b)
+                self.rms_norm_core(_vec_a, _vec_a, self.vector_length, _vec_b, epsilon=self.rms_norm_eps)
                 total_flops += 4 * self.vector_length
 
                 # Attention residual: use layer_input_addr (LAYER0_OUTPUT_DRAM
@@ -3379,7 +3379,7 @@ class Gemma4LMMixin:
                 self.accelerator_memory_to_sram(
                     self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off,
                     _vec_b, self.vector_length)
-                self.rms_norm_core(_vec_a, _vec_a, self.vector_length, _vec_b)
+                self.rms_norm_core(_vec_a, _vec_a, self.vector_length, _vec_b, epsilon=self.rms_norm_eps)
                 total_flops += 4 * self.vector_length
                 self.sram_to_accelerator_memory(
                     _vec_a, self.LAYER0_PRE_MLP_NORM_DRAM,
@@ -3504,7 +3504,7 @@ class Gemma4LMMixin:
                 self.accelerator_memory_to_sram(
                     self.DRAM_ADDR_LAYER0_POST_FFW_NORM_GAMMA + layer_off,
                     _vec_b, self.vector_length)
-                self.rms_norm_core(_vec_a, _vec_a, self.vector_length, _vec_b)
+                self.rms_norm_core(_vec_a, _vec_a, self.vector_length, _vec_b, epsilon=self.rms_norm_eps)
                 total_flops += 4 * self.vector_length
                 self.accelerator_memory_to_sram(
                     self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
@@ -3537,7 +3537,7 @@ class Gemma4LMMixin:
                     B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PER_LAYER_PROJ + layer_off,
                     OUTPUT_DRAM_ADDR=self.LAYER0_PER_LAYER_PROJ_OUTPUT_DRAM,
                     gpr_M_reg=gpr_one)
-                total_flops += self.rms_norm_core_dram(
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps,
                     M=1, N=self.vector_length,
                     A_DRAM_ADDR=self.LAYER0_PER_LAYER_PROJ_OUTPUT_DRAM,
                     OUTPUT_DRAM_ADDR=self.LAYER0_PER_LAYER_PROJ_OUTPUT_DRAM,
@@ -3561,7 +3561,7 @@ class Gemma4LMMixin:
                 _checkpoint(f"L{layer_idx}_inject")
 
             if layer_size == self.LAYER_SIZE:
-                total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_OUTPUT_DRAM,
+                total_flops += self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_OUTPUT_DRAM,
                     OUTPUT_DRAM_ADDR=self.OUTPUT_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_OUTPUT_NORM_GAMMA,
                     gpr_M_reg=gpr_one)
                 # LM head: its own round, after the final norm has produced the

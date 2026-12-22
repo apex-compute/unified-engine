@@ -64,6 +64,21 @@ from multi_engine_shard import (MultiEngineScheduler, PrivateArena, max_shards,
 
 import builtins
 
+# --- Norm / softmax epsilons (LALU param_a) ---
+# Qwen2.5-3B LM RMSNorm (input/post-attention/final): LocateAnything-3B config.json
+# text_config.rms_norm_eps (also in locateanything_3b_config.json).
+LM_RMS_NORM_EPS = 1e-6
+# MoonViT LayerNorms (norm0/norm1/final_layernorm): modeling_vit.py builds them as
+# nn.LayerNorm(hidden_dim) with no eps, so the torch default 1e-5.
+MV_LAYER_NORM_EPS = 1e-5
+# Connector pre-norm: modeling_locateanything.py nn.LayerNorm(vit_hidden_size*4), torch default.
+CONN_LAYER_NORM_EPS = 1e-5
+# Legacy Qwen2.5-VL ViT path (Qwen25VL3B_UnifiedEngine.compile_encoder, not used by
+# main(), which runs MoonViT): HF Qwen2_5_VisionTransformer hard-codes RMSNorm eps=1e-6.
+LEGACY_QWEN_VIS_RMS_NORM_EPS = 1e-6
+# Softmax guard: 1 / (eps + sum(exp)), so a fully masked row gives 0, not NaN.
+SOFTMAX_EPSILON = 1e-10
+
 _original_print = builtins.print
 _SILENT_MODE = False
 
@@ -1744,7 +1759,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     self.start_queue_for_bf16_softmax_operation(fmax_context_addr=row_idx + m_take_chunk_idx,
                                                                 vector_sram_start_addr=uram_a_start_addr + row_idx * N * bytes_per_element,
                                                                 output_sram_wb_addr=uram_a_start_addr + row_idx * N * bytes_per_element,
-                                                                N=N)
+                                                                N=N, epsilon=SOFTMAX_EPSILON)
 
 
                 # softmax output tap point - DEBUG only
@@ -2451,7 +2466,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                              (k_src, self.VIS_FLASH_K_DRAM),
                              (v_src, self.VIS_FLASH_V_DRAM)):
                 _copy(src, dst)
-            self.unified_attention_core(
+            self.unified_attention_core(softmax_epsilon=SOFTMAX_EPSILON,
                 batch=seg_len,
                 aligned_seq_len=seg_len,
                 head_dim=VD_PAD,
@@ -2482,7 +2497,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                         accelerator_dram_address=self.VIS_IO_A_DRAM + chunk_start * bpe,
                         element_size=chunk_take)
 
-            self.rms_norm_core_dram(M=VS, N=VH,
+            self.rms_norm_core_dram(epsilon=LEGACY_QWEN_VIS_RMS_NORM_EPS, M=VS, N=VH,
                 A_DRAM_ADDR=h_in, OUTPUT_DRAM_ADDR=self.VIS_NORM_OUT_DRAM,
                 GAMMA_DRAM_ADDR=la['norm1_weight'], gpr_M_reg=vis_M_reg)
 
@@ -2612,7 +2627,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
             # norm2 kept LEGACY (static): its PBI variant uses a 2-load+2-store pointer
             # pattern that corrupts output on device (verified 2026-05-29) AND saved only
             # ~2MB — net loss. See [[project_qwenvl_rope_pbi_bug]].
-            rms_norm_core_dram_post_add(self, M=VS, N=VH,
+            rms_norm_core_dram_post_add(self, epsilon=LEGACY_QWEN_VIS_RMS_NORM_EPS, M=VS, N=VH,
                 A_DRAM_ADDR=h_in, B_DRAM_ADDR=self.VIS_O_PROJ_DRAM,
                 ADDOUTPUT_DRAM_ADDR=self.VIS_RESIDUAL_DRAM,
                 NORMOUTPUT_DRAM_ADDR=self.VIS_NORM_OUT_DRAM,
@@ -2664,7 +2679,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
 
         final_vis = self.VIS_IO_A_DRAM if total_layers % 2 == 0 else self.VIS_IO_B_DRAM
 
-        self.rms_norm_core_dram(M=VS, N=VH,
+        self.rms_norm_core_dram(epsilon=LEGACY_QWEN_VIS_RMS_NORM_EPS, M=VS, N=VH,
             A_DRAM_ADDR=final_vis, OUTPUT_DRAM_ADDR=self.VIS_POST_NORM_DRAM,
             GAMMA_DRAM_ADDR=self.merger_ln_q_weight)
 
@@ -2998,7 +3013,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     eng, m = ctx.unsafe_ue, m_regs[ctx.engine_idx]
                     eng.generate_instruction_add_set(m, ctx.rows)
                     a_norm = ctx.rows_addr(self.LAYER0_PRE_NORM_DRAM, vlb)
-                    acc[0] += eng.rms_norm_core_dram(M=ctx.rows, N=self.vector_length,
+                    acc[0] += eng.rms_norm_core_dram(epsilon=LM_RMS_NORM_EPS, M=ctx.rows, N=self.vector_length,
                         A_DRAM_ADDR=ctx.rows_addr(self.LAYER0_INPUT_DRAM, vlb), OUTPUT_DRAM_ADDR=a_norm,
                         GAMMA_DRAM_ADDR=la['ln1_gamma'], gpr_M_reg=m) or 0
                     acc[0] += eng.matmat_mul_core(is_B_quantized=True, M=ctx.rows, K=self.vector_length, N=hd * qpkv,
@@ -3019,7 +3034,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 total_flops += acc[0]
             else:
                 # Pre-norm (input_layernorm)
-                total_flops += (self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
+                total_flops += (self.rms_norm_core_dram(epsilon=LM_RMS_NORM_EPS, M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
                                   OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=la['ln1_gamma'],
                                   gpr_M_reg=self.gf_seq_len) or 0)
 
@@ -3109,7 +3124,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     template_seq_len=seq_len,
                 )
 
-                total_flops += (self.unified_attention_core(
+                total_flops += (self.unified_attention_core(softmax_epsilon=SOFTMAX_EPSILON,
                     batch=q_seq_len,
                     aligned_seq_len=aligned_seq_len,
                     head_dim=ahd,
@@ -3153,7 +3168,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     eng.eltwise_core_dram(M=ctx.rows, N=self.vector_length,
                         dram_a=r(self.LAYER0_INPUT_DRAM, vlb), dram_b=r(self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, vlb),
                         dram_out=r(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, vlb), mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m)
-                    acc[0] += eng.rms_norm_core_dram(M=ctx.rows, N=self.vector_length,
+                    acc[0] += eng.rms_norm_core_dram(epsilon=LM_RMS_NORM_EPS, M=ctx.rows, N=self.vector_length,
                         A_DRAM_ADDR=r(self.LAYER0_POST_ATTN_RESIDUAL_DRAM, vlb),
                         OUTPUT_DRAM_ADDR=r(self.LAYER0_PRE_MLP_NORM_DRAM, vlb),
                         GAMMA_DRAM_ADDR=la['ln2_gamma'], gpr_M_reg=m) or 0
@@ -3206,7 +3221,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
             )
 
             # post_attention_layernorm = pre-FFN norm
-            total_flops += (self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
+            total_flops += (self.rms_norm_core_dram(epsilon=LM_RMS_NORM_EPS, M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
                               OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=la['ln2_gamma'],
                               gpr_M_reg=self.gf_seq_len) or 0)
 
@@ -3744,7 +3759,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                 self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_INPUT_DRAM, element_size=self.vector_length)
 
             # Pre-norm — M=1 via gf_one
-            total_flops += (self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
+            total_flops += (self.rms_norm_core_dram(epsilon=LM_RMS_NORM_EPS, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
                           OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=la['ln1_gamma'],
                           gpr_M_reg=gf_one) or 0)
 
@@ -3860,7 +3875,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
                     self.accelerator_memory_to_sram(q_src, sram(0x30000), ahd)
                     self.sram_to_accelerator_memory(sram(0x30000), flash_q_addr, ahd)
 
-                total_flops += (self.unified_attention_core(
+                total_flops += (self.unified_attention_core(softmax_epsilon=SOFTMAX_EPSILON,
                     batch=qpkv,
                     aligned_seq_len=self.MAX_CONTEXT_SIZE,
                     head_dim=ahd,
@@ -3897,7 +3912,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
             self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, element_size=self.vector_length)
 
             # Qwen2.5-VL: post_attention_layernorm IS the pre-FFN norm
-            total_flops += (self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
+            total_flops += (self.rms_norm_core_dram(epsilon=LM_RMS_NORM_EPS, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
                           OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=la['ln2_gamma'],
                           gpr_M_reg=gf_one) or 0)
 
@@ -3990,7 +4005,7 @@ class Qwen25VL3B_UnifiedEngine(UnifiedEngine):
 
         # Final norm + LM head (only when running full model)
         if layer_size == self.LAYER_SIZE:
-            total_flops += (self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_OUTPUT_DRAM,
+            total_flops += (self.rms_norm_core_dram(epsilon=LM_RMS_NORM_EPS, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_OUTPUT_DRAM,
                 OUTPUT_DRAM_ADDR=self.OUTPUT_NORM_DRAM, GAMMA_DRAM_ADDR=self.final_norm_addr,
                 gpr_M_reg=gf_one) or 0)
             # LM head with on-FPGA repetition-penalty bias folded in as the matmul's C term
@@ -5024,7 +5039,7 @@ def main():
                 self.clear_inst_id()
                 self.start_capture()
                 _conn_flops = _FlopSum()   # accounting only: what the three ops return
-                _conn_flops += self.layer_norm_core_dram(M=N, N=Cin, A_DRAM_ADDR=IN, OUTPUT_DRAM_ADDR=LN,
+                _conn_flops += self.layer_norm_core_dram(epsilon=CONN_LAYER_NORM_EPS, M=N, N=Cin, A_DRAM_ADDR=IN, OUTPUT_DRAM_ADDR=LN,
                                           GAMMA_DRAM_ADDR=self.conn_ln_g, BETA_DRAM_ADDR=self.conn_ln_b)
                 _conn_flops += self.matmat_mul_core(M=N, K=Cin, N=self._conn_hidden,
                                      A_DRAM_ADDR=LN, B_DRAM_ADDR=self.conn_w0,
@@ -5074,7 +5089,7 @@ def main():
                 eng, r0, rows = ctx.unsafe_ue, ctx.row_offset, ctx.rows
                 ln = LN + r0 * Cin * 2
                 hid = HID + r0 * H * 2
-                flops.add(eng.layer_norm_core_dram(M=rows, N=Cin, A_DRAM_ADDR=IN + r0 * Cin * 2, OUTPUT_DRAM_ADDR=ln,
+                flops.add(eng.layer_norm_core_dram(epsilon=CONN_LAYER_NORM_EPS, M=rows, N=Cin, A_DRAM_ADDR=IN + r0 * Cin * 2, OUTPUT_DRAM_ADDR=ln,
                                                    GAMMA_DRAM_ADDR=self.conn_ln_g, BETA_DRAM_ADDR=self.conn_ln_b))
                 flops.add(eng.matmat_mul_core(M=rows, K=Cin, N=H, A_DRAM_ADDR=ln, B_DRAM_ADDR=self.conn_w0,
                                               OUTPUT_DRAM_ADDR=hid, C_DRAM_ADDR=self.conn_b0,
@@ -5974,7 +5989,7 @@ def moonvit_attention_split_hd(ue, batch, aligned_seq_len, qk_dim, v_dim,
     # 3. scores + softmax (contraction over qk_dim)
     _flops += ue.matmat_mul_core(
         M=batch, K=qk_dim, N=S, A_DRAM_ADDR=scaled_q, B_DRAM_ADDR=K_DRAM_ADDR,
-        OUTPUT_DRAM_ADDR=score, softmax_enable=True,
+        OUTPUT_DRAM_ADDR=score, softmax_enable=True, softmax_epsilon=SOFTMAX_EPSILON,
         C_DRAM_ADDR=BIAS_DRAM_ADDR, bias_mode="full_matrix",
         gpr_M_reg=batch_reg, gpr_K_reg=qk_reg, gpr_N_reg=seq_reg)
     # 4. context: N = v_dim, written at the caller's row pitch
@@ -6081,7 +6096,7 @@ def moonvit_compile_encoder(ue, cfg, grid_hw):
         h_out = ue.MV_IO_B if li % 2 == 0 else ue.MV_IO_A
 
         # --- norm0 (LayerNorm) ---
-        _mv_flops += ue.layer_norm_core_dram(M=N, N=VH, A_DRAM_ADDR=h_in, OUTPUT_DRAM_ADDR=ue.MV_NORM_OUT,
+        _mv_flops += ue.layer_norm_core_dram(epsilon=MV_LAYER_NORM_EPS, M=N, N=VH, A_DRAM_ADDR=h_in, OUTPUT_DRAM_ADDR=ue.MV_NORM_OUT,
                                 GAMMA_DRAM_ADDR=la['norm0_w'], BETA_DRAM_ADDR=la['norm0_b'])
 
         # --- q/k/v projections at the REAL N = VN*VD = 1152 (compact weights), written
@@ -6126,7 +6141,7 @@ def moonvit_compile_encoder(ue, cfg, grid_hw):
 
         # --- o proj (K = VN*72, unpadded weight) + residual + norm1 fused ---
         _mv_flops += _mm(N, VN_VD, VH, ue.MV_ATTN_RESULT, 'o', la, ue.MV_O_PROJ, bias=la['o_bias'])
-        _mv_flops += layer_norm_core_dram_post_add(ue, M=N, N=VH,
+        _mv_flops += layer_norm_core_dram_post_add(ue, epsilon=MV_LAYER_NORM_EPS, M=N, N=VH,
                                       A_DRAM_ADDR=h_in, B_DRAM_ADDR=ue.MV_O_PROJ,
                                       ADDOUTPUT_DRAM_ADDR=ue.MV_RESIDUAL,
                                       NORMOUTPUT_DRAM_ADDR=ue.MV_NORM_OUT,
@@ -6141,7 +6156,7 @@ def moonvit_compile_encoder(ue, cfg, grid_hw):
 
     # --- final layernorm ---
     final_vis = ue.MV_IO_A if depth % 2 == 0 else ue.MV_IO_B
-    _mv_flops += ue.layer_norm_core_dram(M=N, N=VH, A_DRAM_ADDR=final_vis, OUTPUT_DRAM_ADDR=ue.MV_POST_NORM,
+    _mv_flops += ue.layer_norm_core_dram(epsilon=MV_LAYER_NORM_EPS, M=N, N=VH, A_DRAM_ADDR=final_vis, OUTPUT_DRAM_ADDR=ue.MV_POST_NORM,
                             GAMMA_DRAM_ADDR=ue.mv_final_ln_w, BETA_DRAM_ADDR=ue.mv_final_ln_b)
 
     # --- 2x2 patch merge [gh,gw,VH] -> [N_merged, 4*VH] ---
@@ -6234,7 +6249,7 @@ def _moonvit_compile_encoder_mc(ue, cfg, grid_hw):
 
             def _qkv(ctx, eng, m, r0, rows, la=la, h_in=h_in):
                 f = _FlopSum()
-                f += eng.layer_norm_core_dram(M=rows, N=VH, A_DRAM_ADDR=h_in + r0 * hb,
+                f += eng.layer_norm_core_dram(epsilon=MV_LAYER_NORM_EPS, M=rows, N=VH, A_DRAM_ADDR=h_in + r0 * hb,
                                              OUTPUT_DRAM_ADDR=ue.MV_NORM_OUT + r0 * hb,
                                              GAMMA_DRAM_ADDR=la['norm0_w'], BETA_DRAM_ADDR=la['norm0_b'])
                 for proj, dst in (('q', ue.MV_Q), ('k', ue.MV_K)):
@@ -6282,7 +6297,7 @@ def _moonvit_compile_encoder_mc(ue, cfg, grid_hw):
                 f = _FlopSum()
                 f += _mm(eng, m, rows, VN_VD, VH, ue.MV_ATTN_RESULT + r0 * attb, 'o', la,
                         ue.MV_O_PROJ + r0 * hb, bias=la['o_bias'])
-                f += layer_norm_core_dram_post_add(eng, M=rows, N=VH,
+                f += layer_norm_core_dram_post_add(eng, epsilon=MV_LAYER_NORM_EPS, M=rows, N=VH,
                                                    A_DRAM_ADDR=h_in + r0 * hb, B_DRAM_ADDR=ue.MV_O_PROJ + r0 * hb,
                                                    ADDOUTPUT_DRAM_ADDR=ue.MV_RESIDUAL + r0 * hb,
                                                    NORMOUTPUT_DRAM_ADDR=ue.MV_NORM_OUT + r0 * hb,
@@ -6300,7 +6315,7 @@ def _moonvit_compile_encoder_mc(ue, cfg, grid_hw):
 
         def _final(ctx, eng, m, r0, rows):
             f = _FlopSum()
-            f += eng.layer_norm_core_dram(M=rows, N=VH, A_DRAM_ADDR=final_vis + r0 * hb,
+            f += eng.layer_norm_core_dram(epsilon=MV_LAYER_NORM_EPS, M=rows, N=VH, A_DRAM_ADDR=final_vis + r0 * hb,
                                           OUTPUT_DRAM_ADDR=ue.MV_POST_NORM + r0 * hb,
                                           GAMMA_DRAM_ADDR=ue.mv_final_ln_w, BETA_DRAM_ADDR=ue.mv_final_ln_b)
             return f
@@ -6450,7 +6465,7 @@ def moonvit_run_staged(ue, cfg, grid_hw, stop_after=None, check=True, timeout_s=
         L = f"L{li}"
 
         step(f"{L}.norm0",
-             lambda h_in=h_in, la=la: ue.layer_norm_core_dram(
+             lambda h_in=h_in, la=la: ue.layer_norm_core_dram(epsilon=MV_LAYER_NORM_EPS,
                  M=N, N=VH, A_DRAM_ADDR=h_in, OUTPUT_DRAM_ADDR=ue.MV_NORM_OUT,
                  GAMMA_DRAM_ADDR=la['norm0_w'], BETA_DRAM_ADDR=la['norm0_b']),
              ue.MV_NORM_OUT, (N, VH))
@@ -6513,7 +6528,7 @@ def moonvit_run_staged(ue, cfg, grid_hw, stop_after=None, check=True, timeout_s=
 
         step(f"{L}.norm1_postadd",
              lambda h_in=h_in, la=la: layer_norm_core_dram_post_add(
-                 ue, M=N, N=VH, A_DRAM_ADDR=h_in, B_DRAM_ADDR=ue.MV_O_PROJ,
+                 ue, epsilon=MV_LAYER_NORM_EPS, M=N, N=VH, A_DRAM_ADDR=h_in, B_DRAM_ADDR=ue.MV_O_PROJ,
                  ADDOUTPUT_DRAM_ADDR=ue.MV_RESIDUAL, NORMOUTPUT_DRAM_ADDR=ue.MV_NORM_OUT,
                  GAMMA_DRAM_ADDR=la['norm1_w'], BETA_DRAM_ADDR=la['norm1_b']),
              ue.MV_NORM_OUT, (N, VH))
@@ -6535,7 +6550,7 @@ def moonvit_run_staged(ue, cfg, grid_hw, stop_after=None, check=True, timeout_s=
 
     final_vis = ue.MV_IO_A if depth % 2 == 0 else ue.MV_IO_B
     step("final_norm",
-         lambda: ue.layer_norm_core_dram(
+         lambda: ue.layer_norm_core_dram(epsilon=MV_LAYER_NORM_EPS,
              M=N, N=VH, A_DRAM_ADDR=final_vis, OUTPUT_DRAM_ADDR=ue.MV_POST_NORM,
              GAMMA_DRAM_ADDR=ue.mv_final_ln_w, BETA_DRAM_ADDR=ue.mv_final_ln_b),
          ue.MV_POST_NORM, (N, VH))

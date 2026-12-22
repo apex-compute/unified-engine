@@ -141,7 +141,7 @@ nothing is recompiled.
 1. **`prepare_inference()` exactly once per engine, and vision runs *before* it.**
    A second prepare — or running the vision encoder *after* prepare — silently
    corrupts the LM decode (prints `!!!!…`) and is **not** recoverable by
-   `software_reset()`/`clear_dram()`.  The bin runs encoder→reset→prepare→decoder.
+   `software_reset()`.  The bin runs encoder→reset→prepare→decoder.
 
 2. **The LayerNorm zeros base is a shared, pre-seeded buffer (`VIS_ZEROS`).**
    Kernel primitives like `layer_norm_core_dram` need a constant `zeros` vector in

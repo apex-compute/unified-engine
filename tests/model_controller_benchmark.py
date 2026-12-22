@@ -116,8 +116,6 @@ def run_qwen(module, engines, prompt, max_tokens):
 
 
 def run_qwen_vl(module, engines, prompt, max_tokens):
-    # Match the model CLI's known initial DRAM state before weight uploads.
-    module.clean_dram()
     ue = module.Qwen25VL_UnifiedEngine(multi_core=engines)
     ue.lm_weight_init()
     ue.lm_tensor_init()
@@ -220,7 +218,6 @@ def run_gemma(module, engines, prompt, max_tokens):
 
 
 def run_e2b(module, engines, prompt, max_tokens):
-    module.poison_dram("zero", quiet=True)
     ue = module.Gemma4_UnifiedEngine(multi_core=engines, prefill_kernel="matmatmul")
     ue.set_prefill_seq(prompt)
     ue.max_new_tokens = max_tokens

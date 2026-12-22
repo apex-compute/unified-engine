@@ -41,6 +41,11 @@ FF = 2048
 MEL = 80
 MEL_PAD = 128
 LAYERS = 22
+# DiT LayerNorm eps: HF Qwen2_5_OmniAdaLayerNormZero (attn_norm), the ff_norm
+# nn.LayerNorm and AdaLayerNormZero_Final (norm_out) all hard-code eps=1e-6.
+DIT_LAYER_NORM_EPS = 1e-6
+# Softmax guard: 1 / (eps + sum(exp)), so a fully masked row gives 0, not NaN.
+SOFTMAX_EPSILON = 1e-10
 GATE_TILE_ROWS = 8               # rows per SRAM tile of the gated-residual chain
 ROUTER_SCRATCH_BYTES = 32 << 20  # conv2d_auto Winograd D/M-plane scratch per engine (--conv-router)
 
@@ -259,8 +264,11 @@ class DiTFpga:
     def _ln(self, ue, rows, src, dst, gamma, beta):
         # Statically unrolled LayerNorm: the dynamic (hardware-loop) path hung the board
         # at N=1024 in testing, so only the static path is used.
+        # gamma/beta are the AdaLN (1 + scale) / shift rows, so this is exactly HF's
+        # LayerNorm(elementwise_affine=False, eps) * (1 + scale) + shift.
         ue.layer_norm_core_dram(M=rows, N=HID, A_DRAM_ADDR=src, OUTPUT_DRAM_ADDR=dst,
-                                GAMMA_DRAM_ADDR=gamma, BETA_DRAM_ADDR=beta)
+                                GAMMA_DRAM_ADDR=gamma, BETA_DRAM_ADDR=beta,
+                                epsilon=DIT_LAYER_NORM_EPS)
 
     def _gate_tile(self, li: int, which: int) -> int:
         return self.GATES + ((li * 2 + which) * GATE_TILE_ROWS * HID) * 2
@@ -328,7 +336,8 @@ class DiTFpga:
                 BIAS_DRAM_ADDR=self.bias_addr[(lb, la, c)],
                 OUTPUT_DRAM_ADDR=self.AH + plane + q0 * HD * 2,
                 SCRATCH_DRAM_ADDR=self.priv[e]["scratch"],
-                IDENTITY_DRAM_ADDR=self.IDENT)
+                IDENTITY_DRAM_ADDR=self.IDENT,
+                softmax_epsilon=SOFTMAX_EPSILON)
 
     def _pre(self, ue, e: int, li: int) -> None:
         """LayerNorm1 + Q/K/V for this engine's rows of layer li."""

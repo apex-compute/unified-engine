@@ -955,6 +955,7 @@ def matmat_mul_two_cores_unified_test(
                 gpr_M_reg=m_reg,
                 gpr_K_reg=k_reg,
                 gpr_N_reg=n_reg,
+                softmax_epsilon=(0.0 if softmax_enable else None),
             )
             if is_master:
                 ue.generate_instruction_flag_set()
@@ -1150,6 +1151,7 @@ def matmat_mul_multi_cores_unified_test(
                 gpr_M_reg=m_reg,
                 gpr_K_reg=k_reg,
                 gpr_N_reg=n_reg,
+                softmax_epsilon=(0.0 if softmax_enable else None),
             )
             if not is_last:
                 ue.generate_instruction_flag_set()
@@ -1660,6 +1662,7 @@ def unified_attention_test(batch: int = 256, aligned_seq_len: int = 256, head_di
             gpr_out_addr=out_addr_reg,
             gpr_scale_reg=scale_reg,
             gpr_head_dim_reg=head_dim_reg,
+            softmax_epsilon=0.0,
         )
         ue.stop_capture()
         for reg in (head_dim_reg, scale_reg, out_addr_reg, bias_addr_reg, v_addr_reg, k_addr_reg, q_addr_reg, aligned_reg, batch_reg):
@@ -1858,6 +1861,7 @@ def matmat_mul_unified_test(
             debug_fmax=debug_fmax, ZERO_DRAM_ADDR=ZERO_DRAM_ADDR, FMAX_DRAM_ADDR=FMAX_DRAM_ADDR,
             gpr_M_reg=gpr_M_reg, gpr_K_reg=gpr_K_reg, gpr_N_reg=gpr_N_reg,
             gpr_a_addr=gpr_a_addr, gpr_b_addr=gpr_b_addr, gpr_out_addr=gpr_out_addr, gpr_c_addr=gpr_c_addr,
+            softmax_epsilon=(0.0 if softmax_enable else None),
         )
         ue.stop_capture()
         ue.generate_instruction_halt()
@@ -1996,6 +2000,7 @@ def matmat_mul_unified_test(
             gelu_enable=gelu_enable, silu_enable=silu_enable, sigmoid_enable=sigmoid_enable,
             clamp_enable=clamp_enable, log_enable=log_enable, clamp_min=clamp_min, clamp_max=clamp_max,
             debug_fmax=debug_fmax, ZERO_DRAM_ADDR=ZERO_DRAM_ADDR, FMAX_DRAM_ADDR=FMAX_DRAM_ADDR,
+            softmax_epsilon=(0.0 if softmax_enable else None),
         )
         ue.stop_capture()
         ue.generate_instruction_halt()
@@ -2349,7 +2354,7 @@ def rms_norm_unified_test(shapes=None, snr_threshold_db: float = 40.0):
         G = ue.allocate_tensor_dram(N * 2)
 
         ue.start_capture()
-        total_flops = ue.rms_norm_core_dram(M=M, N=N, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=O, GAMMA_DRAM_ADDR=G)
+        total_flops = ue.rms_norm_core_dram(M=M, N=N, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=O, GAMMA_DRAM_ADDR=G, epsilon=0.0)
         ue.stop_capture()
         ue.generate_instruction_halt()
         prog = ue.get_program_dram_addr()
@@ -2391,6 +2396,7 @@ def rms_norm_unified_test(shapes=None, snr_threshold_db: float = 40.0):
             M=64, N=padded_N, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=O, GAMMA_DRAM_ADDR=G,
             gpr_M_reg=m_reg, gpr_N_reg=n_reg, gpr_sqrt_n_reg=sqrt_reg,
             gpr_a_addr=a_reg, gpr_out_addr=out_reg, gpr_gamma_addr=g_reg,
+            epsilon=0.0,
         )
         total_flops = total_flops * M // 64
         ue.stop_capture()
@@ -2491,7 +2497,7 @@ def layer_norm_core_dram_unified_test(shapes=None, gamma_enable: bool = True, be
 
         ue.start_capture()
         total_flops = ue.layer_norm_core_dram(M=M, N=N, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=O,
-                                              GAMMA_DRAM_ADDR=G, BETA_DRAM_ADDR=B)
+                                              GAMMA_DRAM_ADDR=G, BETA_DRAM_ADDR=B, epsilon=0.0)
         ue.stop_capture()
         ue.generate_instruction_halt()
         prog = ue.get_program_dram_addr()
@@ -2541,6 +2547,7 @@ def layer_norm_core_dram_unified_test(shapes=None, gamma_enable: bool = True, be
             gpr_M_reg=m_reg, gpr_N_reg=n_reg, gpr_sqrt_n_reg=sqrt_reg,
             gpr_a_addr=a_reg, gpr_out_addr=out_reg, gpr_gamma_addr=g_reg, gpr_beta_addr=b_reg,
             gpr_invn_addr=invn_reg, gpr_mask_addr=mask_reg,
+            epsilon=0.0,
         )
         total_flops = total_flops * M // 64
         ue.stop_capture()
@@ -2685,7 +2692,7 @@ def layer_norm_epsilon_test(shapes=None, epsilons=(1e-5, 1e-6), snr_threshold_db
         def _ln_no_eps(ue):
             ue.accelerator_memory_to_bias_sram(BIAS, 32)
             ue.layer_norm_core_dram(M=M, N=N, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=O,
-                                    GAMMA_DRAM_ADDR=G, BETA_DRAM_ADDR=B)
+                                    GAMMA_DRAM_ADDR=G, BETA_DRAM_ADDR=B, epsilon=0.0)
         _ln_no_eps.ue = ue
         full[fill] = _run(_ln_no_eps, [(A, x), (G, gamma), (B, beta), (BIAS, _bias_fill(fill))],
                           O, (M, N))
@@ -2741,10 +2748,9 @@ def layer_norm_epsilon_test(shapes=None, epsilons=(1e-5, 1e-6), snr_threshold_db
                 mask = torch.zeros(padded_N, dtype=torch.bfloat16); mask[:N] = 1.0
                 inputs.append((MASK, mask))
                 kw["MASK_DRAM_ADDR"] = MASK
-        if eps is not None:
-            kw["epsilon"] = eps
-            if padded_N != N:
-                kw["epsilon_n"] = N
+        kw["epsilon"] = 0.0 if eps is None else eps
+        if eps is not None and padded_N != N:
+            kw["epsilon_n"] = N
 
         def _build(ue):
             sqrt_reg = None
@@ -2821,11 +2827,11 @@ def layer_norm_epsilon_test(shapes=None, epsilons=(1e-5, 1e-6), snr_threshold_db
                 ue.rms_norm_core_dram_epsilon(M, padded_N, A, O, G, eps)
             elif path == "rms_legacy":
                 ue.rms_norm_core_dram(M=M, N=padded_N, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=O,
-                                      GAMMA_DRAM_ADDR=G, epsilon=eps)
+                                      GAMMA_DRAM_ADDR=G, epsilon=0.0 if eps is None else eps)
             else:
                 sqrt_reg = ue.alloc_isa_reg()
                 ue.generate_instruction_add_set(sqrt_reg, ue.float_to_bf19(float(N ** 0.5)))
-                kw = {"epsilon": eps}
+                kw = {"epsilon": 0.0 if eps is None else eps}
                 if eps is not None and padded_N != N:
                     kw["epsilon_n"] = N
                 ue.rms_norm_core_dram(M=M, N=padded_N, A_DRAM_ADDR=A, OUTPUT_DRAM_ADDR=O,
@@ -6349,7 +6355,8 @@ def vae_attention_block_pytorch_test(name: str, *, c: int, in_h: int, in_w: int,
 
     ue = UnifiedEngine(conv_geometry_mode=CONV_GEOMETRY_QUEUE_CONFIG)
     hw = ue.run_vae_attention_block(x, gamma=gamma, beta=beta,
-                                    num_groups=num_groups, scale_mag=scale_mag, **wts)
+                                    num_groups=num_groups, scale_mag=scale_mag,
+                                    softmax_epsilon=0.0, **wts)
 
     snr = calculate_snr(ref.to(torch.float32), hw.to(torch.float32))
     branch_snr = calculate_snr(ref.to(torch.float32) - x.float(),
@@ -12551,7 +12558,7 @@ def activation_core_test(shapes=None, snr_threshold_db: float = 40.0):
         total_flops = ue.activation_core(
             M=M, N=N, A_DRAM_ADDR=a_dram, OUTPUT_DRAM_ADDR=out_dram,
             IDENTITY_DRAM_ADDR=ident_dram, activation=activation,
-            clamp_min=lo, clamp_max=hi, gpr_M_reg=m_reg)
+            clamp_min=lo, clamp_max=hi, gpr_M_reg=m_reg, softmax_epsilon=(0.0 if activation == "softmax" else None))
         ue.stop_capture()
         ue.generate_instruction_halt()
         prog = ue.get_program_dram_addr()

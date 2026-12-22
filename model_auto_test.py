@@ -17,122 +17,13 @@ import shlex
 import subprocess
 import sys
 import time
-import zlib
 from datetime import datetime
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# ---------------------------------------------------------------------------
-# DRAM Prewriting Tests
-# ---------------------------------------------------------------------------
-# When enabled, the harness DMA-writes test data across the FULL DRAM capacity
-# reported by HW_INFO (4 GiB on the U50 build, 8 GiB on the U55 build, etc.)
-# right before launching each model, so the model (loaded from its bin) starts
-# on poisoned DRAM. A PASS then proves model setup writes every byte it reads.
-# Off by default: the harness launches each model as it stands, so the times it
-# reports are the model's own. Set RANDOMIZE_DRAM=1 in the env to poison first.
-RANDOMIZE_DRAM   = os.environ.get("RANDOMIZE_DRAM", "0") == "1"
-RANDOM_DRAM_SEED = int(os.environ.get("RANDOM_DRAM_SEED", "0"))
 DMA_DEV          = os.environ.get("DMA_DEV", "xdma0")
 RUN_FROM_BIN     = False   # --run-from-bin: every model replays its program image on disk
 
-
-def randomize_dram(seed: int = 0, dev: str = "xdma0",
-                   chunk_bytes: int = 64 * 1024 * 1024,
-                   total_bytes: int | None = None) -> bool:
-    """DMA-write random bf16 values across all HW-reported DRAM, then release the
-    device, so the model launched next starts on poisoned DRAM.
-
-    By default the byte count comes from HW_INFO. This matters on the 8 GiB U55
-    layout: limiting poison to the historical low 4 GiB leaves the model map in
-    the upper half carrying stale state. ``total_bytes`` remains injectable for
-    focused tests.
-
-    Uses random bf16 values in [-8, 8] (same method as randomize_dram.py), NOT an
-    all-0xFF fill — 0xFF bytes decode to bf16 NaN, which corrupts any DRAM region
-    a model's cache-load path doesn't fully rewrite (masking real bugs instead of
-    just exercising the rewrite-every-byte guarantee).
-
-    Returns True on success. On any failure it returns False; the caller must not
-    run the model because that would not exercise the required poisoned-DRAM state.
-    """
-    try:
-        if chunk_bytes <= 0:
-            raise ValueError("chunk_bytes must be positive")
-        import torch
-        import user_dma_core
-        user_dma_core.set_dma_device(dev)
-        if total_bytes is None:
-            # UnifiedEngine only reads HW_INFO automatically when the process has
-            # not configured a clock yet. Read it explicitly here so a long-lived
-            # harness and a freshly selected --dev always agree on DRAM capacity.
-            user_dma_core.configure_clock_from_hardware()
-            dram_gib = user_dma_core.AVAILABLE_DRAM_SIZE_GB
-            if not dram_gib:
-                raise RuntimeError("HW_INFO did not report a usable DRAM size")
-            total_bytes = int(dram_gib) * 1024 ** 3
-        if total_bytes <= 0:
-            raise ValueError("total_bytes must be positive")
-        ue = user_dma_core.UnifiedEngine()           # bare engine: opens device, self-tests
-        gen = torch.Generator().manual_seed(seed)
-        bpe = 2
-        offset = 0
-        while offset < total_bytes:
-            n = min(chunk_bytes, total_bytes - offset)
-            take = n // bpe
-            data = torch.empty(take, dtype=torch.bfloat16).uniform_(-8.0, 8.0, generator=gen)
-            wrote = ue.dma_write(user_dma_core.DMA_DEVICE_H2C, offset, data, take * bpe)
-            if wrote != take * bpe:
-                raise RuntimeError(
-                    f"dma_write wrote {wrote} of {take * bpe} bytes at offset {offset:#x}"
-                )
-            offset += take * bpe
-        print(f"[randomize_dram] wrote {total_bytes / 1024**3:.2f} GiB of random bf16 poison data to "
-              f"DRAM [0x00000000..0x{total_bytes - 1:X}]", flush=True)
-        del ue                                       # release (dma ops already open/close per call)
-        return True
-    except Exception as e:
-        print(f"[randomize_dram] ERROR: could not poison DRAM ({e}); "
-              f"model will not run.", flush=True)
-        return False
-
-
-def zero_dram(dev: str = "xdma0",
-              chunk_bytes: int = 64 * 1024 * 1024) -> bool:
-    """Zero the FPGA model-working DRAM range before a clean-state-only test."""
-    try:
-        import user_dma_core
-        user_dma_core.set_dma_device(dev)
-        # The whole HW-reported DRAM, like randomize_dram(): an 8 GiB board keeps
-        # model state above the historical 4 GiB range too.
-        user_dma_core.configure_clock_from_hardware()
-        dram_gib = user_dma_core.AVAILABLE_DRAM_SIZE_GB
-        ue = user_dma_core.UnifiedEngine()
-        start = 0 if dram_gib else user_dma_core.DRAM_START_ADDR
-        total_bytes = int(dram_gib) * 1024 ** 3 if dram_gib else 0x100000000 - start
-        zeros = b"\x00" * chunk_bytes
-        offset = 0
-        while offset < total_bytes:
-            n = min(chunk_bytes, total_bytes - offset)
-            wrote = ue.dma_write(
-                user_dma_core.DMA_DEVICE_H2C, start + offset, zeros[:n], n
-            )
-            if wrote != n:
-                raise RuntimeError(
-                    f"dma_write wrote {wrote} of {n} bytes at offset {start + offset:#x}"
-                )
-            offset += n
-        print(
-            f"[zero_dram] wrote {total_bytes / 1024**3:.2f} GiB of zeros to "
-            f"DRAM [{start:#010x}..{start + total_bytes - 1:#011x}]",
-            flush=True,
-        )
-        del ue
-        return True
-    except Exception as e:
-        print(f"[zero_dram] ERROR: could not zero DRAM ({e}); model will not run.",
-              flush=True)
-        return False
 
 
 # ---------------------------------------------------------------------------
@@ -727,13 +618,9 @@ TESTS = [
     # --engines 1 by default; the harness gives it every engine the board has.
     # pi05 reads DRAM it never writes: its --run-from-bin replay at 8 engines on U50
     # (2026-11-22, 6cc619f) ran right after moonshine and returned an all-NaN action
-    # chunk from the leftovers. Until its setup is fixed the harness zeroes DRAM
-    # before it, and says so loudly.
-    {"name": "pi05", "script": "models/pi05/pi05_test.py", "pass_check": _check_pi05,
-     "clear_dram_zero": True,
-     "warning": "pi05 INITIALIZATION IS INCOMPLETE: it reads DRAM it never writes. "
-                "The harness zero-fills DRAM before it; without that its --run-from-bin "
-                "replay fails on NaN leftovers."},
+    # chunk from the leftovers. The harness zeroed DRAM before it until the norm and
+    # softmax epsilon (LALU param_a, #354) landed; it now runs on whatever is there.
+    {"name": "pi05", "script": "models/pi05/pi05_test.py", "pass_check": _check_pi05},
 
     # The deprecated gemma3_test_IF8.py is deliberately excluded: IF8 is
     # currently not working.
@@ -786,29 +673,20 @@ TESTS = [
     {"name": "qwen2.5_omni_7b_audio", "script": "models/qwen2.5_omni_7b/qwen2.5_omni_7b_test.py", "prompt": "Transcribe the speech exactly.", "pass_check": _check_qwen_omni_audio, "extra_args": ["--audio", "test_samples/apex.wav", "--multi-core", "8"], "mode": "Audio/Thinker (8 engines)", "audio": "test_samples/apex.wav", "no_device": True, "minimum_engines": 8, "required_dram_gib": 8, "self_resets": True},
     {"name": "qwen2.5_omni_7b_joint", "script": "models/qwen2.5_omni_7b/qwen2.5_omni_7b_test.py", "pass_check": _check_qwen_omni_joint, "extra_args": ["--image", "--audio", "test_samples/apex.wav", "--multi-core", "8"], "mode": "Image+audio/Thinker (8 engines)", "image": "test_samples/yosemite.jpg", "audio": "test_samples/apex.wav", "prompt_desc": "First transcribe the audio. Then briefly describe the image. (default)", "no_device": True, "minimum_engines": 8, "required_dram_gib": 8, "self_resets": True},
 
-    # SmolVLM2 has a read-before-write defect and depends on clean, zero-filled
-    # DRAM. Rather than special-casing it in the harness, SmolVLM2 is poisoned
-    # before its run like every other model; smolvlm2_test.py zeroes DRAM itself
-    # at startup (ue.zero_dram()) before loading weights. Remove that self-zero
-    # once the read-before-write gap is fixed.
-    {"name": "smolvlm2", "script": "models/smolvlm2/smolvlm2_test.py", "pass_check": _check_smolvlm2, "mode": "VLM", "image": "test_samples/vette.jpg", "prompt_desc": "Describe this image. (default)",
-     "warning": "smolvlm2 INITIALIZATION IS INCOMPLETE: it reads DRAM it never writes. "
-                "Its own script zero-fills DRAM (ue.zero_dram()) before loading weights; "
-                "without that it fails on NaN leftovers."},
+    # SmolVLM2 zeroed DRAM itself at startup until the norm and softmax epsilon
+    # (#354); it now runs on whatever the previous model left, like every model.
+    {"name": "smolvlm2", "script": "models/smolvlm2/smolvlm2_test.py", "pass_check": _check_smolvlm2, "mode": "VLM", "image": "test_samples/vette.jpg", "prompt_desc": "Describe this image. (default)"},
     # TODO: SMOLVLM2 LM PATH IS BUGGY — restore the smolvlm2_lm auto-test only after it is fixed.
 
     # Vision / detection models: no --prompt; emit detections / class labels parsed
     # from stdout.
     # locateanything_3b reads DRAM it never writes: on the NaN the preceding model left
     # behind it decoded only '!' and found no boxes (2026-11-21 single-engine pass at
-    # 132af58); on zeroed DRAM it passes. Until its setup is fixed the harness zeroes
-    # DRAM before it, and says so loudly.
+    # 132af58); on zeroed DRAM it passes. The harness zeroed DRAM before it until the
+    # norm and softmax epsilon (LALU param_a, #354) landed; it now runs as is.
     # Runs at the board's engine count (--engines); above one engine it writes no
     # program image (worker programs are not in programs.bin).
-    {"name": "locateanything_3b", "script": "models/locateanything_3b/locateanything_3b_test.py",            "program_image_max_engines": 1, "pass_check": _check_locateanything,
-     "clear_dram_zero": True,
-     "warning": "locateanything_3b INITIALIZATION IS INCOMPLETE: it reads DRAM it never writes. "
-                "The harness zero-fills DRAM before it; without that it fails on NaN leftovers."},
+    {"name": "locateanything_3b", "script": "models/locateanything_3b/locateanything_3b_test.py",            "program_image_max_engines": 1, "pass_check": _check_locateanything},
     {"name": "mobilenetv2_224",   "script": "models/mobilenetv2/mobilenetv2_224_test.py",                    "program_image_max_engines": 1, "pass_check": _check_mbv2_224},
     {"name": "mobilenetv2_ssd",   "script": "models/mobilenetv2/mobilenetv2_ssd_fpnlite_640_test.py",        "program_image_max_engines": 1, "pass_check": _check_mbv2_ssd},
 
@@ -816,13 +694,10 @@ TESTS = [
     # segmentation).
     # parakeet reads DRAM it never writes: on NaN left behind (all-0xFF fill, or the
     # data mobilesam leaves) it decodes 640 garbage tokens; on zeros, random bf16 or its
-    # own previous run it is fine. Until its setup is fixed the harness zeroes DRAM
-    # before it, and says so loudly.
+    # own previous run it is fine. The harness zeroed DRAM before it until the norm and
+    # softmax epsilon (LALU param_a, #354) landed; it now runs as is.
     # Runs at the run's engine count (--engines): stem + encoder sharded, TDT decoder on engine 0.
-    {"name": "parakeet",  "script": "models/parakeet/parakeet_test.py",        "pass_check": _check_parakeet,
-     "clear_dram_zero": True,
-     "warning": "parakeet INITIALIZATION IS INCOMPLETE: it reads DRAM it never writes. "
-                "The harness zero-fills DRAM before it; without that it fails on NaN leftovers."},
+    {"name": "parakeet",  "script": "models/parakeet/parakeet_test.py",        "pass_check": _check_parakeet},
     # moonshine (ASR, 61M enc-dec on raw PCM): transcribes test_samples/apex.wav and
     # compares HW tokens against its CPU reference. Pass 1 compiles (~85 s) and freezes
     # moonshine_bin/{params,programs}.bin; pass 2 replays the image automatically when
@@ -897,16 +772,14 @@ TESTS = [
 
 def reset_device(dev: str = "xdma0") -> None:
     """Initialize the FPGA once before the suite: instantiate the engine and
-    software-reset it. (Optional zero-fill DRAM with 0x00 is left commented —
-    0xff would be NaN in bf16; 0x00 is a safe 0.0 — enable if cross-model
-    contamination resurfaces.) Runs in this orchestrator process, not during a
-    model's own device access.
+    software-reset it. DRAM is not cleared: every model runs on whatever the
+    previous one left. Runs in this orchestrator process, not during a model's
+    own device access.
     """
     try:
         import user_dma_core
         ue = user_dma_core.UnifiedEngine(device_name=dev)
         ue.software_reset()
-        # ue.clear_dram(fill_byte=0x00)
     except Exception as e:
         print(f"[reset_device] WARNING: reset failed: {e}", flush=True)
 
@@ -1233,38 +1106,6 @@ def run_test(test: dict, verbose: bool = False,
         result = _parse_output(test, "", 1, 0.0)
         result["pass_reason"] = f"model script not found: {rel_script}"
         return result
-
-    # Per-test escape hatch: a test may set clear_dram_zero to start from zero
-    # (for a model with a known read-before-write defect that cannot self-zero).
-    # pi05, parakeet and locateanything_3b use it; SmolVLM2 zeroes DRAM inside its own script.
-    if test.get("clear_dram_zero"):
-        print(f"[zero_dram] {test['name']} requested clean DRAM; "
-              "zeroing before run ...", flush=True)
-        clear_start = time.perf_counter()
-        cleared = zero_dram(dev=DMA_DEV)
-        clear_elapsed = time.perf_counter() - clear_start
-        print(f"{'-'*60}\n", flush=True)
-        if not cleared:
-            result = _parse_output(test, "", 1, clear_elapsed)
-            result["pass_reason"] = "DRAM zero-fill failed; model was not run"
-            return result
-    # Normal models start from random data across the full HW-reported DRAM, so
-    # setup must rewrite every byte it reads. On U55 this includes the upper
-    # 4 GiB used by 8 GiB model layouts.
-    elif RANDOMIZE_DRAM:
-        model_seed = (
-            RANDOM_DRAM_SEED + zlib.crc32(test["name"].encode("utf-8"))
-        ) & 0xFFFFFFFF
-        print(f"[randomize_dram] poisoning full HW-reported DRAM "
-              f"(seed={model_seed}) before {test['name']} ...", flush=True)
-        poison_start = time.perf_counter()
-        poisoned = randomize_dram(seed=model_seed, dev=DMA_DEV)
-        poison_elapsed = time.perf_counter() - poison_start
-        print(f"{'-'*60}\n", flush=True)
-        if not poisoned:
-            result = _parse_output(test, "", 1, poison_elapsed)
-            result["pass_reason"] = "DRAM poisoning failed; model was not run"
-            return result
 
     _bins_before = _bin_snapshot(script)
     t_start = time.perf_counter()
@@ -1685,8 +1526,6 @@ def collect_run_info(args, dev: str) -> dict:
     pinned = os.environ.get("UE_CI_ENGINES")
     info["engines_arg"] = args.engines
     info["engines_pinned"] = int(pinned) if pinned and pinned.isdigit() else None
-    info["dram_fill"] = ("random bf16 before each model (RANDOMIZE_DRAM=1)" if RANDOMIZE_DRAM
-                         else "none; entries with clear_dram_zero are zeroed first")
     info["conv_ports"] = os.environ.get("UE_RUN_CONV_MODELS") == "1"
     info["order"] = (f"shuffled, seed {args.shuffle_seed}" if args.shuffle_seed is not None
                      else "registry" + (f", --first {' '.join(args.first)}" if args.first else ""))
@@ -1738,7 +1577,6 @@ def _header_lines(info: dict) -> list:
         f"  engines     : --engines {info['engines_arg']}"
         + (f" -> {used} engine(s)" if used else "")
         + (" (pinned)" if info.get("engines_pinned") else " (board's HW_INFO count)"),
-        f"  DRAM fill   : {info['dram_fill']}",
         f"  conv ports  : {'run (UE_RUN_CONV_MODELS=1)' if info['conv_ports'] else 'default-off (see user_hw_test.py)'}",
         f"  order       : {info['order']}",
         f"  programs    : {info['programs']}",

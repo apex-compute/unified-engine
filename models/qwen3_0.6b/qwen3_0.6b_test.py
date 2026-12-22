@@ -618,6 +618,10 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
 
         fi = self._cfg["file_info"]
         model = self._cfg["model"]
+        # HF config.json rms_norm_eps (1e-6 for Qwen3), added as N * eps on the LALU RSQRT step;
+        # softmax adds a small guard epsilon to sum(exp) (1 / (eps + sum)).
+        self.rms_norm_eps = float(model.get("rms_norm_eps", 1e-6))
+        self.softmax_epsilon = 1e-10
         paths = self._cfg["paths"]
 
         self.vector_length = fi["hidden_size"]           # 1024
@@ -1355,7 +1359,7 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
                                 else self.LAYER0_OUTPUT_DRAM)
 
             # Pre-norm (input_layernorm) — M=seq_len rows at runtime via gpr_seq_len
-            total_flops += (self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=layer_input_addr,
+            total_flops += (self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=seq_len, N=self.vector_length, A_DRAM_ADDR=layer_input_addr,
                               OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off,
                               gpr_M_reg=self.gpr_seq_len) or 0)
             _checkpoint(f"L{layer_idx}_pre_norm")
@@ -1375,11 +1379,11 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
             # QK RMSNorm per head — M = seq_len * nkvh and M = seq_len * nkvh * qpkv.
             # Compute M for each into TMP_REG via reg_mul_imm(gpr_seq_len, multiplier).
             self.generate_instruction_reg_mul_imm(self.TMP_REG, self.gpr_seq_len, nkvh)
-            total_flops += (self.rms_norm_core_dram(M=seq_len * nkvh, N=ahd, A_DRAM_ADDR=self.LAYER0_K_DRAM,
+            total_flops += (self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=seq_len * nkvh, N=ahd, A_DRAM_ADDR=self.LAYER0_K_DRAM,
                               OUTPUT_DRAM_ADDR=self.LAYER0_K_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_NORM_GAMMA + layer_off,
                               gpr_M_reg=self.TMP_REG) or 0)
             self.generate_instruction_reg_mul_imm(self.TMP_REG, self.gpr_seq_len, nkvh * qpkv)
-            total_flops += (self.rms_norm_core_dram(M=seq_len * nkvh * qpkv, N=ahd, A_DRAM_ADDR=self.LAYER0_Q_DRAM,
+            total_flops += (self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=seq_len * nkvh * qpkv, N=ahd, A_DRAM_ADDR=self.LAYER0_Q_DRAM,
                               OUTPUT_DRAM_ADDR=self.LAYER0_Q_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_NORM_GAMMA + layer_off,
                               gpr_M_reg=self.TMP_REG) or 0)
 
@@ -1468,7 +1472,7 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
                     template_seq_len=seq_len,
                 )
 
-                total_flops += (self.unified_attention_core(
+                total_flops += (self.unified_attention_core(softmax_epsilon=self.softmax_epsilon,
                     batch=q_seq_len,
                     aligned_seq_len=aligned_seq_len,
                     head_dim=ahd,
@@ -1518,7 +1522,7 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
             _checkpoint(f"L{layer_idx}_o_proj_residual")
 
             # Qwen3: post_attention_layernorm IS the pre-FFN norm
-            total_flops += (self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
+            total_flops += (self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
                               OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off,
                               gpr_M_reg=self.gpr_seq_len) or 0)
             _checkpoint(f"L{layer_idx}_pre_ffn_norm")
@@ -1712,7 +1716,7 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
                                 else self.LAYER0_OUTPUT_DRAM)
 
             # Pre-norm — M=1 via gpr_one
-            total_flops += (self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=layer_input_addr,
+            total_flops += (self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=layer_input_addr,
                           OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off,
                           gpr_M_reg=gpr_one) or 0)
             _checkpoint(f"L{layer_idx}_pre_norm")
@@ -1734,9 +1738,9 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
 
             # QK RMSNorm: M is a compile-time constant (nkvh for K, nkvh*qpkv for Q).
             # Pass static M; no gpr_M_reg needed.
-            total_flops += (self.rms_norm_core_dram(M=nkvh, N=ahd, A_DRAM_ADDR=self.LAYER0_K_DRAM,
+            total_flops += (self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=nkvh, N=ahd, A_DRAM_ADDR=self.LAYER0_K_DRAM,
                           OUTPUT_DRAM_ADDR=self.LAYER0_K_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_NORM_GAMMA + layer_off) or 0)
-            total_flops += (self.rms_norm_core_dram(M=nkvh * qpkv, N=ahd, A_DRAM_ADDR=self.LAYER0_Q_DRAM,
+            total_flops += (self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=nkvh * qpkv, N=ahd, A_DRAM_ADDR=self.LAYER0_Q_DRAM,
                           OUTPUT_DRAM_ADDR=self.LAYER0_Q_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_NORM_GAMMA + layer_off) or 0)
 
             # Every head uses the same position's RoPE row. Load it once and keep
@@ -1790,7 +1794,7 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
                 # pre-scaled above, so attention reads them in place.
                 q_src = self.LAYER0_Q_NORM_DRAM + kv_h * qpkv * ahd * bpe
 
-                total_flops += (self.unified_attention_core(
+                total_flops += (self.unified_attention_core(softmax_epsilon=self.softmax_epsilon,
                     batch=qpkv,
                     aligned_seq_len=decoder_aligned_seq_len,
                     head_dim=ahd,
@@ -1821,7 +1825,7 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
             _checkpoint(f"L{layer_idx}_o_proj_residual")
 
             # Qwen3: post_attention_layernorm IS the pre-FFN norm
-            total_flops += (self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
+            total_flops += (self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
                           OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off,
                           gpr_M_reg=gpr_one) or 0)
             _checkpoint(f"L{layer_idx}_pre_ffn_norm")
@@ -1857,7 +1861,7 @@ class Qwen3_0_6b_UnifiedEngine(UnifiedEngine):
             _checkpoint(f"L{layer_idx}_mlp_down_residual")
 
         if layer_size == self.LAYER_SIZE:
-            total_flops += (self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_OUTPUT_DRAM,
+            total_flops += (self.rms_norm_core_dram(epsilon=self.rms_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_OUTPUT_DRAM,
                 OUTPUT_DRAM_ADDR=self.OUTPUT_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_OUTPUT_NORM_GAMMA,
                 gpr_M_reg=gpr_one) or 0)
             # LM head with the on-FPGA repetition-penalty bias folded in: the matmul adds

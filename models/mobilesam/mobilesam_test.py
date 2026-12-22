@@ -964,7 +964,7 @@ def cross_attn_flash_single_head(ue: UnifiedEngine, head_dim: int,
             ue.eltwise_add_core(scores_sram, 0x80000, scores_sram, N)
         ue.start_queue_for_bf16_softmax_operation(
             fmax_context_addr=0, vector_sram_start_addr=scores_sram,
-            output_sram_wb_addr=scores_sram, N=N)
+            output_sram_wb_addr=scores_sram, N=N, epsilon=SOFTMAX_EPS)
         # P@V tile: load (v_take, N) of V^T into URAM_B. v_take*N must fit
         # URAM_NEAR_FULL_ELEMENTS. For kv_len=4096, head_dim=64 the whole
         # 64*4096=262144 overruns URAM (262080) into the scores region — tile
@@ -1050,7 +1050,7 @@ def cross_attn_flash_single_head_pbi(ue: UnifiedEngine, head_dim: int,
         ue.eltwise_add_core(scores_sram, 0x80000, scores_sram, N)
     ue.start_queue_for_bf16_softmax_operation(
         fmax_context_addr=0, vector_sram_start_addr=scores_sram,
-        output_sram_wb_addr=scores_sram, N=N)
+        output_sram_wb_addr=scores_sram, N=N, epsilon=SOFTMAX_EPS)
     # V^T [fixed] -> URAM_B 0x80000 ; out = P @ V
     ue.accelerator_memory_to_sram(V_T_DRAM_ADDR, 0x80000, head_dim * N)
     ue.start_queue_for_bf16_matvec_operation(
@@ -1221,7 +1221,7 @@ def conv2d_3x3_stride2_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM
 
 BIN_DIR = os.path.join(SCRIPT_DIR, "mobilesam_bin")
 WEIGHTS = os.path.join(BIN_DIR, "mobile_sam.pt")
-MOBILESAM_ARTIFACT_VERSION = 2  # dynamic LayerNorm row-count + persistent operands
+MOBILESAM_ARTIFACT_VERSION = 3  # 3: LayerNorm/softmax epsilon; 2: dynamic LayerNorm row-count + persistent operands
 
 # ---------------------------------------------------------------------------
 # Architecture constants
@@ -1239,6 +1239,14 @@ GA          = IMG_H * IMG_W  # 4096 image tokens
 NT          = 7            # 1 iou + 4 mask + 2 sparse (point + not-a-point pad)
 NT_PAD      = 64           # token seq padded to multiple of UE_VECTOR_SIZE
 BPE         = 2            # bytes per bf16 element
+
+# Norm epsilons, from the official mobile_sam source the CPU oracles run
+# (mobile_sam/modeling/{tiny_vit_sam,transformer,common}.py):
+#   TinyViT attn.norm / mlp.norm and TwoWayTransformer norm1..4 / norm_final_attn:
+#   nn.LayerNorm -> torch default eps 1e-5; neck and output_upscaling LayerNorm2d: eps=1e-6.
+LN_EPS      = 1e-5
+LN2D_EPS    = 1e-6
+SOFTMAX_EPS = 1e-10         # 1/(eps + sum exp) on the LALU softmax
 
 # Scale corrections: hw attention uses 1/sqrt(DEC_HD_PAD=64), but true scale is
 # 1/sqrt(DEC_SA_HD=32) and 1/sqrt(DEC_CA_HD=16) respectively.
@@ -1877,6 +1885,7 @@ class MobileSAM_UE(UnifiedEngine):
             IDENTITY_TRANSPOSE_DRAM_ADDR=self.IDENTITY_DRAM,
             BIAS_DRAM_ADDR=self.DEC_SA_BIAS,
             _silent=True,
+            softmax_epsilon=SOFTMAX_EPS,
         )
 
         # Merge (heads, NT_PAD, hd_pad) → (NT_PAD, 256) via permute + unpad matmul
@@ -2095,6 +2104,7 @@ class MobileSAM_UE(UnifiedEngine):
                 OUTPUT_DRAM_ADDR=self.TOKENS_DRAM,
                 GAMMA_DRAM_ADDR=lw['norm1_w'],
                 BETA_DRAM_ADDR=lw['norm1_b'],
+                epsilon=LN_EPS,
             )
 
             # ---- Cross-attn token→image ----
@@ -2128,6 +2138,7 @@ class MobileSAM_UE(UnifiedEngine):
                 OUTPUT_DRAM_ADDR=self.TOKENS_DRAM,
                 GAMMA_DRAM_ADDR=lw['norm2_w'],
                 BETA_DRAM_ADDR=lw['norm2_b'],
+                epsilon=LN_EPS,
             )
 
             # ---- MLP on tokens (relu) ----
@@ -2159,6 +2170,7 @@ class MobileSAM_UE(UnifiedEngine):
                 OUTPUT_DRAM_ADDR=self.TOKENS_DRAM,
                 GAMMA_DRAM_ADDR=lw['norm3_w'],
                 BETA_DRAM_ADDR=lw['norm3_b'],
+                epsilon=LN_EPS,
             )
 
             # ---- Cross-attn image→token ----
@@ -2188,6 +2200,7 @@ class MobileSAM_UE(UnifiedEngine):
                 OUTPUT_DRAM_ADDR=self.SRC_DRAM,
                 GAMMA_DRAM_ADDR=lw['norm4_w'],
                 BETA_DRAM_ADDR=lw['norm4_b'],
+                epsilon=LN_EPS,
             )
 
         # === Final cross-attn (token→image) + norm_final_attn ===
@@ -2221,6 +2234,7 @@ class MobileSAM_UE(UnifiedEngine):
             OUTPUT_DRAM_ADDR=self.TOKENS_DRAM,
             GAMMA_DRAM_ADDR=self.dec_final_norm['w'],
             BETA_DRAM_ADDR=self.dec_final_norm['b'],
+            epsilon=LN_EPS,
         )
         # TOKENS_DRAM[0]   = hs (iou token)
         # TOKENS_DRAM[1:5] = mask tokens
@@ -2246,6 +2260,7 @@ class MobileSAM_UE(UnifiedEngine):
             OUTPUT_DRAM_ADDR=self.UP_LN_OUT,
             GAMMA_DRAM_ADDR=self.DEC_UP_LN_W,
             BETA_DRAM_ADDR=self.DEC_UP_LN_B,
+            epsilon=LN2D_EPS,
         )
 
         # GELU in-place on UP_LN_OUT (128*128, 64) via identity matmul with gelu_enable
@@ -3313,7 +3328,11 @@ class MobileSAM_UE(UnifiedEngine):
             ue.layer_norm_core_dram(M=n, N=C, A_DRAM_ADDR=src + p0 * C * _BPE,
                 OUTPUT_DRAM_ADDR=dst + p0 * C * _BPE, GAMMA_DRAM_ADDR=g, BETA_DRAM_ADDR=b,
                 gpr_M_reg=_reg, ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[C],
-                INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[C])
+                INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[C],
+                # epsilon_n = real channel count: S2 runs 160 real channels in 192-wide rows
+                # with gamma pre-scaled by sqrt(160/192), so lalu_a = 160 * eps keeps the
+                # effective epsilon at LN_EPS for the real channels.
+                epsilon=LN_EPS, epsilon_n=QKV_N)
 
         # ---- R1: attn norm ----
         def r1(ue, e):
@@ -3384,7 +3403,7 @@ class MobileSAM_UE(UnifiedEngine):
                     ATTN_P_DRAM_ADDR=0,
                     IDENTITY_TRANSPOSE_DRAM_ADDR=self.IDENTITY_DRAM,
                     BIAS_DRAM_ADDR=w["bias"] + h * WPAD * WPAD * _BPE,
-                    bias_shared=True, _silent=True)
+                    bias_shared=True, _silent=True, softmax_epsilon=SOFTMAX_EPS)
 
             if not cfg["s2_merge"]:
                 multihead_merge_dram(ue, cfg["ATTN"], MERGED, cfg["MH_TEMP"],
@@ -3905,7 +3924,8 @@ class MobileSAM_UE(UnifiedEngine):
                 OUTPUT_DRAM_ADDR=self.S2_LN_DRAM, GAMMA_DRAM_ADDR=_w2["an_g"],
                 BETA_DRAM_ADDR=_w2["an_b"], gpr_M_reg=14,
                 ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[_CP],
-                INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[_CP])
+                INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[_CP],
+                epsilon=LN_EPS, epsilon_n=ENC_S2_C)   # 160 real of 192 (see _run_vit_block)
         self._compile_run(_s2b0_ln)
         self._assert_no_nan("S2B0 attn_ln", self.S2_LN_DRAM, _HW2 * _CP, shape=(_HW2, _CP))
 
@@ -3952,7 +3972,7 @@ class MobileSAM_UE(UnifiedEngine):
                     ATTN_P_DRAM_ADDR=0,
                     IDENTITY_TRANSPOSE_DRAM_ADDR=self.IDENTITY_DRAM,
                     BIAS_DRAM_ADDR=_w2["bias"] + h*ENC_S2_WIN_PAD*ENC_S2_WIN_PAD*_BPE,
-                    bias_shared=True, _silent=True)
+                    bias_shared=True, _silent=True, softmax_epsilon=SOFTMAX_EPS)
         self._compile_run(_s2b0_flash)
         self._assert_no_nan("S2B0 attn_out", self.S2_ATTN_DRAM, ENC_S2_HEADS * _NTOK2 * _HP2)
 
@@ -4076,7 +4096,8 @@ class MobileSAM_UE(UnifiedEngine):
                 A_DRAM_ADDR=self.NECK_BUF1_DRAM, OUTPUT_DRAM_ADDR=self.NECK_BUF1_DRAM,
                 GAMMA_DRAM_ADDR=self.NECK_LN1_G, BETA_DRAM_ADDR=self.NECK_LN1_B,
                 gpr_M_reg=14, ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[_NECK_C_OUT],
-                INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[_NECK_C_OUT])
+                INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[_NECK_C_OUT],
+                epsilon=LN2D_EPS)
         self._compile_run(_neck_matmul_ln)
         self._assert_no_nan("neck_conv1+ln1", self.NECK_BUF1_DRAM, _NECK_HW * _NECK_C_OUT)
 
@@ -4098,7 +4119,8 @@ class MobileSAM_UE(UnifiedEngine):
                 A_DRAM_ADDR=self.NECK_OUT_DRAM, OUTPUT_DRAM_ADDR=self.NECK_OUT_DRAM,
                 GAMMA_DRAM_ADDR=self.NECK_LN2_G, BETA_DRAM_ADDR=self.NECK_LN2_B,
                 gpr_M_reg=14, ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[_NECK_C_OUT],
-                INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[_NECK_C_OUT])
+                INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[_NECK_C_OUT],
+                epsilon=LN2D_EPS)
         self._compile_run(_neck_conv_ln)
         self._assert_no_nan("neck_conv2+ln2", self.NECK_OUT_DRAM, _NECK_HW * _NECK_C_OUT)
 
@@ -4252,7 +4274,7 @@ class MobileSAM_UE(UnifiedEngine):
                 [("TOKENS", self.TOKENS_DRAM, _NTD, DEC_DIM)])
             _step(f"{L}.norm1", lambda lw=lw: self.layer_norm_core_dram(
                 M=NT_PAD, N=DEC_DIM, A_DRAM_ADDR=self.TOKENS_DRAM, OUTPUT_DRAM_ADDR=self.TOKENS_DRAM,
-                GAMMA_DRAM_ADDR=lw['norm1_w'], BETA_DRAM_ADDR=lw['norm1_b']),
+                GAMMA_DRAM_ADDR=lw['norm1_w'], BETA_DRAM_ADDR=lw['norm1_b'], epsilon=LN_EPS),
                 [("TOKENS", self.TOKENS_DRAM, _NTD, DEC_DIM)])
 
             def _t2i(lw=lw):
@@ -4273,7 +4295,7 @@ class MobileSAM_UE(UnifiedEngine):
                 [("TOKENS", self.TOKENS_DRAM, _NTD, DEC_DIM)])
             _step(f"{L}.norm2", lambda lw=lw: self.layer_norm_core_dram(
                 M=NT_PAD, N=DEC_DIM, A_DRAM_ADDR=self.TOKENS_DRAM, OUTPUT_DRAM_ADDR=self.TOKENS_DRAM,
-                GAMMA_DRAM_ADDR=lw['norm2_w'], BETA_DRAM_ADDR=lw['norm2_b']),
+                GAMMA_DRAM_ADDR=lw['norm2_w'], BETA_DRAM_ADDR=lw['norm2_b'], epsilon=LN_EPS),
                 [("TOKENS", self.TOKENS_DRAM, _NTD, DEC_DIM)])
 
             def _mlp(lw=lw):
@@ -4289,7 +4311,8 @@ class MobileSAM_UE(UnifiedEngine):
             def _add_norm3(lw=lw):
                 eltwise_add_dram(self, self.TOKENS_DRAM, self.MLP_OUT, self.TOKENS_DRAM, _NTD)
                 self.layer_norm_core_dram(M=NT_PAD, N=DEC_DIM, A_DRAM_ADDR=self.TOKENS_DRAM,
-                    OUTPUT_DRAM_ADDR=self.TOKENS_DRAM, GAMMA_DRAM_ADDR=lw['norm3_w'], BETA_DRAM_ADDR=lw['norm3_b'])
+                    OUTPUT_DRAM_ADDR=self.TOKENS_DRAM, GAMMA_DRAM_ADDR=lw['norm3_w'], BETA_DRAM_ADDR=lw['norm3_b'],
+                    epsilon=LN_EPS)
             _step(f"{L}.add+norm3", _add_norm3, [("TOKENS", self.TOKENS_DRAM, _NTD)])
 
             def _i2t(lw=lw):
@@ -4305,7 +4328,8 @@ class MobileSAM_UE(UnifiedEngine):
             def _add_norm4(lw=lw):
                 eltwise_add_dram(self, self.SRC_DRAM, self.I2T_OUT, self.SRC_DRAM, _GAD)
                 self.layer_norm_core_dram(M=GA, N=DEC_DIM, A_DRAM_ADDR=self.SRC_DRAM,
-                    OUTPUT_DRAM_ADDR=self.SRC_DRAM, GAMMA_DRAM_ADDR=lw['norm4_w'], BETA_DRAM_ADDR=lw['norm4_b'])
+                    OUTPUT_DRAM_ADDR=self.SRC_DRAM, GAMMA_DRAM_ADDR=lw['norm4_w'], BETA_DRAM_ADDR=lw['norm4_b'],
+                    epsilon=LN_EPS)
             _step(f"{L}.add+norm4", _add_norm4, [("SRC", self.SRC_DRAM, _GAD)])
 
         fa = self.dec_final_attn
@@ -4318,7 +4342,7 @@ class MobileSAM_UE(UnifiedEngine):
             eltwise_add_dram(self, self.TOKENS_DRAM, self.T2I_OUT, self.TOKENS_DRAM, _NTD)
             self.layer_norm_core_dram(M=NT_PAD, N=DEC_DIM, A_DRAM_ADDR=self.TOKENS_DRAM,
                 OUTPUT_DRAM_ADDR=self.TOKENS_DRAM, GAMMA_DRAM_ADDR=self.dec_final_norm['w'],
-                BETA_DRAM_ADDR=self.dec_final_norm['b'])
+                BETA_DRAM_ADDR=self.dec_final_norm['b'], epsilon=LN_EPS)
         _step("final_attn", _final, [("T2I_OUT", self.T2I_OUT, _NTD),
                                      ("TOKENS", self.TOKENS_DRAM, _NTD)])
 
@@ -4328,7 +4352,8 @@ class MobileSAM_UE(UnifiedEngine):
                 TEMP_DRAM_ADDR=self.UP0_SCATTER, WEIGHT_SLICES=self.DEC_UP0_W, BIAS_DRAM_ADDR=self.DEC_UP0_B,
                 H=IMG_H, W=IMG_W, C_in=DEC_DIM, C_out=64)
             self.layer_norm_core_dram(M=128 * 128, N=64, A_DRAM_ADDR=self.UP0_OUT,
-                OUTPUT_DRAM_ADDR=self.UP_LN_OUT, GAMMA_DRAM_ADDR=self.DEC_UP_LN_W, BETA_DRAM_ADDR=self.DEC_UP_LN_B)
+                OUTPUT_DRAM_ADDR=self.UP_LN_OUT, GAMMA_DRAM_ADDR=self.DEC_UP_LN_W, BETA_DRAM_ADDR=self.DEC_UP_LN_B,
+                epsilon=LN2D_EPS)
             self.matmat_mul_core(M=128 * 128, K=64, N=64, A_DRAM_ADDR=self.UP_LN_OUT,
                 B_DRAM_ADDR=self.GELU_ID_ADDR, OUTPUT_DRAM_ADDR=self.UP_LN_OUT, gelu_enable=True)
             dram_zero_fill(self, self.UP1_OUT, 256 * 256 * 64)
@@ -4704,6 +4729,7 @@ class MobileSAM_UE(UnifiedEngine):
                 gpr_M_reg=gpr_hw,
                 ZEROS_DRAM_ADDR=self.LN_ZEROS_ADDRS[_NECK_C_OUT],
                 INV_N_DRAM_ADDR=self.LN_INV_N_ADDRS[_NECK_C_OUT],
+                epsilon=LN2D_EPS,   # neck.1 / neck.3 are LayerNorm2d(eps=1e-6)
             )
 
         # neck.0: Conv1x1(320→256), no bias; neck.1: LayerNorm2d(256) over channels per pixel

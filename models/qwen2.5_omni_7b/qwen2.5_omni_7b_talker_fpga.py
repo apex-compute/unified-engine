@@ -223,6 +223,12 @@ class TalkerWeights:
 class TalkerRunner:
     """Emit Talker steps on one engine or private, column-sharded engines."""
 
+    # Talker RMSNorm eps (input/post-attention/final norm): HF Qwen2.5-Omni-7B
+    # config.json ``talker_config.rms_norm_eps``.
+    RMS_NORM_EPS = 1e-6
+    # Softmax guard: 1 / (eps + sum(exp)), so a fully masked row gives 0, not NaN.
+    SOFTMAX_EPSILON = 1e-10
+
     H = 896
     QH, KVH, AHD = 12, 4, 128
     Q_SIZE, KV_SIZE = 1536, 512
@@ -320,7 +326,8 @@ class TalkerRunner:
     def _rms(self, *, M, N, src, dst, gamma):
         return self.ue.rms_norm_core_dram(
             M=M, N=N, A_DRAM_ADDR=src, OUTPUT_DRAM_ADDR=dst,
-            GAMMA_DRAM_ADDR=self.w.addr[gamma]) or 0
+            GAMMA_DRAM_ADDR=self.w.addr[gamma],
+            epsilon=self.RMS_NORM_EPS) or 0
 
     def emit_input_projection(self) -> int:
         """[1, 3584] -> [1, 896]: the Thinker-space input into Talker space."""
@@ -475,7 +482,8 @@ class TalkerRunner:
                 SCRATCH_DRAM_ADDR=self.SCRATCH,
                 IDENTITY_DRAM_ADDR=self.IDENT,
                 gpr_aligned_seq_len_reg=aligned_reg,
-                q_pre_scaled=aligned_reg is not None)
+                q_pre_scaled=aligned_reg is not None,
+                softmax_epsilon=self.SOFTMAX_EPSILON)
             f += out if isinstance(out, (int, float)) else 0
         self._attn_flops_emitted = getattr(self, "_attn_flops_emitted", 0) + f
         return f

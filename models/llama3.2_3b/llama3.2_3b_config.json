@@ -21,6 +21,7 @@
     "bytes_per_element": 2
   },
   "model": {
+    "rms_norm_eps": 1e-05,
     "max_context_size": 4096,
     "prefill_context_size": 128,
     "end_of_turn_token_id": 128009,

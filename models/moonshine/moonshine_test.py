@@ -465,6 +465,14 @@ class MoonshineEngine(UnifiedEngine):
     THETA    = ENC["rope_theta"]
     RD       = ENC["rotary_dim"]
     GN_EPS   = STEM["groupnorm"]["eps"]
+    # LayerNorm eps: moonshine_config.json encoder/decoder norm_eps (1e-5 = the torch nn.LayerNorm
+    # default HF Moonshine uses; moonshine_cpu_reference.py runs F.layer_norm with this eps). The
+    # hardware LN runs over CP=448 lanes whose pad lanes hold the row mean, so var_448 =
+    # (416/448)*var_416 and gamma carries sqrt(416/448) (WeightPrep.ln_gamma); passing eps*C/CP
+    # makes the effective epsilon exactly norm_eps on the 416 real lanes (lalu_a = 416*norm_eps).
+    ENC_LN_EPS = ENC["norm_eps"] * C / CP
+    DEC_LN_EPS = DEC["norm_eps"] * C / CP
+    SOFTMAX_EPS = 1e-10
     BOS      = DEC["decoder_start_token_id"]
     EOS      = DEC["eos_token_id"]
     PRIMARY_PROGRAM_LIMIT = 0xD8000000   # single-engine map; shifted with the model map when sharded
@@ -1069,7 +1077,8 @@ class MoonshineEngine(UnifiedEngine):
             off = r0 * CP * BPE
             self._mm(rows, CP, CP, c3, w["w_mean"], A("x_a") + off, ue=ue)
             layer_norm_core_dram_post_add(ue, rows, CP, A("x_a") + off, A("zeros") + off,
-                                          A("x_b") + off, A("h") + off, GAMMA_DRAM_ADDR=w["enc0.ln1"])
+                                          A("x_b") + off, A("h") + off, GAMMA_DRAM_ADDR=w["enc0.ln1"],
+                                          epsilon=self.ENC_LN_EPS)
         self._region(T3p, body_d)
 
     # ------------------------------------------------------------------ encoder
@@ -1093,7 +1102,8 @@ class MoonshineEngine(UnifiedEngine):
                 self._rope(q, q, T3p, 0, ue=ue)
                 self._rope(k, k, T3p, 0, ue=ue)
                 prefill_flash_attention_core(ue, D, T3p, q, k, v, o, ctx.scratch("attn_scratch"),
-                                             w["identity64"], BIAS_DRAM_ADDR=A("enc_bias"), num_q_heads=1)
+                                             w["identity64"], BIAS_DRAM_ADDR=A("enc_bias"), num_q_heads=1,
+                                             softmax_epsilon=self.SOFTMAX_EPS)
             # this engine's o_proj partial = sum over its heads of attn_h @ Wo_h^T (full_matrix chain, ping-pong)
             parts = [self._pe("op0", e), self._pe("op1", e)]
             for j, h in enumerate(heads):
@@ -1111,7 +1121,7 @@ class MoonshineEngine(UnifiedEngine):
         def ln1_body(ue, r0, rows, e):   # x_mid = x_in + attn ; h = LN_post(x_mid)   (x_out holds x_mid)
             off = r0 * CP * BPE
             layer_norm_core_dram_post_add(ue, rows, CP, x_in + off, attn_out + off, x_out + off, hbuf + off,
-                                          GAMMA_DRAM_ADDR=w[f"enc{i}.ln2"])
+                                          GAMMA_DRAM_ADDR=w[f"enc{i}.ln2"], epsilon=self.ENC_LN_EPS)
         self._region(T3p, ln1_body)
 
         next_gamma = w[f"enc{i + 1}.ln1"] if i + 1 < self.N_ENC else w["enc.ln_final"]
@@ -1122,7 +1132,7 @@ class MoonshineEngine(UnifiedEngine):
             self._mm(rows, CP, self.I, hbuf + off, w[f"enc{i}.fc1_w"], m, bias=w[f"enc{i}.fc1_b"], gelu_enable=True, ue=ue)
             self._mm(rows, self.I, CP, m, w[f"enc{i}.fc2_w"], A("acc_b") + off, bias=w[f"enc{i}.fc2_b"], ue=ue)
             layer_norm_core_dram_post_add(ue, rows, CP, x_out + off, A("acc_b") + off, x_out + off, hbuf + off,
-                                          GAMMA_DRAM_ADDR=next_gamma)
+                                          GAMMA_DRAM_ADDR=next_gamma, epsilon=self.ENC_LN_EPS)
         self._region(T3p, mlp_body)
 
     def _emit_cross_kv(self):
@@ -1191,7 +1201,7 @@ class MoonshineEngine(UnifiedEngine):
         row_b = D * BPE
         rope_cur = (A("rope_cur"), A("rope_cur") + V * BPE, A("rope_cur") + 2 * V * BPE)
         kvp = self.MAX_STEPS_PAD
-        layer_norm_core_dram_post_add(self, 1, CP, x[0], A("dzeros"), x[1], hbuf, GAMMA_DRAM_ADDR=w["dec0.ln1"])
+        layer_norm_core_dram_post_add(self, 1, CP, x[0], A("dzeros"), x[1], hbuf, GAMMA_DRAM_ADDR=w["dec0.ln1"], epsilon=self.DEC_LN_EPS)
         cur = 0
         for l in range(self.N_DEC):
             def self_attn(ctx, l=l):
@@ -1213,10 +1223,10 @@ class MoonshineEngine(UnifiedEngine):
                             K_DRAM_ADDR=self._cache("kcache", l, h), V_DRAM_ADDR=self._cache("vcache", l, h),
                             BIAS_DRAM_ADDR=A("dec_self_bias"), OUTPUT_DRAM_ADDR=dattn + h * row_b,
                             SCRATCH_DRAM_ADDR=ctx.scratch("ua_scratch"), IDENTITY_DRAM_ADDR=w["identity64"],
-                            gpr_aligned_seq_len_reg=self.R_ALIGNED)
+                            gpr_aligned_seq_len_reg=self.R_ALIGNED, softmax_epsilon=self.SOFTMAX_EPS)
             S.head_sharded_region(H, kvp, D, self_attn)
             self._col_mm(f"dec{l}.o", H * D, CP, dattn, dy)
-            layer_norm_core_dram_post_add(self, 1, CP, x[cur], dy, x[1 - cur], hbuf, GAMMA_DRAM_ADDR=w[f"dec{l}.ln2"])
+            layer_norm_core_dram_post_add(self, 1, CP, x[cur], dy, x[1 - cur], hbuf, GAMMA_DRAM_ADDR=w[f"dec{l}.ln2"], epsilon=self.DEC_LN_EPS)
             cur = 1 - cur
 
             def cross_attn(ctx, l=l):
@@ -1229,10 +1239,11 @@ class MoonshineEngine(UnifiedEngine):
                                                     self._xkv("xk", l, h), self._xkv("xv", l, h),
                                                     dattn + h * row_b, ctx.scratch("dec_scratch"),
                                                     IDENTITY_DRAM_ADDR=w["identity64"],
-                                                    BIAS_DRAM_ADDR=A("dec_bias_row"), num_q_heads=1, bias_row_stride=T3p)
+                                                    BIAS_DRAM_ADDR=A("dec_bias_row"), num_q_heads=1, bias_row_stride=T3p,
+                                                    softmax_epsilon=self.SOFTMAX_EPS)
             S.head_sharded_region(H, T3p, D, cross_attn)
             self._col_mm(f"dec{l}.xo", H * D, CP, dattn, dy)
-            layer_norm_core_dram_post_add(self, 1, CP, x[cur], dy, x[1 - cur], hbuf, GAMMA_DRAM_ADDR=w[f"dec{l}.ln3"])
+            layer_norm_core_dram_post_add(self, 1, CP, x[cur], dy, x[1 - cur], hbuf, GAMMA_DRAM_ADDR=w[f"dec{l}.ln3"], epsilon=self.DEC_LN_EPS)
             cur = 1 - cur
 
             if self.NE == 1:
@@ -1250,7 +1261,7 @@ class MoonshineEngine(UnifiedEngine):
                 self._round(fc1)
             self._col_mm(f"dec{l}.fc2_w", I, CP, A("dmlp_g"), dy, bias=w[f"dec{l}.fc2_b"])
             next_gamma = w[f"dec{l + 1}.ln1"] if l + 1 < self.N_DEC else w["dec.ln_final"]
-            layer_norm_core_dram_post_add(self, 1, CP, x[cur], dy, x[1 - cur], hbuf, GAMMA_DRAM_ADDR=next_gamma)
+            layer_norm_core_dram_post_add(self, 1, CP, x[cur], dy, x[1 - cur], hbuf, GAMMA_DRAM_ADDR=next_gamma, epsilon=self.DEC_LN_EPS)
             cur = 1 - cur
         # LM head (tied embedding), N-split from private shards; every engine's argmax register = local candidate
         self._col_mm("embed_out", CP, self.VOCAB, hbuf, A("logits"))

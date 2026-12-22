@@ -198,7 +198,7 @@ class Alpamini_UnifiedEngine(A.Alpamayo2Edge_UnifiedEngine):
             W = wl[short] if short in wl else wl[short[:3]][int(short[-1])]
             ops.append((label, ("row",), lambda E, r0, n, c0, cn, s=(Kd, N, a_in, W, out, self.lo[int(li)][short], act):
                         self._lora_mm(E, r0, n, *s), addr, shape))
-        ops.append(("S.norm", ("row",), lambda E, r0, n, c0, cn, x=x: E.ue.rms_norm_core_dram(
+        ops.append(("S.norm", ("row",), lambda E, r0, n, c0, cn, x=x: E.ue.rms_norm_core_dram(epsilon=A.LM_RMS_EPS,
             M=n, N=LH, A_DRAM_ADDR=x + r0 * LH * BPE, OUTPUT_DRAM_ADDR=b["SHID"] + r0 * LH * BPE,
             GAMMA_DRAM_ADDR=self.lw["norm"], gpr_M_reg=E.r_M), b["SHID"], (K, LH)))
 

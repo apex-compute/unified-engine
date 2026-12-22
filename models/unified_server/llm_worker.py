@@ -149,7 +149,6 @@ class Gemma3Backend(_Conversation):
         log(user_dma_core.hardware_info_summary())
         from multi_engine_decode import reset_engine_queues
         reset_engine_queues(engines)
-        user_dma_core.UnifiedEngine(BASE_ADDR=user_dma_core.UE_0_BASE_ADDR).clear_dram()
         t0 = time.perf_counter()
         ue = g3.Gemma3_UnifiedEngine(multi_core=engines)
         ue.set_prefill_seq(None)
@@ -302,7 +301,6 @@ class Gemma4Backend(_Conversation):
         kwargs = g4.resolve_engine_config(parser, args)
         from user_hw_test import software_reset_test
         software_reset_test(cores=engines)
-        g4.poison_dram("zero", None, quiet=True)        # what gemma4_e2b_test.main() does before the model
         t0 = time.perf_counter()
         ue = g4.Gemma4_UnifiedEngine(**kwargs)
         self.load_s = time.perf_counter() - t0

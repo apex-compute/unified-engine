@@ -101,6 +101,16 @@ class SmolVLM2RuntimeAttentionStateMixin:
                         zero_tail,
                     )
 
+        # Prefill copies all padded rows of the K/V projections into the KV cache (after the
+        # tail above was zeroed), but the projection matmuls write only the real rows. Zero the
+        # projections so those pad rows are 0 and not what an earlier run left: a NaN there
+        # poisons P@V even where the softmax weight is 0.
+        proj_elems = max_context * num_kv_heads * head_dim
+        for proj_name in ("LAYER0_K_PROJ_DRAM", "LAYER0_V_PROJ_DRAM"):
+            if hasattr(self, proj_name):
+                self.dma_to_accelerator_memory(getattr(self, proj_name),
+                                               torch.zeros(proj_elems, dtype=torch.bfloat16))
+
         if hasattr(self, "FLASH_Q_DRAM") and hasattr(self, "FLASH_K_DRAM") and hasattr(self, "FLASH_V_DRAM"):
             flash_len = int(getattr(self, "PREFILL_QMAX", bucket_len) or bucket_len) * head_dim
             flash_q = torch.zeros((flash_len,), dtype=torch.bfloat16)
@@ -210,20 +220,6 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
             raise RuntimeError(
                 f"[artifact-mode] {artifact_name} metadata mismatch: expected {exp}, got {got}"
             )
-
-    def zero_dram(self, chunk_size_bytes: int = 64 * 1024 * 1024) -> None:
-        """Zero-fill the DRAM working range [DRAM_START_ADDR..0xFFFFFFFF] with 0x00 (mirror of
-        smolvlm2_test.zero_dram). The base clear_dram() fills 0xFF (NaN in bf16), which poisons any
-        region read-before-write on the NEXT run — back-to-back runs then emit garbage / endoftext.
-        run_from_bin calls this at the END of main() so consecutive load-only runs each start clean."""
-        start = user_dma_core.DRAM_START_ADDR
-        total = 0xFFFFFFFF - start + 1
-        zeros = b"\x00" * chunk_size_bytes
-        offset = 0
-        while offset < total:
-            n = min(chunk_size_bytes, total - offset)
-            self.dma_write(DMA_DEVICE_H2C, start + offset, zeros[:n], n)
-            offset += n
 
     def load_snapshot(self) -> bool:
         """Load params DRAM from snapshot bin + restore all address metadata. Returns True if loaded."""
@@ -393,7 +389,7 @@ class SmolVLM2_UnifiedEngine(SmolVLM2RuntimeAttentionStateMixin, UnifiedEngine):
         last_off = (seq_len - 1) * H * bpe
         self.clear_inst_id()
         self.start_capture()
-        self.rms_norm_core_dram(M=seq_len, N=H, A_DRAM_ADDR=self._prefill_final_buf,
+        self.rms_norm_core_dram(epsilon=self.RMS_NORM_EPS, M=seq_len, N=H, A_DRAM_ADDR=self._prefill_final_buf,
             OUTPUT_DRAM_ADDR=self.FINAL_NORM_DRAM, GAMMA_DRAM_ADDR=self.final_norm_addr)
         last_norm = self.FINAL_NORM_DRAM + last_off
         # Prefill LM-head stays fused in both modes (mirrors smolvlm2_test.run_prefill): quantized_matmat_core

@@ -34,7 +34,7 @@ def attention_split_hd(ue, batch, aligned_seq_len, qk_dim, v_dim,
                        Q_DRAM_ADDR, K_DRAM_ADDR, V_DRAM_ADDR, BIAS_DRAM_ADDR,
                        OUTPUT_DRAM_ADDR, SCRATCH_DRAM_ADDR, IDENTITY_DRAM_ADDR,
                        out_row_stride=None, q_scale=None, q_pre_scaled=False,
-                       V_T_DRAM_ADDR=None):
+                       V_T_DRAM_ADDR=None, *, softmax_epsilon):
     bpe = 2
     S = aligned_seq_len
     if batch > S:
@@ -86,7 +86,7 @@ def attention_split_hd(ue, batch, aligned_seq_len, qk_dim, v_dim,
         M=batch, K=qk_dim, N=S, A_DRAM_ADDR=q_src, B_DRAM_ADDR=K_DRAM_ADDR,
         OUTPUT_DRAM_ADDR=score, softmax_enable=True,
         C_DRAM_ADDR=BIAS_DRAM_ADDR, bias_mode="full_matrix",
-        gpr_M_reg=batch_reg, gpr_K_reg=qk_reg, gpr_N_reg=seq_reg)
+        gpr_M_reg=batch_reg, gpr_K_reg=qk_reg, gpr_N_reg=seq_reg, softmax_epsilon=softmax_epsilon)
     # 4. context: N = v_dim, written at the caller's row pitch
     flops += ue.matmat_mul_core(
         M=batch, K=S, N=v_dim, A_DRAM_ADDR=score, B_DRAM_ADDR=v_t,

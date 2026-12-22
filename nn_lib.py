@@ -360,6 +360,8 @@ def rms_norm_core_dram_post_add(ue, M: int, N: int,
                                 GAMMA_DRAM_ADDR: int | None = None,
                                 *, epsilon: float | None = None) -> int:
     """rms_norm(A + B). Writes both the pre-norm sum (residual) and the normed output."""
+    if epsilon is None:
+        raise ValueError("rms_norm_core_dram_post_add: epsilon is required (LALU param_a); pass 0 explicitly for none")
     gamma_sram_addr = URAM_B_BASE
     params_sram_addr = gamma_sram_addr
 
@@ -408,6 +410,8 @@ def layer_norm_core_dram_post_add(ue, M: int, N: int,
                                   BETA_DRAM_ADDR: int | None = None,
                                   *, epsilon: float | None = None) -> int:
     """layer_norm(A + B). Writes both the pre-norm sum and the normed output."""
+    if epsilon is None:
+        raise ValueError("layer_norm_core_dram_post_add: epsilon is required (LALU param_a); pass 0 explicitly for none")
     zeros_sram_addr = URAM_B_BASE
 
     zeros_dram_addr = ue.get_params_dram_addr()
@@ -820,6 +824,8 @@ def decode_flash_attention_core(ue, head_dim: int, kv_len: int,
                                 *, softmax_epsilon: float | None = None) -> int:
     """Decode attention: V^T transpose, scaled Q@K^T, softmax, sm@V^T. GQA via
     ``num_q_heads``. Returns FLOP count."""
+    if softmax_epsilon is None:
+        raise ValueError("decode_flash_attention_core: softmax_epsilon is required (LALU param_a); pass 0 explicitly for none")
     from user_dma_core import UE_FMAX_CONTEXT_SIZE
     bytes_per_element = 2
     bias_enable = BIAS_DRAM_ADDR is not None
@@ -1054,6 +1060,8 @@ def prefill_flash_attention_core(ue, head_dim: int, seq_len: int,
                                  *, softmax_epsilon: float | None = None) -> int:
     """GQA-batched prefill attention. V^T once, then Q@K^T + softmax + sm@V^T per
     Q head. Returns FLOP count."""
+    if softmax_epsilon is None:
+        raise ValueError("prefill_flash_attention_core: softmax_epsilon is required (LALU param_a); pass 0 explicitly for none")
     from user_dma_core import UE_FMAX_CONTEXT_SIZE
 
     bpe = 2
@@ -1243,6 +1251,7 @@ def flash_attention_batched_pbi(
     STAGE_O_DRAM_ADDR: int = None,
     STAGE_BIAS_DRAM_ADDR: int = None,
     _debug_no_advance: bool = False,
+    softmax_epsilon: float | None = None,
 ) -> None:
     """Run flash attention over ``num_batches`` windows reusing ONE compiled flash body, via
     a static call/return SUBROUTINE + per-window DRAM STAGING.
@@ -1283,6 +1292,8 @@ def flash_attention_batched_pbi(
     each) -> keeps the ~100x size reduction (Swin 103 MB -> ~1-2 MB for the flash stage).
     Runtime cost: extra DMA per window (staging copies in/out) — a latency, not a size, cost.
     """
+    if softmax_epsilon is None:
+        raise ValueError("flash_attention_batched_pbi: softmax_epsilon is required (LALU param_a); pass 0 explicitly for none")
     bpe = 2
     win_bytes = seq_len * head_dim * bpe
     bias_win_bytes = seq_len * seq_len * bpe
@@ -1335,6 +1346,7 @@ def flash_attention_batched_pbi(
         OUTPUT_DRAM_ADDR=FO,
         SCRATCH_DRAM_ADDR=SCRATCH_DRAM_ADDR,
         IDENTITY_DRAM_ADDR=IDENTITY_TRANSPOSE_DRAM_ADDR,
+        softmax_epsilon=softmax_epsilon,
     )
     ue.generate_instruction_jump_reg_abs(gpr_ret)
 

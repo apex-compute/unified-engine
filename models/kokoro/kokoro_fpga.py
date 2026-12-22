@@ -98,6 +98,14 @@ with open(_CONFIG_PATH, "r") as _f:
 _original_print = print
 _SILENT_MODE = False
 
+# Norm / softmax epsilons (kokoro_cpu_reference.py): the StyleTTS2 text-encoder LayerNorm and the
+# duration encoder's AdaLayerNorm use F.layer_norm(eps=1e-5). PL-BERT's Albert LayerNorms take
+# AlbertConfig.layer_norm_eps (PLBertFPGA reads it from the model config; default 1e-12).
+STYLETTS_LN_EPS = 1e-5
+SOFTMAX_EPS = 1e-10
+# AdaIN's InstanceNorm1d (kokoro_cpu_reference: nn.InstanceNorm1d default eps).
+INSTANCE_NORM_EPS = 1e-5
+
 
 def quiet_print(*args, **kwargs):
     """Suppress prints when _SILENT_MODE is True; otherwise print normally."""
@@ -964,6 +972,7 @@ class PLBertFPGA:
         self.HD = self.H // self.NH          # 64
         self.NL = cfg.num_hidden_layers      # 12
         self.FFN = cfg.intermediate_size     # 2048
+        self.ln_eps = float(cfg.layer_norm_eps)   # AlbertConfig.layer_norm_eps (1e-12)
 
         g = lambda k: _bf16(sd[k])
         self.word_emb = g("embeddings.word_embeddings.weight")           # [178, 128]
@@ -1145,7 +1154,7 @@ class PLBertFPGA:
         _dyn_eltwise(ue, T_pad, E, word_dram, pos_dram, emb_sum_dram, mode=UE_MODE.ELTWISE_ADD)
         _dyn_eltwise(ue, T_pad, E, emb_sum_dram, type_dram, emb_sum_dram, mode=UE_MODE.ELTWISE_ADD)
         _dyn_layernorm(ue, M=T_pad, N=E, A_DRAM_ADDR=emb_sum_dram, OUTPUT_DRAM_ADDR=emb_ln_dram,
-                                 GAMMA_DRAM_ADDR=w_emb_ln, BETA_DRAM_ADDR=b_emb_ln)
+                                 GAMMA_DRAM_ADDR=w_emb_ln, BETA_DRAM_ADDR=b_emb_ln, epsilon=self.ln_eps)
         self._linear(emb_ln_dram, T_pad, E, H, w_map_in, b_map_in, hidden_dram)
         self._run(ue)
 
@@ -1182,6 +1191,7 @@ class PLBertFPGA:
                     Q_DRAM_ADDR=q_heads_dram + off, K_DRAM_ADDR=k_heads_dram + off, V_DRAM_ADDR=v_heads_dram + off,
                     BIAS_DRAM_ADDR=bias_dram, OUTPUT_DRAM_ADDR=attn_heads_out_dram + off,
                     SCRATCH_DRAM_ADDR=scratch_dram, IDENTITY_DRAM_ADDR=identity_dram,
+                    softmax_epsilon=SOFTMAX_EPS,
                 )
 
             # Grouped [NH, T_pad, HD] (attention's per-head output) -> interleaved [T_pad, NH, HD]
@@ -1193,7 +1203,7 @@ class PLBertFPGA:
             self._linear(attn_merged_dram, T_pad, H, H, w_attn_out, b_attn_out, attn_proj_dram)
             _dyn_eltwise(ue, T_pad, H, hidden_dram, attn_proj_dram, resid1_dram, mode=UE_MODE.ELTWISE_ADD)
             _dyn_layernorm(ue, M=T_pad, N=H, A_DRAM_ADDR=resid1_dram, OUTPUT_DRAM_ADDR=attn_ln_dram,
-                                     GAMMA_DRAM_ADDR=w_attn_ln, BETA_DRAM_ADDR=b_attn_ln)
+                                     GAMMA_DRAM_ADDR=w_attn_ln, BETA_DRAM_ADDR=b_attn_ln, epsilon=self.ln_eps)
 
             self._linear(attn_ln_dram, T_pad, H, FFN, w_ffn, b_ffn, ffn_mid_dram, gelu=False)
             self._gelu_new(ffn_mid_dram, T_pad * FFN, identity_dram,
@@ -1201,7 +1211,7 @@ class PLBertFPGA:
             self._linear(ffn_mid_dram, T_pad, FFN, H, w_ffn_out, b_ffn_out, ffn_out_dram)
             _dyn_eltwise(ue, T_pad, H, attn_ln_dram, ffn_out_dram, resid2_dram, mode=UE_MODE.ELTWISE_ADD)
             _dyn_layernorm(ue, M=T_pad, N=H, A_DRAM_ADDR=resid2_dram, OUTPUT_DRAM_ADDR=hidden_dram,
-                                     GAMMA_DRAM_ADDR=w_out_ln, BETA_DRAM_ADDR=b_out_ln)
+                                     GAMMA_DRAM_ADDR=w_out_ln, BETA_DRAM_ADDR=b_out_ln, epsilon=self.ln_eps)
             self._run(ue)
 
             if debug_cpu_ref is not None:
@@ -1477,7 +1487,8 @@ class ProsodyDurationFPGA:
         _pbi_row_loop(ue, T, reads=[(gb_dram + row_b, 0, C, 0)],
                       writes=[(beta_tiled, row_b, C, 0)])
 
-        _dyn_layernorm(ue, M=T, N=C, A_DRAM_ADDR=x_dram, OUTPUT_DRAM_ADDR=normed_dram)
+        _dyn_layernorm(ue, M=T, N=C, A_DRAM_ADDR=x_dram, OUTPUT_DRAM_ADDR=normed_dram,
+                       epsilon=STYLETTS_LN_EPS)
         _dyn_eltwise(ue, T, C, normed_dram, gamma_tiled, ng_dram, mode=UE_MODE.ELTWISE_MUL)   # normed*gamma
         _dyn_eltwise(ue, T, C, normed_dram, ng_dram, tmp_dram, mode=UE_MODE.ELTWISE_ADD)      # normed*(1+gamma)
         _dyn_eltwise(ue, T, C, tmp_dram, beta_tiled, out_dram, mode=UE_MODE.ELTWISE_ADD)      # + beta
@@ -2022,7 +2033,7 @@ class F0NPredictionFPGA:
         _dyn_layernorm(ue, M=C, N=cap, A_DRAM_ADDR=x_ct, OUTPUT_DRAM_ADDR=normed_ct,
                        gpr_N_reg=n_reg, gpr_sqrt_n_reg=sq_reg, GAMMA_DRAM_ADDR=ones_dram,
                        INV_N_DRAM_ADDR=invn_dram, MASK_DRAM_ADDR=mask_dram,
-                       ZEROS_DRAM_ADDR=zeros_dram)
+                       ZEROS_DRAM_ADDR=zeros_dram, epsilon=INSTANCE_NORM_EPS)
         # 6. normed [cap, C] = transpose(normed_ct [C, cap])
         ue.bf16_transpose_core(M=C, N=cap, INPUT_DRAM_ADDR=normed_ct, OUTPUT_DRAM_ADDR=normed,
                                IDENTITY_DRAM_ADDR=self.identity_dram, gpr_M_reg=_emit_M(ue, C))
@@ -2324,7 +2335,8 @@ class TextEncoderFPGA:
                          kernel_size=self.kernel_size, pad=self.pad, real_T=T)
             ln_dram = ue.allocate_tensor_dram(_cap() * C * 2)
             _dyn_layernorm(ue, M=T_pad, N=C, A_DRAM_ADDR=conv_dram, OUTPUT_DRAM_ADDR=ln_dram,
-                                    GAMMA_DRAM_ADDR=self._up(w["ln_g"]), BETA_DRAM_ADDR=self._up(w["ln_b"]))
+                                    GAMMA_DRAM_ADDR=self._up(w["ln_g"]), BETA_DRAM_ADDR=self._up(w["ln_b"]),
+                                    epsilon=STYLETTS_LN_EPS)
             act_dram = ue.allocate_tensor_dram(_cap() * C * 2)
             self._leaky_relu(ln_dram, T_pad, C, act_dram)
             self._run(ue)

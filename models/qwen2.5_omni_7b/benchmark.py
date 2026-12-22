@@ -557,6 +557,7 @@ def _measure_attention(dev: str, batch: int, aligned_seq_len: int, head_dim: int
                 Q_DRAM_ADDR=q_addr, K_DRAM_ADDR=k_addr, V_DRAM_ADDR=v_addr,
                 BIAS_DRAM_ADDR=bias_addr, OUTPUT_DRAM_ADDR=out_addr,
                 SCRATCH_DRAM_ADDR=scratch_addr, IDENTITY_DRAM_ADDR=identity_addr,
+                softmax_epsilon=1e-10,  # same softmax guard as the model's attention
             )
             total_flops += flops
         _emit_completion_barrier(ue, is_master, ne)

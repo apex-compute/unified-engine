@@ -118,6 +118,8 @@ class FP16Suite:
                     kwargs[f"gpr_{name}_reg"] = reg
             if activation:
                 kwargs[activation + "_enable"] = True
+                if activation == "softmax":
+                    kwargs["softmax_epsilon"] = 0.0
             engine.matmat_mul_core(m, k, n, aa, bb, dst, C_DRAM_ADDR=ca,
                                    bias_mode="full_matrix", clamp_min=-0.5,
                                    clamp_max=0.75, formats=self.formats, **kwargs)
@@ -150,7 +152,8 @@ class FP16Suite:
                                           scratch, identity, formats=self.formats,
                                           v_format=udc.StorageFormat.FP16,
                                           scratch_format=udc.StorageFormat.FP16,
-                                          identity_format=udc.StorageFormat.FP16, **kwargs)
+                                          identity_format=udc.StorageFormat.FP16,
+                                          softmax_epsilon=0.0, **kwargs)
 
         output = self.execute(engine, emit, (batch, dim))
         self.check(f"attention_{'dynamic' if dynamic else 'legacy'}_S{seq}_D{dim}",

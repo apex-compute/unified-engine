@@ -233,7 +233,7 @@ class _AudShard:
 
     def norm(self, src: int, dst: int, gamma: int, n: int) -> None:
         self._op(lambda: self.ue.rms_norm_core_dram(
-            M=self.rows, N=n, A_DRAM_ADDR=self.r(src, n), OUTPUT_DRAM_ADDR=self.r(dst, n),
+            epsilon=self.m.AUD_RMS_EPS, M=self.rows, N=n, A_DRAM_ADDR=self.r(src, n), OUTPUT_DRAM_ADDR=self.r(dst, n),
             GAMMA_DRAM_ADDR=gamma, gpr_M_reg=self._m(self.rows)))
 
     def clip(self, buf: int, n: int, lo: float, hi: float) -> None:
@@ -1084,7 +1084,7 @@ class Gemma4AudioMixin:
             is_B_quantized=True, data_type=TYPE.IF4,
             SCALE_DRAM_ADDR=c0["scale"],
             gpr_M_reg=self._aud_mm_gpr(M=N0_pad)))
-        self._compile_and_run_single("aud_sub_ln0", lambda: self.layer_norm_core_dram(
+        self._compile_and_run_single("aud_sub_ln0", lambda: self.layer_norm_core_dram(epsilon=self.AUD_RMS_EPS,
             M=N0_pad, N=128,
             A_DRAM_ADDR=self.AUD_SUB_OUT0,
             OUTPUT_DRAM_ADDR=self.AUD_SUB_OUT0,
@@ -1150,7 +1150,7 @@ class Gemma4AudioMixin:
             is_B_quantized=True, data_type=TYPE.IF4,
             SCALE_DRAM_ADDR=c1["scale"],
             gpr_M_reg=self._aud_mm_gpr(M=N1_pad)))
-        self._compile_and_run_single("aud_sub_ln1", lambda: self.layer_norm_core_dram(
+        self._compile_and_run_single("aud_sub_ln1", lambda: self.layer_norm_core_dram(epsilon=self.AUD_RMS_EPS,
             M=N1_pad, N=64,
             A_DRAM_ADDR=self.AUD_SUB_OUT1,
             OUTPUT_DRAM_ADDR=self.AUD_SUB_OUT1,
@@ -1243,7 +1243,7 @@ class Gemma4AudioMixin:
                                    is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=c0["scale"],
                                    gpr_M_reg=m_reg)
             self._aud_op(ue, conv0)
-            self._aud_op(ue, lambda: ue.layer_norm_core_dram(
+            self._aud_op(ue, lambda: ue.layer_norm_core_dram(epsilon=self.AUD_RMS_EPS,
                 M=rows, N=128, A_DRAM_ADDR=self.AUD_SUB_OUT0 + r0 * 128 * bpe,
                 OUTPUT_DRAM_ADDR=self.AUD_SUB_OUT0 + r0 * 128 * bpe,
                 GAMMA_DRAM_ADDR=self._aud_sub_ln0_gamma_addr, ZEROS_DRAM_ADDR=self._aud_ln_zeros_addr))
@@ -1267,7 +1267,7 @@ class Gemma4AudioMixin:
                                        is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=c1["scale"],
                                        gpr_M_reg=m_reg)
                 self._aud_op(ue, conv1)
-                self._aud_op(ue, lambda: ue.layer_norm_core_dram(
+                self._aud_op(ue, lambda: ue.layer_norm_core_dram(epsilon=self.AUD_RMS_EPS,
                     M=r1 - r0, N=64, A_DRAM_ADDR=self.AUD_SUB_OUT1 + r0 * 64 * bpe,
                     OUTPUT_DRAM_ADDR=self.AUD_SUB_OUT1 + r0 * 64 * bpe,
                     GAMMA_DRAM_ADDR=self._aud_sub_ln1_gamma_addr, ZEROS_DRAM_ADDR=self._aud_ln_zeros_addr))
@@ -1463,7 +1463,7 @@ class Gemma4AudioMixin:
                 M=e.rows, K=H, N=PROJ_DIM, A_DRAM_ADDR=e.r(self.AUD_IO_A, H), B_DRAM_ADDR=op["data"],
                 OUTPUT_DRAM_ADDR=mid, is_B_quantized=True, data_type=TYPE.IF4, SCALE_DRAM_ADDR=op["scale"],
                 C_DRAM_ADDR=self._aud_output_proj_b_addr, bias_mode="broadcast_N"))
-            e._op(lambda: e.ue.rms_norm_core_dram(M=e.rows, N=PROJ_DIM, A_DRAM_ADDR=mid, OUTPUT_DRAM_ADDR=mid,
+            e._op(lambda: e.ue.rms_norm_core_dram(epsilon=self.AUD_RMS_EPS, M=e.rows, N=PROJ_DIM, A_DRAM_ADDR=mid, OUTPUT_DRAM_ADDR=mid,
                                                   GAMMA_DRAM_ADDR=self.AUD_EMB_ONES_GAMMA))
             e._op(lambda: e.ue.matmat_mul_core(
                 M=e.rows, K=PROJ_DIM, N=OUT_DIM, A_DRAM_ADDR=mid, B_DRAM_ADDR=em["data"],
@@ -2061,7 +2061,7 @@ class Gemma4AudioMixin:
             A_DRAM_ADDR=self.AUD_MATRIX_AC,
             B_DRAM_ADDR=self.AUD_IDENTITY_CTX,
             OUTPUT_DRAM_ADDR=self.AUD_MATRIX_AC,
-            softmax_enable=True)
+            softmax_enable=True, softmax_epsilon=self.softmax_epsilon)
 
     def _emit_aud_attn_fpga_chain(self, layer_idx: int, *, skip_rel_k_proj: bool = False) -> None:
         """Phase 2B.c full FPGA chunked-attention chain. Called inline (no
@@ -2242,7 +2242,7 @@ class Gemma4AudioMixin:
         eltwise_add_core_dram(ue, M=M, N=ctx_pad, A_DRAM_ADDR=ac,
                               B_DRAM_ADDR=self.AUD_MASK_ADDEND + rows0 * ctx_pad * bpe, OUTPUT_DRAM_ADDR=ac)
         ue.matmat_mul_core(M=M, K=ctx_pad, N=ctx_pad, A_DRAM_ADDR=ac, B_DRAM_ADDR=self.AUD_IDENTITY_CTX,
-                           OUTPUT_DRAM_ADDR=ac, softmax_enable=True)
+                           OUTPUT_DRAM_ADDR=ac, softmax_enable=True, softmax_epsilon=self.softmax_epsilon)
 
         # attn @ V_ctx per (block, head), scattered into AUD_ATTN_OUT[block rows, head cols].
         for b in blocks:

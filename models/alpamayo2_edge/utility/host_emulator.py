@@ -239,7 +239,7 @@ class UnifiedEngine:
                         bias_mode="broadcast_N", is_B_quantized=False, data_type=None, SCALE_DRAM_ADDR=None,
                         gelu_enable=False, silu_enable=False, clamp_enable=False, clamp_min=0.0, clamp_max=float("inf"),
                         gpr_M_reg=None, gpr_K_reg=None, gpr_N_reg=None, gpr_out_row_stride_reg=None,
-                        strip_cols=None, strip_out_stride=None, formats=None):
+                        strip_cols=None, strip_out_stride=None, formats=None, softmax_epsilon=None):
         fa, fb, fo, fc = [getattr(formats, k, None) for k in ("a", "b", "output", "bias")]
         for r, v, w in ((gpr_M_reg, M, "M"), (gpr_K_reg, K, "K"), (gpr_N_reg, N, "N")):
             self._reg(r, v, w)
@@ -258,7 +258,11 @@ class UnifiedEngine:
         if C_DRAM_ADDR is not None:
             Y = Y + (self.rd(C_DRAM_ADDR, N, fmt=fc) if bias_mode == "broadcast_N" else self.rd(C_DRAM_ADDR, M * N, fmt=fc).reshape(M, N))
         if softmax_enable:
-            Y = torch.softmax(Y, -1)
+            if softmax_epsilon is None:
+                Y = torch.softmax(Y, -1)
+            else:                               # LALU param_a: exp / (eps + sum(exp))
+                e = torch.exp(Y - Y.amax(-1, keepdim=True))
+                Y = e / (softmax_epsilon + e.sum(-1, keepdim=True))
         if gelu_enable:
             Y = Y * torch.sigmoid(1.702 * Y)
         if silu_enable:
@@ -296,15 +300,18 @@ class UnifiedEngine:
         lo, hi = int(cols.min()), int(cols.max()) + 1
         RACE.log(RACE.w, self.idx, addr + (np.arange(M) * stride + lo) * 2, (hi - lo) * 2)
 
-    def layer_norm_core_dram(self, M, N, A_DRAM_ADDR, OUTPUT_DRAM_ADDR, GAMMA_DRAM_ADDR=None, BETA_DRAM_ADDR=None, **kw):
+    def layer_norm_core_dram(self, M, N, A_DRAM_ADDR, OUTPUT_DRAM_ADDR, GAMMA_DRAM_ADDR=None, BETA_DRAM_ADDR=None,
+                             epsilon=None, **kw):
         assert not kw, f"unmodelled layer_norm arguments {list(kw)}"
         x = self.rd(A_DRAM_ADDR, M * N).reshape(M, N)
-        self.wr(OUTPUT_DRAM_ADDR, F.layer_norm(x, (N,), self.rd(GAMMA_DRAM_ADDR, N), self.rd(BETA_DRAM_ADDR, N), 1e-6))
+        eps = 1e-6 if epsilon is None else epsilon
+        self.wr(OUTPUT_DRAM_ADDR, F.layer_norm(x, (N,), self.rd(GAMMA_DRAM_ADDR, N), self.rd(BETA_DRAM_ADDR, N), eps))
 
-    def rms_norm_core_dram(self, M, N, A_DRAM_ADDR, OUTPUT_DRAM_ADDR, GAMMA_DRAM_ADDR, gpr_M_reg=None):
+    def rms_norm_core_dram(self, M, N, A_DRAM_ADDR, OUTPUT_DRAM_ADDR, GAMMA_DRAM_ADDR, gpr_M_reg=None, epsilon=None):
         self._reg(gpr_M_reg, M, "rms M")
         x = self.rd(A_DRAM_ADDR, M * N).reshape(M, N)
-        self.wr(OUTPUT_DRAM_ADDR, self.rd(GAMMA_DRAM_ADDR, N) * x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5))
+        eps = 1e-5 if epsilon is None else epsilon
+        self.wr(OUTPUT_DRAM_ADDR, self.rd(GAMMA_DRAM_ADDR, N) * x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps))
 
     def rope_hf_core_dram_gqa(self, M, group_size, N, input_dram_addr, output_dram_addr, cos_dram_addr, sin_dram_addr, gpr_M_reg=None):
         self._reg(gpr_M_reg, M, "rope M")
@@ -360,10 +367,11 @@ def eltwise_add_core_dram(ue, size, A_DRAM_ADDR, B_DRAM_ADDR, OUTPUT_DRAM_ADDR):
 
 
 def layer_norm_core_dram_post_add(ue, M, N, A_DRAM_ADDR, B_DRAM_ADDR, ADDOUTPUT_DRAM_ADDR, NORMOUTPUT_DRAM_ADDR,
-                                  GAMMA_DRAM_ADDR=None, BETA_DRAM_ADDR=None):
+                                  GAMMA_DRAM_ADDR=None, BETA_DRAM_ADDR=None, *, epsilon=None):
     s = ue.rd(A_DRAM_ADDR, M * N) + ue.rd(B_DRAM_ADDR, M * N)
     ue.wr(ADDOUTPUT_DRAM_ADDR, s)
-    ue.wr(NORMOUTPUT_DRAM_ADDR, F.layer_norm(s.reshape(M, N), (N,), ue.rd(GAMMA_DRAM_ADDR, N), ue.rd(BETA_DRAM_ADDR, N), 1e-6))
+    eps = 1e-6 if epsilon is None else epsilon
+    ue.wr(NORMOUTPUT_DRAM_ADDR, F.layer_norm(s.reshape(M, N), (N,), ue.rd(GAMMA_DRAM_ADDR, N), ue.rd(BETA_DRAM_ADDR, N), eps))
 
 
 # ----------------------------------------------------------------------------- multi_engine_shard

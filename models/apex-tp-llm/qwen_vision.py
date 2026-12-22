@@ -20,6 +20,10 @@ BF16 = 2
 PX = 128                      # image sides are multiples of this, so the patch count is a multiple of 64
 DETAIL = {"low": 256, "medium": 384, "high": 512}
 N_MAX = (max(DETAIL.values()) // 16) ** 2      # patches of the largest image (patch size 16)
+# HF Qwen3.5 vision blocks / patch merger hard-code nn.LayerNorm(eps=1e-6); softmax guard epsilon
+# 1 / (eps + sum(exp)) so a fully masked row gives 0, not NaN.
+LAYER_NORM_EPS = 1e-6
+SOFTMAX_EPSILON = 1e-10
 
 
 def plan_size(w, h, detail="medium"):
@@ -199,7 +203,7 @@ class VisionCard:
         residual(B["PATCH_OUT"], B["POS"], B["BLOCK"])
         for li in range(DEPTH):
             L = A["layers"][li]
-            ue.layer_norm_core_dram(M=N_P, N=HID, A_DRAM_ADDR=B["BLOCK"], OUTPUT_DRAM_ADDR=B["LN1"],
+            ue.layer_norm_core_dram(epsilon=LAYER_NORM_EPS, M=N_P, N=HID, A_DRAM_ADDR=B["BLOCK"], OUTPUT_DRAM_ADDR=B["LN1"],
                                     GAMMA_DRAM_ADDR=L["ln1_w"], BETA_DRAM_ADDR=L["ln1_b"], gpr_M_reg=vis_M,
                                     ZEROS_DRAM_ADDR=B["ZEROS"], INV_N_DRAM_ADDR=A["inv_n"])
             qmat(N_P, HID, QKV, B["LN1"], L["qkv"], B["QKV"], L["qkv_b"], vis_M)
@@ -223,7 +227,8 @@ class VisionCard:
                                           Q_DRAM_ADDR=B["Q"] + h * hs, K_DRAM_ADDR=B["K"] + h * hs,
                                           V_DRAM_ADDR=B["V"] + h * hs, BIAS_DRAM_ADDR=B["BIAS"],
                                           OUTPUT_DRAM_ADDR=B["ATTN"] + h * hs, SCRATCH_DRAM_ADDR=B["SCRATCH"],
-                                          IDENTITY_DRAM_ADDR=B["EYE"], q_scale=HD ** -0.5)   # the real head width
+                                          IDENTITY_DRAM_ADDR=B["EYE"], q_scale=HD ** -0.5,   # the real head width
+                                          softmax_epsilon=SOFTMAX_EPSILON)
             for h in range(HEADS):
                 r0 = 0
                 while r0 < N_P:
@@ -234,14 +239,14 @@ class VisionCard:
                     r0 += r
             qmat(N_P, QD, HID, B["CONCAT"], L["proj"], B["PROJ"], L["proj_b"], vis_M)
             residual(B["BLOCK"], B["PROJ"], B["POST"])
-            ue.layer_norm_core_dram(M=N_P, N=HID, A_DRAM_ADDR=B["POST"], OUTPUT_DRAM_ADDR=B["LN2"],
+            ue.layer_norm_core_dram(epsilon=LAYER_NORM_EPS, M=N_P, N=HID, A_DRAM_ADDR=B["POST"], OUTPUT_DRAM_ADDR=B["LN2"],
                                     GAMMA_DRAM_ADDR=L["ln2_w"], BETA_DRAM_ADDR=L["ln2_b"], gpr_M_reg=vis_M,
                                     ZEROS_DRAM_ADDR=B["ZEROS"], INV_N_DRAM_ADDR=A["inv_n"])
             qmat(N_P, HID, MLPP, B["LN2"], L["fc1"], B["FC1"], L["fc1_b"], vis_M, gelu=True)
             qmat(N_P, MLPP, HID, B["FC1"], L["fc2"], B["FC2"], L["fc2_b"], vis_M)
             residual(B["POST"], B["FC2"], B["BLOCK"])
         mg = A["merger"]
-        ue.layer_norm_core_dram(M=N_P, N=HID, A_DRAM_ADDR=B["BLOCK"], OUTPUT_DRAM_ADDR=B["MG_LN"],
+        ue.layer_norm_core_dram(epsilon=LAYER_NORM_EPS, M=N_P, N=HID, A_DRAM_ADDR=B["BLOCK"], OUTPUT_DRAM_ADDR=B["MG_LN"],
                                 GAMMA_DRAM_ADDR=mg["ln_w"], BETA_DRAM_ADDR=mg["ln_b"], gpr_M_reg=vis_M,
                                 ZEROS_DRAM_ADDR=B["ZEROS"], INV_N_DRAM_ADDR=A["inv_n"])
         ue.generate_instruction_add_set(vis_M, N_M)

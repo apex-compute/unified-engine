@@ -109,6 +109,13 @@ def _weight_gen():
 class Qwen25VLLMMixin:
     """LM methods for Qwen25VL_UnifiedEngine (see module docstring)."""
 
+    # RMSNorm eps of the text decoder (input/post-attention/final norm): HF
+    # Qwen2.5-VL-3B-Instruct config.json ``rms_norm_eps``. Added as N*eps on the
+    # LALU RSQRT step.
+    LM_RMS_NORM_EPS = 1e-6
+    # Softmax guard: 1 / (eps + sum(exp)), so a fully masked row gives 0, not NaN.
+    SOFTMAX_EPSILON = 1e-10
+
     # ---- weights -----------------------------------------------------------
 
     def _lm_quantized_projections(self) -> set[str]:
@@ -876,7 +883,7 @@ class Qwen25VLLMMixin:
                 dram_b=ctx.rows_addr(self.LM_ATTN_PROJ, h_row),
                 dram_out=ctx.rows_addr(residual_addr, h_row),
                 mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m) or 0
-            acc[0] += ctx.ue.rms_norm_core_dram(
+            acc[0] += ctx.ue.rms_norm_core_dram(epsilon=self.LM_RMS_NORM_EPS,
                 M=ctx.rows, N=H,
                 A_DRAM_ADDR=ctx.rows_addr(residual_addr, h_row),
                 OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LM_MLP_NORM, h_row),
@@ -1659,7 +1666,7 @@ class Qwen25VLLMMixin:
                 A_DRAM_ADDR=scaled_q,
                 B_DRAM_ADDR=k_base + kv_h * self.KV_STRIDE_HEAD,
                 OUTPUT_DRAM_ADDR=score,
-                softmax_enable=True,
+                softmax_enable=True, softmax_epsilon=self.SOFTMAX_EPSILON,
                 C_DRAM_ADDR=self.LM_BIAS,
                 bias_mode="full_matrix",
                 gpr_M_reg=batch_reg,
@@ -1845,7 +1852,7 @@ class Qwen25VLLMMixin:
             return self.matmat_mul_core(**kw) or 0
 
         if sched is None:
-            flops += self.rms_norm_core_dram(
+            flops += self.rms_norm_core_dram(epsilon=self.LM_RMS_NORM_EPS,
                 M=M, N=H, A_DRAM_ADDR=in_addr, OUTPUT_DRAM_ADDR=self.LM_PRE_NORM,
                 GAMMA_DRAM_ADDR=la["ln1"], gpr_M_reg=m_reg) or 0
 
@@ -1912,7 +1919,7 @@ class Qwen25VLLMMixin:
                 # projections directly, so it rides the region already here
                 # rather than paying its own entry/exit rendezvous.
                 ctx.ue.generate_instruction_add_set(m, ctx.rows)
-                acc[0] += ctx.ue.rms_norm_core_dram(
+                acc[0] += ctx.ue.rms_norm_core_dram(epsilon=self.LM_RMS_NORM_EPS,
                     M=ctx.rows, N=H,
                     A_DRAM_ADDR=ctx.rows_addr(in_addr, H * bpe),
                     OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LM_PRE_NORM, H * bpe),
@@ -2097,7 +2104,7 @@ class Qwen25VLLMMixin:
                     ctx.ue.generate_instruction_add_set(b_reg, M)
                     a_reg = ctx.ue.alloc_isa_reg()
                     ctx.ue.generate_instruction_add_set(a_reg, aligned_kv)
-                    f = ctx.ue.unified_attention_core(
+                    f = ctx.ue.unified_attention_core(softmax_epsilon=self.SOFTMAX_EPSILON,
                         batch=M, aligned_seq_len=aligned_kv, head_dim=AHD,
                         Q_DRAM_ADDR=ctx.q_addr(self.LM_Q_HM, qh),
                         K_DRAM_ADDR=k_base + kv_h * self.KV_STRIDE_HEAD,
@@ -2215,7 +2222,7 @@ class Qwen25VLLMMixin:
                     A_DRAM_ADDR=_sq(kv_h),
                     B_DRAM_ADDR=k_base + kv_h * self.KV_STRIDE_HEAD,
                     OUTPUT_DRAM_ADDR=_sc(kv_h),
-                    softmax_enable=True,
+                    softmax_enable=True, softmax_epsilon=self.SOFTMAX_EPSILON,
                     C_DRAM_ADDR=self.LM_BIAS, bias_mode="full_matrix",
                     gpr_M_reg=b_reg, gpr_K_reg=hd_reg,
                     gpr_N_reg=aligned_kv_reg) or 0
@@ -2328,7 +2335,7 @@ class Qwen25VLLMMixin:
                 self.generate_instruction_add_set(aligned_reg, aligned_kv)
             else:
                 aligned_reg = aligned_kv_reg
-            f = self.unified_attention_core(
+            f = self.unified_attention_core(softmax_epsilon=self.SOFTMAX_EPSILON,
                 batch=batch, aligned_seq_len=aligned_kv, head_dim=AHD,
                 Q_DRAM_ADDR=self.LM_Q_HM + plane_off,
                 K_DRAM_ADDR=k_base + kv_h * self.KV_STRIDE_HEAD,
@@ -2419,7 +2426,7 @@ class Qwen25VLLMMixin:
                 M=M, N=H, dram_a=in_addr, dram_b=self.LM_ATTN_PROJ,
                 dram_out=self.LM_RESIDUAL, mode=UE_MODE.ELTWISE_ADD,
                 gpr_M_reg=m_reg) or 0
-            flops += self.rms_norm_core_dram(
+            flops += self.rms_norm_core_dram(epsilon=self.LM_RMS_NORM_EPS,
                 M=M, N=H, A_DRAM_ADDR=self.LM_RESIDUAL,
                 OUTPUT_DRAM_ADDR=self.LM_MLP_NORM, GAMMA_DRAM_ADDR=la["ln2"],
                 gpr_M_reg=m_reg) or 0
@@ -2507,7 +2514,7 @@ class Qwen25VLLMMixin:
                 M=M, N=H, dram_a=in_addr, dram_b=self.LM_ATTN_PROJ,
                 dram_out=self.LM_RESIDUAL, mode=UE_MODE.ELTWISE_ADD,
                 gpr_M_reg=m_reg) or 0
-            flops += self.rms_norm_core_dram(
+            flops += self.rms_norm_core_dram(epsilon=self.LM_RMS_NORM_EPS,
                 M=M, N=H, A_DRAM_ADDR=self.LM_RESIDUAL,
                 OUTPUT_DRAM_ADDR=self.LM_MLP_NORM, GAMMA_DRAM_ADDR=la["ln2"],
                 gpr_M_reg=m_reg) or 0
@@ -2555,7 +2562,7 @@ class Qwen25VLLMMixin:
                         dram_out=ctx.rows_addr(self.LM_RESIDUAL, h_row),
                         mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m) or 0
                 elif step == "norm":
-                    mlp_acc[0] += ctx.ue.rms_norm_core_dram(
+                    mlp_acc[0] += ctx.ue.rms_norm_core_dram(epsilon=self.LM_RMS_NORM_EPS,
                         M=ctx.rows, N=H,
                         A_DRAM_ADDR=ctx.rows_addr(self.LM_RESIDUAL, h_row),
                         OUTPUT_DRAM_ADDR=ctx.rows_addr(self.LM_MLP_NORM, h_row),
@@ -2914,7 +2921,7 @@ class Qwen25VLLMMixin:
             # sharded region -- the layer loop has closed its last one. The
             # per-row result is what the Talker conditions on.
             final_pre = self.LM_IO_A if nl % 2 == 0 else self.LM_IO_B
-            flops += self.rms_norm_core_dram(
+            flops += self.rms_norm_core_dram(epsilon=self.LM_RMS_NORM_EPS,
                 M=execution_rows, N=d["H"], A_DRAM_ADDR=final_pre,
                 OUTPUT_DRAM_ADDR=self.LM_PREFILL_NORM,
                 GAMMA_DRAM_ADDR=self.final_norm_addr, gpr_M_reg=m_reg) or 0
@@ -3053,7 +3060,7 @@ class Qwen25VLLMMixin:
 
         final_buf = self.LM_IO_A if nl % 2 == 0 else self.LM_IO_B
         self.LM_DECODE_OUT = final_buf
-        flops += self.rms_norm_core_dram(
+        flops += self.rms_norm_core_dram(epsilon=self.LM_RMS_NORM_EPS,
             M=1, N=d["H"], A_DRAM_ADDR=final_buf,
             OUTPUT_DRAM_ADDR=self.LM_OUT_NORM,
             GAMMA_DRAM_ADDR=self.final_norm_addr, gpr_M_reg=m_reg) or 0

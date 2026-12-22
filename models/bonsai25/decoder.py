@@ -45,6 +45,8 @@ class Stage:
         self.rank = rank
         self.context = CONTEXT
         self.layers = cfg["num_hidden_layers"]
+        # text_config.rms_norm_eps (1e-6, checked by read_config), added as N * eps on the LALU RSQRT step.
+        self.eps = cfg["rms_norm_eps"]
         self.heads = partition(6, rank)
         self.segments = []
         self.resident_bytes = 0
@@ -170,7 +172,7 @@ class Stage:
 
     def norm(self, src, dest, path, rows=1, width=HIDDEN):
         gamma = self.parameter(self.weight(path + ".weight", width))
-        self.e.rms_norm_core_dram_epsilon(rows, width, src, dest, gamma)
+        self.e.rms_norm_core_dram_epsilon(rows, width, src, dest, gamma, epsilon=self.eps)
 
     def transform(self, src, dest, width):
         self.e.quantized_matmat_core(M=width // 1024, K=1024, N=1024, A_DRAM_ADDR=src,
@@ -216,7 +218,7 @@ class Stage:
                                          stride_jump_bytes=1024)
             e.sram_to_accelerator_memory(0, dest, width)
         q_gamma = self.parameter(self.weight(path + "q_norm.weight", 256) / 16)
-        e.rms_norm_core_dram_epsilon(end - first, 256, q, q, q_gamma)
+        e.rms_norm_core_dram_epsilon(end - first, 256, q, q, q_gamma, epsilon=self.eps)
         self.norm(k, k, path + "k_norm", kv1 - kv0, 256)
         for src, count in ((q, end - first), (k, kv1 - kv0)):
             for h in range(count):
@@ -233,7 +235,8 @@ class Stage:
                 Q_DRAM_ADDR=q + offset, K_DRAM_ADDR=key, V_DRAM_ADDR=value,
                 BIAS_DRAM_ADDR=self.masks, OUTPUT_DRAM_ADDR=attn + offset,
                 SCRATCH_DRAM_ADDR=self.scratch, IDENTITY_DRAM_ADDR=self.identity,
-                gpr_batch_reg=self.batch, gpr_aligned_seq_len_reg=self.seq, q_pre_scaled=True)
+                gpr_batch_reg=self.batch, gpr_aligned_seq_len_reg=self.seq, q_pre_scaled=True,
+                softmax_epsilon=1e-10)  # 1 / (eps + sum(exp)): a fully masked row gives 0, not NaN
         e.matmat_mul_core(width // 128, 128, 128, gate, self.identity, gate, sigmoid_enable=True)
         self.binary(MUL, attn, gate, attn, width)
         return self.project(path + "o_proj", attn, 6144, HIDDEN, columns=self.heads)

@@ -140,7 +140,7 @@ def main():
     def attn(lanes, h):
         attention_split_hd(ue, S, S, DP, L, buf[(lanes, "FQ")], buf[(lanes, "FK")], buf[(lanes, "FV")],
                            buf["BIAS"], buf[(lanes, "OUT")] + h * L * bpe, buf["SCR"], ident,
-                           out_row_stride=NH * L)
+                           out_row_stride=NH * L, softmax_epsilon=0.0)
 
     res = {}
     for lanes, tag in ((DP, "qkv2048"), (L, "qkv1280")):

@@ -66,6 +66,11 @@ class Qwen25OmniVisionMixin:
     raw-pixel tensor init, the combined encoder+patch program image).
     """
 
+    # Vision RMSNorm eps (block norm1/norm2 and merger ln_q): HF
+    # Qwen2_5OmniVisionEncoder hard-codes Qwen2_5OmniRMSNorm(eps=1e-6); the
+    # checkpoint's vision_config has no eps field.
+    VIS_RMS_NORM_EPS = 1e-6
+
     def _vision_dims(self) -> dict:
         """Vision geometry from the config, with the on-chip padding applied.
 
@@ -813,7 +818,7 @@ class Qwen25OmniVisionMixin:
 
             # --- attention ---
             if sched is None:
-                flops += self.rms_norm_core_dram(
+                flops += self.rms_norm_core_dram(epsilon=self.VIS_RMS_NORM_EPS,
                     M=VS, N=VH, A_DRAM_ADDR=IN, OUTPUT_DRAM_ADDR=self.VIS_NORM_OUT,
                     GAMMA_DRAM_ADDR=w["norm1_weight"], gpr_M_reg=self._prime_M(VS)) or 0
                 # One Q+K projection and one V projection per layer, both at
@@ -836,7 +841,7 @@ class Qwen25OmniVisionMixin:
                 def _proj(ctx, w=w, IN=IN, acc=acc):
                     m = gate_m_regs[ctx.engine_idx]
                     ctx.ue.generate_instruction_add_set(m, ctx.rows)
-                    acc[0] += ctx.ue.rms_norm_core_dram(
+                    acc[0] += ctx.ue.rms_norm_core_dram(epsilon=self.VIS_RMS_NORM_EPS,
                         M=ctx.rows, N=VH,
                         A_DRAM_ADDR=ctx.rows_addr(IN, h_row),
                         OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_NORM_OUT, h_row),
@@ -974,6 +979,7 @@ class Qwen25OmniVisionMixin:
                         IDENTITY_addr=self._vis_identity_dram,
                         bias_addr=self.VIS_BIAS_FULL, bias_per_head=False,
                         scratch_name="vision_attn_scratch",
+                        softmax_epsilon=self.SOFTMAX_EPSILON,
                         kernel=lambda ue, head_dim, seq_len, **kw: _attn_kernel(
                             ue, head_dim, seq_len, _acc=attn_acc, **kw))
                 else:
@@ -993,6 +999,7 @@ class Qwen25OmniVisionMixin:
                         IDENTITY_addr=self._vis_identity_dram,
                         bias_addr=self.VIS_BIAS_WIN_ZERO, bias_per_head=False,
                         scratch_name="vision_attn_scratch",
+                        softmax_epsilon=self.SOFTMAX_EPSILON,
                         kernel=lambda ue, head_dim, seq_len, **kw: _attn_kernel(
                             ue, head_dim, seq_len, _acc=attn_acc, **kw))
                 flops += attn_acc[0]
@@ -1015,7 +1022,7 @@ class Qwen25OmniVisionMixin:
 
 
                 # --- SwiGLU MLP ---
-                flops += self.rms_norm_core_dram(
+                flops += self.rms_norm_core_dram(epsilon=self.VIS_RMS_NORM_EPS,
                     M=VS, N=VH, A_DRAM_ADDR=self.VIS_RESIDUAL,
                     OUTPUT_DRAM_ADDR=self.VIS_NORM_OUT,
                     GAMMA_DRAM_ADDR=w["norm2_weight"], gpr_M_reg=self._prime_M(VS)) or 0
@@ -1061,7 +1068,7 @@ class Qwen25OmniVisionMixin:
                         dram_out=ctx.rows_addr(self.VIS_RESIDUAL, h_row),
                         mode=UE_MODE.ELTWISE_ADD, gpr_M_reg=m) or 0
                     ctx.ue.generate_instruction_add_set(m, ctx.rows)
-                    acc[0] += ctx.ue.rms_norm_core_dram(
+                    acc[0] += ctx.ue.rms_norm_core_dram(epsilon=self.VIS_RMS_NORM_EPS,
                         M=ctx.rows, N=VH,
                         A_DRAM_ADDR=ctx.rows_addr(self.VIS_RESIDUAL, h_row),
                         OUTPUT_DRAM_ADDR=ctx.rows_addr(self.VIS_NORM_OUT, h_row),
@@ -1101,7 +1108,7 @@ class Qwen25OmniVisionMixin:
 
         # --- merger ---
         final = self.VIS_IO_A if VL % 2 == 0 else self.VIS_IO_B
-        flops += self.rms_norm_core_dram(
+        flops += self.rms_norm_core_dram(epsilon=self.VIS_RMS_NORM_EPS,
             M=VS, N=VH, A_DRAM_ADDR=final, OUTPUT_DRAM_ADDR=self.VIS_POST_NORM,
             GAMMA_DRAM_ADDR=self.merger_ln_q_weight,
             gpr_M_reg=self._prime_M(VS)) or 0

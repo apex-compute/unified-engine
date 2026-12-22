@@ -275,6 +275,10 @@ class GPT2_UnifiedEngine(UnifiedEngine):
 
         fi = self._cfg["file_info"]
         model = self._cfg["model"]
+        # HF config.json layer_norm_epsilon (1e-5 for GPT-2), added as N * eps on the LALU RSQRT step;
+        # softmax adds a small guard epsilon to sum(exp) (1 / (eps + sum)).
+        self.layer_norm_eps = float(model.get("layer_norm_epsilon", 1e-5))
+        self.softmax_epsilon = 1e-10
         paths = self._cfg["paths"]
 
         self.vector_length = fi["hidden_size"]         # 768
@@ -507,7 +511,7 @@ class GPT2_UnifiedEngine(UnifiedEngine):
                 )
 
             # LayerNorm 1 (gamma + beta) — PBI row loop driven by gpr_seq_len
-            total_flops += self.layer_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
+            total_flops += self.layer_norm_core_dram(epsilon=self.layer_norm_eps, M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
                               OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM,
                               GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_LN1_GAMMA + layer_off,
                               BETA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_LN1_BETA + layer_off,
@@ -578,7 +582,7 @@ class GPT2_UnifiedEngine(UnifiedEngine):
                 # (batch) and 64-aligned KV length come from gpr_q_seq_len / gpr_aligned_seq_len,
                 # so one emitted body serves any prompt length. Q scaled by 1/sqrt(head_dim)
                 # internally; the causal mask is supplied as the full-matrix BIAS.
-                total_flops += self.unified_attention_core(
+                total_flops += self.unified_attention_core(softmax_epsilon=self.softmax_epsilon,
                     batch=q_seq_len,
                     aligned_seq_len=aligned_seq_len,
                     head_dim=ahd,
@@ -621,7 +625,7 @@ class GPT2_UnifiedEngine(UnifiedEngine):
             )
 
             # LayerNorm 2 (gamma + beta)
-            total_flops += self.layer_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
+            total_flops += self.layer_norm_core_dram(epsilon=self.layer_norm_eps, M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
                               OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM,
                               GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_LN2_GAMMA + layer_off,
                               BETA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_LN2_BETA + layer_off,
@@ -692,7 +696,7 @@ class GPT2_UnifiedEngine(UnifiedEngine):
                 self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_INPUT_DRAM, element_size=self.vector_length)
 
             # LayerNorm 1
-            total_flops += self.layer_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
+            total_flops += self.layer_norm_core_dram(epsilon=self.layer_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
                           OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM,
                           GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_LN1_GAMMA + layer_off,
                           BETA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_LN1_BETA + layer_off)
@@ -767,7 +771,7 @@ class GPT2_UnifiedEngine(UnifiedEngine):
                 # the 64-aligned KV length is dynamic via gpr_aligned_seq_len. FLASH_K/V hold
                 # aligned_seq_len gathered history rows; the [1, aligned] FLASH_BIAS masks the
                 # padding positions (>= current length) to -inf.
-                total_flops += self.unified_attention_core(
+                total_flops += self.unified_attention_core(softmax_epsilon=self.softmax_epsilon,
                     batch=1,
                     aligned_seq_len=decoder_aligned_seq_len,
                     head_dim=ahd,
@@ -799,7 +803,7 @@ class GPT2_UnifiedEngine(UnifiedEngine):
             self.sram_to_accelerator_memory(sram_address=sram(0x10000), accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, element_size=self.vector_length)
 
             # LayerNorm 2
-            total_flops += self.layer_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
+            total_flops += self.layer_norm_core_dram(epsilon=self.layer_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
                           OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM,
                           GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_LN2_GAMMA + layer_off,
                           BETA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_LN2_BETA + layer_off)
@@ -822,7 +826,7 @@ class GPT2_UnifiedEngine(UnifiedEngine):
 
         if layer_size == self.LAYER_SIZE:
             # Final LayerNorm with gamma + beta
-            total_flops += self.layer_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_OUTPUT_DRAM,
+            total_flops += self.layer_norm_core_dram(epsilon=self.layer_norm_eps, M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_OUTPUT_DRAM,
                 OUTPUT_DRAM_ADDR=self.OUTPUT_NORM_DRAM,
                 GAMMA_DRAM_ADDR=self.DRAM_ADDR_OUTPUT_LN_GAMMA,
                 BETA_DRAM_ADDR=self.DRAM_ADDR_OUTPUT_LN_BETA)

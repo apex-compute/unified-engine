@@ -131,6 +131,8 @@ class MixedSuite(FP16Suite):
                     kwargs[f"gpr_{name}_reg"] = reg
             if activation:
                 kwargs[activation + "_enable"] = True
+                if activation == "softmax":
+                    kwargs["softmax_epsilon"] = 0.0
             engine.matmat_mul_core(m, k, n, aa, bb, dst, C_DRAM_ADDR=ca,
                                    bias_mode="full_matrix", formats=formats, **kwargs)
 
@@ -169,7 +171,7 @@ class MixedSuite(FP16Suite):
             engine.unified_attention_core(
                 batch, seq, dim, qa, ka, va, ba, dst, scratch, identity,
                 formats=formats, v_format=v_format, scratch_format=scratch_format,
-                identity_format=identity_format, **kwargs)
+                identity_format=identity_format, softmax_epsilon=0.0, **kwargs)
 
         output = self.execute(engine, emit, (batch, dim))
         self.check(f"attention_{'dynamic' if dynamic else 'legacy'}_D{dim}_"
@@ -215,9 +217,9 @@ class MixedSuite(FP16Suite):
                 engine.layer_norm_core_dram(
                     m, n, aa, dst, GAMMA_DRAM_ADDR=ga, BETA_DRAM_ADDR=ba,
                     ZEROS_DRAM_ADDR=za, INV_N_DRAM_ADDR=ia,
-                    formats=formats, **kwargs)
+                    formats=formats, epsilon=0.0, **kwargs)
             else:
-                engine.rms_norm_core_dram(m, n, aa, dst, ga, formats=formats, **kwargs)
+                engine.rms_norm_core_dram(m, n, aa, dst, ga, formats=formats, epsilon=0.0, **kwargs)
 
         output = self.execute(engine, emit, (m, n))
         name = 'layer_norm' if layer_norm else 'rms_norm'

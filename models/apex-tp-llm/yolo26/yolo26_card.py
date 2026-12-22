@@ -507,6 +507,7 @@ def emit_attention(eng, q, k, v, out, n, npad, s_addr, vt_addr, mask, ident, zer
         zero_rows(eng, v.address + n * LINE, (npad - n) * LINE, zero)
     eng.bf16_transpose_core(npad, VEC, v.address, vt_addr, ident)                 # V^T: [64, npad]
     eng.matmat_mul_core(n, VEC, npad, q.address, k.address, s_addr, softmax_enable=True,
+                        softmax_epsilon=1e-10,                                      # 1 / (eps + sum(exp))
                         C_DRAM_ADDR=mask, bias_mode="broadcast_N")                 # softmax(q k^T + mask)
     eng.matmat_mul_core(n, npad, VEC, s_addr, vt_addr, out.address)                # P V
 

@@ -209,6 +209,7 @@ class TorchStorageSuite(FP16Suite):
                 batch, seq, dim, qa, ka, va, ba, dst, scratch, identity,
                 formats=self.formats, v_format=udc.StorageFormat.FP16,
                 scratch_format=udc.StorageFormat.FP16, identity_format=udc.StorageFormat.FP16,
+                softmax_epsilon=0.0,
                 **self.dimensions(engine, dynamic, batch=batch, aligned_seq_len=seq))
 
         output = self.execute(engine, emit, (batch, dim))

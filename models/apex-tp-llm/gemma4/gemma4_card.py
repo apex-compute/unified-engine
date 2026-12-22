@@ -32,6 +32,7 @@ import torch
 BF16 = 2
 VEC = 64
 NEG = -1.0e30                    # bf16 -inf stand-in for masks (exp underflows to 0)
+SOFTMAX_EPSILON = 1e-10           # softmax computes 1 / (eps + sum(exp)): a fully masked row gives 0, not NaN
 PV_CH = 512                      # T_ext is rounded up to a multiple of this
 TOPK = 8
 
@@ -72,7 +73,7 @@ SB_COS, SB_NSIN, SB_SIN, SB_TMP = 0x80000, 0x80200, 0x80400, 0x80600
 
 
 def load_base_port(name, work=None):
-    """The Qwen3.5 port module: its engine class (eps-padded RMSNorm, identity matrix, fast IF4 GEMV
+    """The Qwen3.5 port module: its engine class (identity matrix, fast IF4 GEMV
     wrapper, bounded allocators) and helpers are model-independent enough to build on."""
     import importlib.util
     work = os.path.expanduser(work or os.environ.get("APEX_TP_WORK", "~/apex_tp"))
@@ -306,7 +307,7 @@ class Gemma4Shard:
 
     def _rms(self, X, gamma, OUT, M=1, N=None):
         self.ue.rms_norm_core_dram(M=M, N=N or self.H, A_DRAM_ADDR=X, OUTPUT_DRAM_ADDR=OUT, GAMMA_DRAM_ADDR=gamma,
-                                   eps=self.eps)
+                                   epsilon=self.eps)
 
     def _to_a(self, addr, n):
         U = self.U
@@ -495,8 +496,8 @@ class Gemma4Shard:
         if do_q:
             # both heads in ONE matmul (scale 1.0: the norms carry it), shared mask row, then ONE P.V matmul
             ue.matmat_mul_core(M=nq, K=hd, N=TL, A_DRAM_ADDR=self.QR, B_DRAM_ADDR=d["K"],
-                               OUTPUT_DRAM_ADDR=d["SC"], softmax_enable=True, C_DRAM_ADDR=mask,
-                               bias_mode="broadcast_N", gpr_N_reg=r_len)
+                               OUTPUT_DRAM_ADDR=d["SC"], softmax_enable=True, softmax_epsilon=SOFTMAX_EPSILON,
+                               C_DRAM_ADDR=mask, bias_mode="broadcast_N", gpr_N_reg=r_len)
             ue.matmat_mul_core(M=nq, K=TL, N=hd, A_DRAM_ADDR=d["SC"], B_DRAM_ADDR=d["VT"],
                                OUTPUT_DRAM_ADDR=self.ATT, gpr_K_reg=r_len)
         ue._isa_reg_counter = rc
@@ -533,7 +534,7 @@ class Gemma4Shard:
         for i in range(TOPK):                         # slots the host overwrites (one DMA with the logits)
             ue.generate_instruction_add_set(R_EXP[i], 0)
         ue.matmat_mul_core(M=1, K=VEC, N=VEC, A_DRAM_ADDR=lg8_addr, B_DRAM_ADDR=ue._identity_dram_addr,
-                           OUTPUT_DRAM_ADDR=self.W8, softmax_enable=True)
+                           OUTPUT_DRAM_ADDR=self.W8, softmax_enable=True, softmax_epsilon=SOFTMAX_EPSILON)
         if FUSE:
             self._to_a(self.ZERO_H, H)                 # the subroutines accumulate into the MoE share
             self._a_to(self.SHARE_E + nb, H)
