@@ -4216,6 +4216,8 @@ class UnifiedEngine:
         variance — so it keeps the ``inv_n`` mask-vector path.) See ``rms_norm_core_dram_dynamic_test``
         in user_hw_test.py.
         """
+        if epsilon is None:
+            raise ValueError("rms_norm_core_dram_dynamic: epsilon is required (LALU param_a); pass 0 explicitly for none")
         formats = self._resolve_tensor_formats(formats)
         fn = "rms_norm_core_dram_dynamic"
         assert M >= 1 and N >= 1, f"{fn}: require M>=1 and N>=1"
@@ -4401,6 +4403,8 @@ class UnifiedEngine:
         ``x * rsqrt(mean(x**2) + epsilon) * gamma`` by passing BF16 ``N * epsilon``
         via LALU ``param_a`` on the RSQRT step (no bias BRAM or params DRAM usage).
         """
+        if epsilon is None:
+            raise ValueError("rms_norm_core_dram_legacy: epsilon is required (LALU param_a); pass 0 explicitly for none")
         formats = self._resolve_tensor_formats(formats)
         if epsilon is not None:
             if not isinstance(N, int) or N < UE_VECTOR_SIZE or N % UE_VECTOR_SIZE:
@@ -4532,6 +4536,8 @@ class UnifiedEngine:
         ``gpr_a_addr`` / ``gpr_out_addr`` / ``gpr_gamma_addr`` (dynamic path) optionally source the
         input / output / gamma DRAM bases from GPRs (word addr).
         """
+        if epsilon is None:
+            raise ValueError("rms_norm_core_dram: epsilon is required (LALU param_a); pass 0 explicitly for none")
         formats = self._resolve_tensor_formats(formats)
         if any(r is not None for r in (gpr_M_reg, gpr_N_reg, gpr_sqrt_n_reg,
                                        gpr_a_addr, gpr_out_addr, gpr_gamma_addr)):
@@ -4694,6 +4700,8 @@ class UnifiedEngine:
         vector-aligned callers. Gamma/beta pad lanes don't need special handling: after masking they're
         exactly 0 through the gamma multiply, and the caller slices ``[:N]`` off the output anyway.
         """
+        if epsilon is None:
+            raise ValueError("layer_norm_core_dram_dynamic: epsilon is required (LALU param_a); pass 0 explicitly for none")
         formats = self._resolve_tensor_formats(formats)
         fn = "layer_norm_core_dram_dynamic"
         assert M >= 1 and N >= 1, f"{fn}: require M>=1 and N>=1"
@@ -4960,6 +4968,8 @@ class UnifiedEngine:
         BRAM or params DRAM usage). So ``sqrt(N) / sqrt(N*var + N*eps) = 1 / sqrt(var + eps)``,
         and a constant row (e.g. all zeros) gives ``beta`` instead of 0/0 = NaN.
         """
+        if epsilon is None:
+            raise ValueError("layer_norm_core_dram_legacy: epsilon is required (LALU param_a); pass 0 explicitly for none")
         formats = self._resolve_tensor_formats(formats)
         fn = "layer_norm_core_dram_legacy"
         if epsilon is not None:
@@ -5056,6 +5066,8 @@ class UnifiedEngine:
         optionally source the input/output/gamma/beta DRAM bases from GPRs (word addr). The constant
         zeros buffer stays a literal because it does not vary per layer.
         """
+        if epsilon is None:
+            raise ValueError("layer_norm_core_dram: epsilon is required (LALU param_a); pass 0 explicitly for none")
         formats = self._resolve_tensor_formats(formats)
         runtime_args = (gpr_M_reg, gpr_N_reg, gpr_sqrt_n_reg, gpr_a_addr, gpr_out_addr,
                         gpr_gamma_addr, gpr_beta_addr, gpr_invn_addr, gpr_mask_addr)
@@ -6374,6 +6386,8 @@ class UnifiedEngine:
         128-lane slot. ``gpr_out_row_stride_reg`` (elements) must be the full output row, ``(N/W)*P``.
         Weight / scale / bias are still read as consecutive N rows, so only the output addressing changes.
         """
+        if softmax_enable and softmax_epsilon is None:
+            raise ValueError("matmat_mul_core: softmax_epsilon is required with softmax_enable (LALU param_a); pass 0 explicitly for none")
         formats = self._resolve_tensor_formats(formats)
         _addr_gprs = (gpr_a_addr, gpr_b_addr, gpr_out_addr, gpr_c_addr, gpr_scale_addr)
         if strip_cols is not None and gpr_M_reg is None and gpr_K_reg is None and gpr_N_reg is None:
@@ -6482,6 +6496,8 @@ class UnifiedEngine:
         N dimension — so it is only correct when ``N`` spans a full logical row, not
         a sub-row vector tile.
         """
+        if activation == "softmax" and softmax_epsilon is None:
+            raise ValueError("activation_core: softmax_epsilon is required for softmax (LALU param_a); pass 0 explicitly for none")
         formats = self._resolve_tensor_formats(formats)
         try:
             flag = self._ACTIVATION_FLAGS[activation]
@@ -6509,6 +6525,8 @@ class UnifiedEngine:
         # 2. N_chunk needs to be a multiple of UE_VECTOR_SIZE
         # 3. M_chunk * K + N_chunk * M_chunk must be less than or equal to URAM_FULL_ELEMENTS
 
+        if softmax_enable and softmax_epsilon is None:
+            raise ValueError("matmat_mul_core_legacy: softmax_epsilon is required with softmax_enable (LALU param_a); pass 0 explicitly for none")
         formats = self._resolve_tensor_formats(formats)
         bytes_per_element = 2
         if M <= 0 or K <= 0 or K % UE_VECTOR_SIZE:
@@ -6771,6 +6789,8 @@ class UnifiedEngine:
         lines. Runtime K/N, runtime output row strides, and padded output rows retain the
         per-row DMA loop.
         """
+        if softmax_enable and softmax_epsilon is None:
+            raise ValueError("matmat_mul_core_dynamic: softmax_epsilon is required with softmax_enable (LALU param_a); pass 0 explicitly for none")
         formats = self._resolve_tensor_formats(formats)
         bytes_per_element = 2
         if M <= 0 or K <= 0 or K % UE_VECTOR_SIZE:
@@ -7544,7 +7564,8 @@ class UnifiedEngine:
                              m_engine0: int = None,
                              wait_timeout_seconds: float = 10.0,
                              dynamic: bool = False,
-                             *, formats: Optional[TensorFormats] = None) -> int:
+                             *, formats: Optional[TensorFormats] = None,
+                             softmax_epsilon: Optional[float] = None) -> int:
         """
         Run one matmul on two engines in parallel by sharding rows of A along M.
 
@@ -7555,6 +7576,8 @@ class UnifiedEngine:
         Returns:
             Total theoretical FLOPs of the combined two-engine workload.
         """
+        if softmax_enable and softmax_epsilon is None:
+            raise ValueError("matmat_mul_two_cores: softmax_epsilon is required with softmax_enable (LALU param_a); pass 0 explicitly for none")
         bytes_per_element = 2
 
         assert M >= 2, f"M must be at least 2 for two-core execution, got M={M}"
@@ -7599,6 +7622,7 @@ class UnifiedEngine:
             B_DRAM_ADDR=B_DRAM_ADDR,
             OUTPUT_DRAM_ADDR=OUT0_DRAM_ADDR,
             softmax_enable=softmax_enable,
+            softmax_epsilon=softmax_epsilon,
             C_DRAM_ADDR=C0_DRAM_ADDR,
             bias_mode=bias_mode,
             is_B_quantized=is_B_quantized,
@@ -7640,6 +7664,7 @@ class UnifiedEngine:
             B_DRAM_ADDR=B_DRAM_ADDR,
             OUTPUT_DRAM_ADDR=OUT1_DRAM_ADDR,
             softmax_enable=softmax_enable,
+            softmax_epsilon=softmax_epsilon,
             C_DRAM_ADDR=C1_DRAM_ADDR,
             bias_mode=bias_mode,
             is_B_quantized=is_B_quantized,
@@ -7698,7 +7723,8 @@ class UnifiedEngine:
                                m_shards=None,
                                wait_timeout_seconds: float = 10.0,
                                dynamic: bool = False,
-                               *, formats: Optional[TensorFormats] = None) -> int:
+                               *, formats: Optional[TensorFormats] = None,
+                               softmax_epsilon: Optional[float] = None) -> int:
         """
         Run one matmul on len(ues) engines in parallel by sharding rows of A
         along M. Generalization of matmat_mul_two_cores to any engine count.
@@ -7714,6 +7740,8 @@ class UnifiedEngine:
         Returns:
             Total theoretical FLOPs of the combined multi-engine workload.
         """
+        if softmax_enable and softmax_epsilon is None:
+            raise ValueError("matmat_mul_multi_cores: softmax_epsilon is required with softmax_enable (LALU param_a); pass 0 explicitly for none")
         bytes_per_element = 2
         num_engines = len(ues)
 
@@ -7762,6 +7790,7 @@ class UnifiedEngine:
                 B_DRAM_ADDR=B_DRAM_ADDR,
                 OUTPUT_DRAM_ADDR=OUTi_DRAM_ADDR,
                 softmax_enable=softmax_enable,
+                softmax_epsilon=softmax_epsilon,
                 C_DRAM_ADDR=Ci_DRAM_ADDR,
                 bias_mode=bias_mode,
                 is_B_quantized=is_B_quantized,
@@ -8682,6 +8711,8 @@ class UnifiedEngine:
         When either dimension GPR is provided, the dynamic path is used. Optional address GPRs
         source Q/K/V/bias/output base addresses and require the dynamic path.
         """
+        if softmax_epsilon is None:
+            raise ValueError("unified_attention_core: softmax_epsilon is required (LALU param_a); pass 0 explicitly for none")
         _addr_gprs = (gpr_q_addr, gpr_k_addr, gpr_v_addr, gpr_bias_addr, gpr_out_addr,
                       gpr_head_dim_reg, gpr_scale_reg, gpr_scratch_addr, gpr_identity_addr)
         if gpr_batch_reg is None and gpr_aligned_seq_len_reg is None and not any(g is not None for g in _addr_gprs):
@@ -8761,6 +8792,8 @@ class UnifiedEngine:
         ``scratch_format=StorageFormat.BF16`` selects BF16 logits/probabilities; input
         and output ownership follows :meth:`unified_attention_core`.
         """
+        if softmax_epsilon is None:
+            raise ValueError("unified_attention_core_legacy: softmax_epsilon is required (LALU param_a); pass 0 explicitly for none")
         formats, v_format, scratch_format, identity_format, scaled_q_format = self._resolve_attention_formats(
             formats, v_format, scratch_format, identity_format, q_pre_scaled)
         bytes_per_element = 2
@@ -8885,6 +8918,8 @@ class UnifiedEngine:
         the same one-time zero-init this session already added for VIS_QK/
         VIS_V's own pad lanes).
         """
+        if softmax_epsilon is None:
+            raise ValueError("unified_attention_core_dynamic: softmax_epsilon is required (LALU param_a); pass 0 explicitly for none")
         formats, v_format, scratch_format, identity_format, scaled_q_format = self._resolve_attention_formats(
             formats, v_format, scratch_format, identity_format, q_pre_scaled)
         pv_n = head_dim if pv_head_dim is None else pv_head_dim
@@ -11752,6 +11787,7 @@ class UnifiedEngine:
                                 num_groups: int = 32,
                                 scale_mag: float = 1.0,
                                 eps: float = 1e-6,
+                                softmax_epsilon: Optional[float] = None,
                                 timeout_s: float = 300.0) -> torch.Tensor:
         """SD/SDXL VAE mid-block spatial self-attention (``AttnBlock``):
 
@@ -11778,6 +11814,8 @@ class UnifiedEngine:
         ``C % 64 == 0`` and ``H*W % 64 == 0`` (the attention core's
         ``aligned_seq_len`` granularity).
         """
+        if softmax_epsilon is None:
+            raise ValueError("run_vae_attention_block: softmax_epsilon is required (LALU param_a); pass 0 explicitly for none")
         assert x.dim() == 3, f"expected (C, H, W), got shape {tuple(x.shape)}"
         C, H, W = x.shape
         seq = H * W
@@ -11838,7 +11876,8 @@ class UnifiedEngine:
             batch=seq, aligned_seq_len=seq, head_dim=C,
             Q_DRAM_ADDR=Q, K_DRAM_ADDR=K, V_DRAM_ADDR=V,
             BIAS_DRAM_ADDR=BIAS, OUTPUT_DRAM_ADDR=OUT,
-            SCRATCH_DRAM_ADDR=SCRATCH, IDENTITY_DRAM_ADDR=IDENT)
+            SCRATCH_DRAM_ADDR=SCRATCH, IDENTITY_DRAM_ADDR=IDENT,
+            softmax_epsilon=softmax_epsilon)
         self.stop_capture()
         self.generate_instruction_halt()
         program_dram_addr = self.get_program_dram_addr()
@@ -11872,6 +11911,7 @@ class UnifiedEngine:
     def run_vae_decoder(self, z: torch.Tensor, weights: dict, *,
                         num_groups: int = 32, scale_mag: float = 1.0,
                         eps: float = 1e-6, fuse_upsample: bool = True,
+                        softmax_epsilon: Optional[float] = None,
                         progress: bool = False,
                         timeout_s: float = 600.0,
                         **plan_kwargs) -> torch.Tensor:
@@ -11978,7 +12018,7 @@ class UnifiedEngine:
                         f"{sorted(unexpected)}; expected exactly {sorted(required)}")
                 cur = self.run_vae_attention_block(
                     cur, num_groups=num_groups, scale_mag=scale_mag, eps=eps,
-                    timeout_s=timeout_s, **w)
+                    softmax_epsilon=softmax_epsilon, timeout_s=timeout_s, **w)
             elif prim == 'run_eltwise_add_layer':
                 cur = self.run_eltwise_add_layer(cur, residual.pop(block),
                                                  timeout_s=timeout_s)

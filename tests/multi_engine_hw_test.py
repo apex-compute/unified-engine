@@ -488,6 +488,7 @@ def matmat_mul_norm_chain_n_engine_test(M: int, K1: int, N1: int, N2: int,
         ue.rms_norm_core_dram(
             M=m, N=N1, A_DRAM_ADDR=shard.tensors['NORM_OUT'], OUTPUT_DRAM_ADDR=shard.tensors['NORM_OUT'],
             GAMMA_DRAM_ADDR=shard.tensors['GAMMA'],
+            epsilon=0.0,
         )
         ue.matmat_mul_core(
             M=m, K=N1, N=N2,
@@ -586,12 +587,14 @@ def matmat_mul_norm_attn_chain_n_engine_test(M: int, K1: int, N1: int, aligned_s
         ue.rms_norm_core_dram(
             M=m, N=N1, A_DRAM_ADDR=shard.tensors['NORM_OUT'], OUTPUT_DRAM_ADDR=shard.tensors['NORM_OUT'],
             GAMMA_DRAM_ADDR=shard.tensors['GAMMA'],
+            epsilon=0.0,
         )
         ue.unified_attention_core(
             batch=m, aligned_seq_len=aligned_seq_len, head_dim=head_dim,
             Q_DRAM_ADDR=shard.tensors['NORM_OUT'], K_DRAM_ADDR=shard.tensors['K'], V_DRAM_ADDR=shard.tensors['V'],
             BIAS_DRAM_ADDR=shard.tensors['BIAS'], OUTPUT_DRAM_ADDR=shard.tensors['ATTN_OUT'],
             SCRATCH_DRAM_ADDR=shard.tensors['SCRATCH'], IDENTITY_DRAM_ADDR=shard.tensors['IDENTITY'],
+            softmax_epsilon=0.0,
         )
         ue.matmat_mul_core(
             M=m, K=head_dim, N=N2,
@@ -671,6 +674,7 @@ def _scheduler_chain_body_factory(K1, N1, N2, addrs, bpe=2):
             GAMMA_DRAM_ADDR=addrs['GAMMA'], BETA_DRAM_ADDR=addrs['BETA'],
             ZEROS_DRAM_ADDR=ctx.per_engine('zeros'),              # PER_ENGINE
             gpr_M_reg=ctx.m_reg,
+            epsilon=0.0,
         )
         ctx.ue.matmat_mul_core(
             M=ctx.rows, K=N1, N=N2,
@@ -843,7 +847,7 @@ def sharded_scheduler_multi_region_test(M: int = 256, K: int = 512, H: int = 128
                 A_DRAM_ADDR=ctx.rows_addr(A[dst], H * bpe),
                 OUTPUT_DRAM_ADDR=ctx.rows_addr(A[dst], H * bpe),
                 GAMMA_DRAM_ADDR=A['GAMMA'], BETA_DRAM_ADDR=A['BETA'],
-                ZEROS_DRAM_ADDR=ctx.per_engine('zeros'), gpr_M_reg=ctx.m_reg)
+                ZEROS_DRAM_ADDR=ctx.per_engine('zeros'), gpr_M_reg=ctx.m_reg, epsilon=0.0)
         return body
 
     def solo_attention(q_addr, out_addr):
@@ -852,7 +856,7 @@ def sharded_scheduler_multi_region_test(M: int = 256, K: int = 512, H: int = 128
             batch=M, aligned_seq_len=M, head_dim=H,
             Q_DRAM_ADDR=q_addr, K_DRAM_ADDR=A['K'], V_DRAM_ADDR=A['V'],
             BIAS_DRAM_ADDR=A['BIAS'], OUTPUT_DRAM_ADDR=out_addr,
-            SCRATCH_DRAM_ADDR=scratch, IDENTITY_DRAM_ADDR=A['IDENT'])
+            SCRATCH_DRAM_ADDR=scratch, IDENTITY_DRAM_ADDR=A['IDENT'], softmax_epsilon=0.0)
 
     primary.start_capture()
     primary.reset_isa_reg_counter()
@@ -932,7 +936,7 @@ def sharded_scheduler_passthrough_identity_test(M: int = 256, K1: int = 512, N1:
                        OUTPUT_DRAM_ADDR=addrs['MID'], gpr_M_reg=m_reg)
     ue.layer_norm_core_dram(M=M, N=N1, A_DRAM_ADDR=addrs['MID'], OUTPUT_DRAM_ADDR=addrs['MID'],
                             GAMMA_DRAM_ADDR=addrs['GAMMA'], BETA_DRAM_ADDR=addrs['BETA'],
-                            ZEROS_DRAM_ADDR=zeros_addr, gpr_M_reg=m_reg)
+                            ZEROS_DRAM_ADDR=zeros_addr, gpr_M_reg=m_reg, epsilon=0.0)
     ue.matmat_mul_core(M=M, K=N1, N=N2, A_DRAM_ADDR=addrs['MID'], B_DRAM_ADDR=addrs['B2'],
                        OUTPUT_DRAM_ADDR=addrs['OUT'], gpr_M_reg=m_reg)
     ue.stop_capture()
@@ -969,7 +973,7 @@ def sharded_scheduler_passthrough_identity_test(M: int = 256, K1: int = 512, N1:
         sched2 = MultiEngineScheduler(ue, num_engines=1)
         ue.start_capture()
         sched2.begin_program()
-        sched2.sharded_region(M, lambda ctx: ctx.ue.unified_attention_core_dynamic())
+        sched2.sharded_region(M, lambda ctx: ctx.ue.unified_attention_core_dynamic(softmax_epsilon=0.0))
     except AssertionError as exc:
         rejected = "not allowed inside a sharded region" in str(exc)
     finally:
@@ -1480,7 +1484,7 @@ def sharded_scheduler_head_attn_test(H: int = 8, seq_len: int = 256, head_dim: i
         H, seq_len, head_dim,
         Q_addr=addrs['Q'], K_addr=addrs['K'], V_addr=addrs['V'],
         OUT_addr=addrs['OUT'], IDENTITY_addr=addrs['IDENTITY'],
-        gqa_ratio=gqa_ratio, mode=mode)
+        gqa_ratio=gqa_ratio, mode=mode, softmax_epsilon=0.0)
     sched.finalize()
     primary.generate_instruction_halt()
     primary.stop_capture()

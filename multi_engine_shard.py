@@ -2822,6 +2822,8 @@ class MultiEngineScheduler:
         carries its own full unroll and the total program bytes are merely
         redistributed, not multiplied. Check :meth:`worker_program_bytes`.
         """
+        if softmax_epsilon is None:
+            raise ValueError("head_sharded_attention: softmax_epsilon is required (LALU param_a); pass 0 explicitly for none")
         if kernel is None:
             import nn_lib
             kernel = nn_lib.prefill_flash_attention_core
