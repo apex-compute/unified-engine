@@ -35,7 +35,12 @@ def tokenizer_for(manifest, local_path=None, *, cache_dir=None):
         try:
             tokenizer = AutoTokenizer.from_pretrained(source['repo'], local_files_only=True, **options)
         except OSError:
-            tokenizer = AutoTokenizer.from_pretrained(source['repo'], **options)
+            # Not cached: fetch it, retrying transient Hugging Face errors (a gateway
+            # timeout or a dropped connection surfaces here as OSError).
+            from weights import retry_download
+            tokenizer = retry_download(lambda: AutoTokenizer.from_pretrained(source['repo'], **options),
+                                       f"tokenizer {source['repo']}",
+                                       transient=lambda error: isinstance(error, OSError))
     metadata = manifest.get('tokenizer', {})
     tokens = metadata.get('tokenizer.ggml.tokens')
     if tokens is None or len(tokens) != manifest['config']['vocab_size']:

@@ -14,7 +14,10 @@ import math
 import os
 from pathlib import Path
 import struct
+import sys
 import tempfile
+import time
+import urllib.error
 import urllib.request
 
 import numpy as np
@@ -535,6 +538,39 @@ def verify_parameters(directory, manifest=None):
     return actual
 
 
+# Hugging Face downloads: retry transient failures (gateway timeouts, rate
+# limits, dropped connections) with a growing wait; a size or hash mismatch
+# is not retried.
+DOWNLOAD_ATTEMPTS = 6
+DOWNLOAD_FIRST_WAIT_S = 30
+DOWNLOAD_MAX_WAIT_S = 300
+_RETRY_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504}
+
+
+def is_transient_download_error(error) -> bool:
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in _RETRY_HTTP_CODES
+    return isinstance(error, (urllib.error.URLError, TimeoutError, ConnectionError))
+
+
+def retry_download(fetch, what, *, attempts=None, first_wait=None, max_wait=None,
+                   transient=is_transient_download_error, sleep=time.sleep):
+    """Call fetch() until it succeeds, waiting between attempts after a transient error."""
+    attempts = DOWNLOAD_ATTEMPTS if attempts is None else attempts
+    wait = DOWNLOAD_FIRST_WAIT_S if first_wait is None else first_wait
+    max_wait = DOWNLOAD_MAX_WAIT_S if max_wait is None else max_wait
+    for attempt in range(1, attempts + 1):
+        try:
+            return fetch()
+        except Exception as error:  # noqa: BLE001 - re-raised unless transient
+            if attempt == attempts or not transient(error):
+                raise
+            print(f"{what}: attempt {attempt}/{attempts} failed ({error}); retrying in {wait:.0f} s",
+                  file=sys.stderr, flush=True)
+            sleep(wait)
+            wait = min(wait * 2, max_wait)
+
+
 def download_model(cache_dir=None, model_size="1.7b") -> Path:
     """Download and hash-check an official 128-element PQ2_0 artifact."""
     source = model_spec(model_size)["source"]
@@ -546,6 +582,10 @@ def download_model(cache_dir=None, model_size="1.7b") -> Path:
             raise ValueError(f"Cached artifact has an incorrect size/hash: {destination}")
         return destination
     url = f"https://huggingface.co/{source['repo']}/resolve/{source['revision']}/{source['filename']}"
+    return retry_download(lambda: _fetch_pinned(url, source, cache, destination), f"download {source['filename']}")
+
+
+def _fetch_pinned(url, source, cache, destination) -> Path:
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="wb", dir=cache, prefix=".download-", delete=False) as out:
