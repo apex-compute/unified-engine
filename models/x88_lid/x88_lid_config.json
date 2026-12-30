@@ -1,0 +1,32 @@
+{
+  "model": {
+    "name": "pi0.5 x88 lid policy (8-layer SigLIP tower, 6-layer Gemma language model, 6-layer action expert)",
+    "note": "Architecture numbers are read from the package's own config.json; nothing here repeats them."
+  },
+  "paths": {
+    "package_dir": "~/x88_lid",
+    "weights": "model.safetensors",
+    "golden": "golden.safetensors",
+    "stats": "normalization_stats.json",
+    "package_config": "config.json"
+  },
+  "dram_layout": {
+    "params_dram_base": "0x00000000",
+    "tensor_dram_base": "0x40000000",
+    "program_dram_base": "0x80000000",
+    "worker_arena_base": "0x90000000",
+    "worker_arena_stride": "0x08000000",
+    "worker_tensor_offset": "0x01000000",
+    "worker_program_offset": "0x04000000"
+  },
+  "hw_notes": {
+    "weights": "bf16 everywhere (16-bit bring-up); the 23-row token table stays on the host",
+    "vision_heads": "16 heads of 72 are not 64-multiples: q / k / v weights get zero rows so each head sits in a 128-lane slot, the output projection gets zero columns; the query scale stays 1/sqrt(72)",
+    "patch": "3 x 14 x 14 = 588 inputs per patch -> 640 lanes (zero columns)",
+    "prefix_length": "the prompt is 21..39 rows, so the prefix is 149..167 rows; the program always runs 167, the unused rows hold a dummy token and are masked as keys (-inf bias columns written per decision)",
+    "expert_norms": "the time embedding is constant per flow step, so scale / shift / gate are host constants: scale is the norm weight, shift becomes the bias of the matmuls that read the norm, gate is folded into the rows of the output projection and of the MLP down projection (one copy per step)",
+    "attention": "one shared key / value head: engines split the QUERY rows of each head and all read the same K / V; expert keys = prefix rows 0..166 + its own 50 rows written behind them",
+    "gelu": "vision MLP and the gated MLPs use the device's x*sigmoid(1.702x); compare against the reference with hw_gelu=True",
+    "state_action": "32 -> 64 lanes (zero columns)"
+  }
+}
