@@ -355,7 +355,7 @@ def conv2d_3x3_stride2_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM
                              H_in: int, W_in: int, C_in: int, C_out: int,
                              relu6_enable: bool = False,
                              rows: tuple[int, int] | None = None) -> None:
-    """Conv2d(kernel=3, stride=2, pad=1) via row-by-row im2col + matmul. HWC layout.
+    """Conv2d(kernel=3, stride=2, TF SAME padding) via row-by-row im2col + matmul. HWC layout.
     Weight pre-reshaped (C_out, 9*C_in). C_in and C_out multiples of 64.
     IM2COL_DRAM needs W_out*9*C_in elements (reused per row).
     ``rows=(h0, h1)`` computes only output rows h0..h1-1 (default: all).
@@ -364,14 +364,15 @@ def conv2d_3x3_stride2_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM
     H_out = (H_in - 1) // 2 + 1
     W_out = (W_in - 1) // 2 + 1
     W_CHUNK = max(1, ue_sram.near_full_elements() // K)
+    org_h, org_w = _tf_same_origin(H_in, 2), _tf_same_origin(W_in, 2)
     for h_out in (range(H_out) if rows is None else range(*rows)):
-        h_in = h_out * 2
+        h_in = h_out * 2 + org_h
         for w_start in range(0, W_out, W_CHUNK):
             w_end = min(w_start + W_CHUNK, W_out)
             w_count = w_end - w_start
             sram_off = 0
             for w_out in range(w_start, w_end):
-                w_in = w_out * 2
+                w_in = w_out * 2 + org_w
                 for dy in range(-1, 2):
                     for dx in range(-1, 2):
                         nh, nw = h_in + dy, w_in + dx
@@ -399,7 +400,7 @@ def conv2d_3x3_dw_tapwise_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_D
                                 stride: int = 1, W_chunk_max: int = 32,
                                 relu6_enable: bool = True,
                                 rows: tuple[int, int] | None = None) -> None:
-    """Depthwise Conv2d(kernel=3, pad=1, groups=C) via tap-wise eltwise mul+add.
+    """Depthwise Conv2d(kernel=3, groups=C, TF SAME padding) via tap-wise eltwise mul+add.
 
     ``rows=(h0, h1)`` computes only output rows h0..h1-1 (one engine's share; it reads
     input rows up to one past either end, so the caller fences after whoever wrote them).
@@ -408,7 +409,9 @@ def conv2d_3x3_dw_tapwise_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_D
     Replaces the block-diagonal matmul (which multiplied through 63/64 zero
     columns per row, wasting 64x the arithmetic) with the exact-compute form:
 
-        out[h, w, c] = bias[c] + sum_{(dy,dx) in 3x3} in[h+dy, w+dx, c] * w[c,dy,dx]
+        out[h, w, c] = bias[c] + sum_{(dy,dx) in 3x3} in[h*s+o+dy, w*s+o+dx, c] * w[c,dy,dx]
+
+    (s = stride, o = _tf_same_origin(): 0 for stride 1, 1 for stride 2 on an even input)
 
     For each 64-channel block we hold the accumulator (W_chunk x 64) in URAM_B,
     gather the shifted input slab (W_chunk x 64) into URAM_A per tap, multiply
@@ -447,6 +450,7 @@ def conv2d_3x3_dw_tapwise_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_D
 
     W_chunk = min(W_chunk_max, W_out)
     r0, r1 = (0, H_out) if rows is None else rows
+    org_h, org_w = _tf_same_origin(H_in, stride), _tf_same_origin(W_in, stride)
 
     for blk in range(n_blocks):
         c_off = blk * BLK
@@ -457,7 +461,7 @@ def conv2d_3x3_dw_tapwise_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_D
         # (1) Tap-wise accumulate every output pixel of this 64-block into
         #     ACC_DRAM (contiguous (H_out*W_out, 64) layout — single block).
         for h_out in range(r0, r1):
-            h_in = h_out * stride
+            h_in = h_out * stride + org_h
             for w_start in range(0, W_out, W_chunk):
                 w_end = min(w_start + W_chunk, W_out)
                 w_count = w_end - w_start
@@ -487,9 +491,10 @@ def conv2d_3x3_dw_tapwise_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_D
                                 ZERO_PAD_DRAM_ADDR, A_SRAM + w_offset * BLK * _BPE, BLK)
                     else:
                         # Valid output-pixel window [p_first, p_last] (global w),
-                        # i.e. those with 0 <= p*stride+dx < W_in.
-                        p_first = 1 if dx < 0 else 0            # ceil(-dx/stride) for dx in {-1,0,1}
-                        p_last = (W_in - 1 - dx) // stride      # floor((W_in-1-dx)/stride)
+                        # i.e. those with 0 <= p*stride+ox < W_in, ox = org_w + dx.
+                        ox = org_w + dx
+                        p_first = 1 if ox < 0 else 0            # ceil(-ox/stride) for ox in {-1,0,1,2}
+                        p_last = (W_in - 1 - ox) // stride      # floor((W_in-1-ox)/stride)
                         lo = max(w_start, p_first) - w_start
                         hi = min(w_end - 1, p_last) - w_start + 1
                         # OOB columns before the valid window -> zero per-pixel.
@@ -498,7 +503,7 @@ def conv2d_3x3_dw_tapwise_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_D
                                 ZERO_PAD_DRAM_ADDR, A_SRAM + w_offset * BLK * _BPE, BLK)
                         # In-bounds run -> single strided DMA.
                         if hi > lo:
-                            nw0 = (w_start + lo) * stride + dx
+                            nw0 = (w_start + lo) * stride + ox
                             ue.accelerator_memory_to_sram(
                                 INPUT_DRAM_ADDR + (nh * W_in + nw0) * C * _BPE + c_off * _BPE,
                                 A_SRAM + lo * BLK * _BPE, BLK,
@@ -606,6 +611,21 @@ def global_avgpool_dram(ue: UnifiedEngine, INPUT_DRAM_ADDR: int, OUTPUT_DRAM_ADD
 # ---------------------------------------------------------------------------
 # Weight prep helpers
 # ---------------------------------------------------------------------------
+
+def _tf_same_origin(size_in: int, stride: int, k: int = 3) -> int:
+    """Input index of tap 0 of output pixel 0, relative to centre ``out*stride``.
+
+    TF SAME padding puts the odd pad element at the end: for k=3, stride 2 and an
+    even input the pad is (0 before, 1 after), so output i reads input rows
+    2i..2i+2, one row/column later than PyTorch's symmetric pad=1 (2i-1..2i+1).
+    Returns 1 - pad_before, so tap dy in {-1, 0, 1} reads ``out*stride + origin + dy``.
+    """
+    if stride == 1:
+        return 0
+    rem = size_in % stride
+    pad_total = max(k - (stride if rem == 0 else rem), 0)
+    return (k - 1) // 2 - pad_total // 2
+
 
 def _bn_fold(w_conv, bn_w, bn_b, bn_mean, bn_var, eps=1e-3):
     """Fold BatchNorm into conv weight and bias at load time.
@@ -1309,13 +1329,17 @@ def generate_anchors(image_size: int) -> torch.Tensor:
         cy = cy.reshape(-1, 1)                # (HW, 1)
         cx = cx.reshape(-1, 1)
         # Each anchor: (scale * sqrt(ratio), scale / sqrt(ratio)) for (w, h).
+        # TF's grid_anchor_generator builds the per-position anchors with
+        # ops.meshgrid(scales, aspect_ratios) and flattens it, so the aspect
+        # ratio is the outer loop and the scale the inner one:
+        # (1.0, s0), (1.0, s1), (2.0, s0), (2.0, s1), (0.5, s0), (0.5, s1).
+        # The head's 6 per-position slots are trained in this order; a
+        # scale-major order pairs the deltas/scores with the wrong anchors.
         hs, ws = [], []
-        for octave in octave_scales:
-            for ratio in _ASPECT_RATIOS:
+        for ratio in _ASPECT_RATIOS:
+            for octave in octave_scales:
                 hs.append(base * octave / (ratio ** 0.5))
                 ws.append(base * octave * (ratio ** 0.5))
-        # Order TF uses: outer loop aspect ratio? Actually multiscale_anchor_generator
-        # iterates `for scale in scales: for aspect in aspect_ratios:` which matches above.
         h = torch.tensor(hs).reshape(1, -1)   # (1, A)
         w = torch.tensor(ws).reshape(1, -1)
         # Broadcast to (HW, A) then flatten.
