@@ -1,0 +1,72 @@
+# @package _global_
+# Runtime settings for Springbok: the two road cameras, rendered straight into openpilot's model
+# frames at 20 Hz.
+
+defaults:
+  - _self_
+
+# The driver runs as a host process (it has to reach the accelerator), as AlpaSim's manual driver
+# does: use with driver_source=external_static.
+wizard:
+  external_services:
+    driver:
+      - "localhost:6789"
+  debug_flags:
+    use_localhost: true     # containers on the host network, so the runtime can reach the host driver
+
+runtime:
+  simulation_config:
+    # The model warms its 2 s history up on the logged lead-in, so it must be called during it.
+    skip_driver_during_force_gt: false
+    force_gt_duration_us: 2_200_000   # as AlpaSim's Alpamayo 2 Edge setup
+    control_timestep_us: 100_000      # AlpaSim's default: one plan per 0.1 s
+    # The hood masks are drawn for the recorded camera geometry, not for the views below.
+    ego_mask_rig_config_id: null
+
+    cameras:
+    - logical_id: camera_front_tele_30fov
+      height: 256
+      width: 512
+      frame_interval_us: 50_000       # the model steps at 20 Hz
+      shutter_duration_us: 15_000
+
+    - logical_id: camera_front_wide_120fov
+      height: 256
+      width: 512
+      frame_interval_us: 50_000
+      shutter_duration_us: 15_000
+
+  # openpilot's model frames (common/transformations/model.py): 512 x 256, level and straight
+  # ahead (the "calibrated" frame), narrow f = 910 with the horizon at row 47.6, wide f = 455 with
+  # the horizon at row 151.8. Both sit at this rig's front camera position; the rotation is the
+  # pure axis swap rig (forward, left, up) -> camera (right, down, forward).
+  extra_cameras:
+    - logical_id: camera_front_tele_30fov
+      rig_to_camera:
+        translation_m: [1.66, 0.0, 1.52]
+        rotation_xyzw: [-0.5, 0.5, -0.5, 0.5]
+      intrinsics:
+        model: opencv_pinhole
+        opencv_pinhole:
+          focal_length: [910.0, 910.0]
+          principal_point: [256.0, 47.6]
+          radial: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+          tangential: [0.0, 0.0]
+          thin_prism: [0.0, 0.0, 0.0, 0.0]
+      resolution_hw: [256, 512]
+      shutter_type: GLOBAL
+
+    - logical_id: camera_front_wide_120fov
+      rig_to_camera:
+        translation_m: [1.66, 0.0, 1.52]
+        rotation_xyzw: [-0.5, 0.5, -0.5, 0.5]
+      intrinsics:
+        model: opencv_pinhole
+        opencv_pinhole:
+          focal_length: [455.0, 455.0]
+          principal_point: [256.0, 151.8]
+          radial: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+          tangential: [0.0, 0.0]
+          thin_prism: [0.0, 0.0, 0.0, 0.0]
+      resolution_hw: [256, 512]
+      shutter_type: GLOBAL

@@ -1,0 +1,34 @@
+# Standalone driver process on the host (the route the accelerator backend needs):
+#   SPRINGBOK_BACKEND=host uv run --no-sync --project src/driver python -m alpasim_driver.main \
+#       --config-path=/home/rohit/unified-engine/models/springbok/sim/host_driver_config --config-name=springbok
+# Key layout follows AlpaSim's src/driver/configs/manual.yaml (@ 58d2559).
+
+log_level: INFO
+
+model:
+  model_type: springbok
+  checkpoint_path: "unused"
+  device: "cuda"
+  image_decode_device: cpu
+  num_trajectory_samples: 1
+
+host: "0.0.0.0"
+port: 6789
+
+inference:
+  use_cameras:
+    - camera_front_tele_30fov
+    - camera_front_wide_120fov
+  max_batch_size: 1
+  subsample_factor: 1
+  context_length: 4
+
+route:
+  use_waypoint_commands: true
+
+output_dir: "."
+
+trajectory_optimizer:
+  enabled: false
+
+plot_debug_images: false

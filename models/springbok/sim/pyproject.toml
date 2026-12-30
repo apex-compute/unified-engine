@@ -1,0 +1,30 @@
+# Registers Springbok with AlpaSim (docs/PLUGIN_SYSTEM.md, AlpaSim @ 58d2559):
+#   alpasim.models  -> model_type: springbok
+#   alpasim.configs -> wizard finds driver=springbok in alpasim_springbok_configs/driver/
+# Install editable from the AlpaSim checkout (the plugin imports ../springbok_cpu_reference.py
+# and ../springbok_test.py by path):
+#   uv pip install -e /home/rohit/unified-engine/models/springbok/sim
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "alpasim-springbok"
+version = "0.0.1"
+description = "AlpaSim driver plugin for comma.ai Springbok"
+requires-python = ">=3.11"
+# torch / numpy / opencv / pillow come from the AlpaSim driver environment
+dependencies = ["numpy", "torch", "pillow"]
+
+[project.entry-points."alpasim.models"]
+springbok = "alpasim_springbok_driver:SpringbokModel"
+
+[project.entry-points."alpasim.configs"]
+springbok = "alpasim_springbok_configs"
+
+[tool.setuptools]
+py-modules = ["alpasim_springbok_driver"]
+packages = ["alpasim_springbok_configs", "alpasim_springbok_configs.driver"]
+
+[tool.setuptools.package-data]
+"alpasim_springbok_configs.driver" = ["*.yaml"]
