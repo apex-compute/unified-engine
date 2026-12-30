@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Apex · robot</title>
+<style>
+  :root {   /* apexcompute.com */
+    --bg: #0a0f18; --panel: rgba(16,24,35,.72); --panel2: #162131; --line: #243143; --line2: #364960;
+    --text: #f0f4f8; --dim: #a7b4c7; --faint: #8292a9;
+    --teal: #29decc; --royal: #3557d6; --peri: #9db1ff;
+    --green: #29decc; --amber: #f5b942; --red: #ff5d6c; --blue: #9db1ff;
+    --r: 14px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: radial-gradient(1100px 520px at 18% -12%, rgba(53,87,214,.30), transparent 62%),
+                radial-gradient(900px 480px at 105% -8%, rgba(41,222,204,.13), transparent 60%), var(--bg);
+    color: var(--text); font: 14px/1.4 "Inter", Helvetica, Arial, sans-serif; -webkit-font-smoothing: antialiased;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  header { display: flex; align-items: center; gap: 12px; padding: 18px 28px 16px; }
+  .apex { height: 34px; width: auto; display: block; margin-right: auto; filter: drop-shadow(0 4px 18px rgba(53,87,214,.35)); }
+  .chip { display: flex; align-items: center; gap: 9px; height: 36px; padding: 0 14px; border-radius: 10px; background: var(--panel);
+          border: 1px solid var(--line); backdrop-filter: blur(10px); white-space: nowrap; font-size: 13px; }
+  .chip .k { color: var(--faint); font-weight: 500; }
+  .chip .v { font-weight: 600; color: var(--text); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line2); flex: none; position: relative; }
+  .dot.live::after { content: ""; position: absolute; inset: -5px; border-radius: 50%; border: 2px solid currentColor; opacity: 0;
+                     animation: ping 1.6s ease-out infinite; }
+  .g { background: var(--teal); color: var(--teal); box-shadow: 0 0 12px rgba(41,222,204,.7); }
+  .a { background: var(--amber); color: var(--amber); box-shadow: 0 0 12px rgba(245,185,66,.6); }
+  .rd { background: var(--red); color: var(--red); box-shadow: 0 0 12px rgba(255,93,108,.7); }
+  .b { background: var(--peri); color: var(--peri); box-shadow: 0 0 12px rgba(157,177,255,.6); }
+  @keyframes blink { 50% { opacity: .3; } }
+  @keyframes ping { 0% { transform: scale(.6); opacity: .8; } 100% { transform: scale(1.8); opacity: 0; } }
+
+
+  main { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 18px; padding: 0 28px 100px; align-items: center; }
+  .cam { position: relative; border-radius: var(--r); overflow: hidden; background: #101823; border: 1px solid var(--line);
+         box-shadow: 0 24px 70px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.03); min-height: 0; aspect-ratio: 4 / 3; max-height: 100%; justify-self: center; width: 100%; }
+  .cam img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .cam .tag { position: absolute; top: 12px; left: 12px; display: flex; gap: 8px; align-items: center; padding: 6px 11px; border-radius: 10px;
+              background: rgba(10,15,24,.66); backdrop-filter: blur(10px); border: 1px solid var(--line); font-size: 12px; font-weight: 600; }
+  .cam .tag small { color: var(--dim); font-weight: 500; }
+  .cam .rec { position: absolute; top: 12px; right: 12px; padding: 6px 10px; border-radius: 10px; font-size: 11px; font-weight: 700; letter-spacing: .8px;
+              background: rgba(10,15,24,.66); backdrop-filter: blur(10px); border: 1px solid var(--line); display: flex; gap: 7px; align-items: center; }
+  .legend { position: absolute; bottom: 12px; left: 12px; display: flex; gap: 12px; padding: 6px 11px; border-radius: 10px; font-size: 11px; color: var(--dim);
+            background: rgba(10,15,24,.66); backdrop-filter: blur(10px); border: 1px solid var(--line); }
+  .legend b { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+  .cam img { transition: filter .35s ease; }
+  .cam.stale img { filter: brightness(.38) saturate(.6) blur(1.5px); }
+  .veil { position: absolute; inset: 0; display: grid; place-items: center; opacity: 0; pointer-events: none; transition: opacity .35s ease; }
+  .cam.stale .veil { opacity: 1; }
+  .veil div { display: flex; align-items: center; gap: 10px; padding: 10px 16px; border-radius: 12px; font-size: 13px; font-weight: 600;
+              background: rgba(7,8,11,.6); border: 1px solid var(--line); backdrop-filter: blur(10px); color: var(--text); }
+  .spin { width: 14px; height: 14px; border-radius: 50%; border: 2px solid rgba(255,255,255,.2); border-top-color: var(--teal); animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .cam.running { border-color: rgba(41,222,204,.45); box-shadow: 0 0 0 1px rgba(41,222,204,.18), 0 0 40px rgba(41,222,204,.08), 0 20px 60px rgba(0,0,0,.45); }
+
+  /* floating control dock */
+  .dock { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; padding: 8px;
+          border-radius: 18px; background: rgba(16,24,35,.82); border: 1px solid var(--line); backdrop-filter: blur(16px);
+          box-shadow: 0 18px 50px rgba(0,0,0,.55); }
+  .btn { display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 14px; border-radius: 9px; border: 1px solid var(--line2);
+         background: var(--panel2); color: var(--text); font: 600 13px/1 inherit; cursor: pointer; transition: all .15s; }
+  .btn:hover:not(:disabled) { background: rgba(255,255,255,.1); transform: translateY(-1px); }
+  .btn:disabled { opacity: .35; cursor: not-allowed; }
+  .btn svg { width: 14px; height: 14px; }
+  .btn kbd { font: 600 10px/1 ui-monospace, monospace; color: var(--dim); border: 1px solid var(--line); border-radius: 5px; padding: 3px 5px; }
+  .btn.go { background: linear-gradient(180deg, #3ee6d5, #20bfb0); border-color: transparent; color: #04211e; }
+  .btn.go:hover:not(:disabled) { box-shadow: 0 6px 22px rgba(41,222,204,.4); }
+  .btn.go kbd { color: #06403a; border-color: rgba(0,0,0,.2); }
+  .btn.stop { background: linear-gradient(180deg, #ff6b78, #e5485a); border-color: transparent; color: #fff; }
+  .btn.stop:hover:not(:disabled) { box-shadow: 0 6px 20px rgba(255,93,108,.4); }
+  .btn.stop kbd { color: #fff; border-color: rgba(255,255,255,.35); }
+  .sep { width: 1px; height: 24px; background: var(--line); margin: 0 4px; }
+  select { height: 36px; border-radius: 11px; border: 1px solid var(--line); background: var(--panel2); color: var(--text); font: 600 13px inherit; padding: 0 10px; }
+  .timer { font: 600 13px ui-monospace, monospace; color: var(--dim); min-width: 64px; text-align: center; }
+  .blend { display: inline-flex; align-items: center; gap: 9px; padding: 0 6px; color: var(--faint); font-size: 12px; font-weight: 500; }
+  .blend input { width: 110px; accent-color: var(--teal); }
+  .blend b { font: 600 13px ui-monospace, monospace; color: var(--text); min-width: 42px; }
+  .blend input:disabled { opacity: .4; }
+  .toggle { display: inline-flex; align-items: center; gap: 7px; color: var(--dim); font-size: 12px; cursor: pointer; padding: 0 6px; }
+  .toggle input { accent-color: var(--teal); }
+
+  /* log drawer */
+  .drawer { position: fixed; right: 20px; bottom: 20px; width: 440px; max-height: 46vh; display: none; flex-direction: column; border-radius: 16px;
+            background: rgba(12,14,19,.92); border: 1px solid var(--line); backdrop-filter: blur(16px); box-shadow: 0 18px 50px rgba(0,0,0,.55); }
+  .drawer.open { display: flex; }
+  .drawer .hd { display: flex; justify-content: space-between; padding: 10px 14px; color: var(--dim); font-size: 12px; border-bottom: 1px solid var(--line); }
+  .drawer pre { margin: 0; padding: 10px 14px; overflow: auto; font: 11.5px/1.5 ui-monospace, monospace; color: #b9bfcc; white-space: pre-wrap; }
+  .drawer pre .server { color: #7fb8ff; } .drawer pre .rollout { color: #7ee2b3; } .drawer pre .ui { color: #c9b6ff; } .drawer pre .reset { color: #f5c76b; }
+  .toast { position: fixed; top: 18px; left: 50%; transform: translateX(-50%) translateY(-80px); padding: 10px 16px; border-radius: 12px; background: rgba(255,93,108,.15);
+           border: 1px solid rgba(255,93,108,.5); color: #ffd0d5; transition: transform .3s; z-index: 9; }
+  .toast.show { transform: translateX(-50%) translateY(0); }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; overflow: auto; } header { flex-wrap: wrap; } }
+</style>
+</head>
+<body>
+<header>
+  <svg class="apex" aria-label="Apex Compute" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 138 41" fill="none"><path d="M34.229 7.217v14.971c0 .409-.167.798-.446 1.076l-5.268 5.25v4.175c0 .835-.687 1.521-1.522 1.521H12.04a1.53 1.53 0 0 1-1.076-.445l-5.268-5.25h18.848a3.994 3.994 0 0 0 3.99-3.989V5.714h4.174c.834 0 1.52.668 1.52 1.521v-.018ZM9.684 5.714h18.85L23.263.445A1.53 1.53 0 0 0 22.188 0H7.235c-.835 0-1.52.686-1.52 1.521v4.175l-5.27 5.268A1.53 1.53 0 0 0 0 12.04v14.972c0 .835.686 1.521 1.521 1.521h4.175V9.684a3.983 3.983 0 0 1 3.988-3.988v.018Zm37.42 3.822c2.004-2.078 4.453-3.136 7.31-3.136 2.857 0 5.009 1.058 6.66 3.136V6.753h4.49v20.741h-4.49v-2.783c-1.651 2.078-3.877 3.099-6.66 3.099-2.783 0-5.288-1.058-7.273-3.173-2.04-2.078-3.06-4.582-3.06-7.514 0-2.93 1.02-5.51 3.005-7.587h.018Zm3.098 12.244c1.243 1.299 2.783 1.948 4.62 1.948 1.836 0 3.358-.668 4.656-1.948 1.299-1.299 1.911-2.857 1.911-4.657 0-1.8-.63-3.358-1.91-4.693-1.3-1.299-2.858-1.948-4.657-1.948-1.8 0-3.358.668-4.62 1.948-1.298 1.298-1.91 2.857-1.91 4.694 0 1.836.63 3.357 1.91 4.656ZM70.276 6.753h4.508v2.746c1.651-2.041 3.877-3.043 6.641-3.043 2.765 0 5.288 1.057 7.31 3.135 2.004 2.115 3.005 4.62 3.005 7.551s-1.02 5.473-3.005 7.55c-2.004 2.079-4.453 3.136-7.31 3.136-2.856 0-5.009-1.057-6.641-3.135v10.166h-4.508V6.753Zm4.192 10.37c0 1.8.668 3.358 1.948 4.657 1.3 1.299 2.82 1.948 4.62 1.948 1.8 0 3.358-.668 4.656-1.948 1.244-1.299 1.874-2.82 1.874-4.657 0-1.836-.63-3.395-1.874-4.693-1.242-1.299-2.82-1.911-4.656-1.911-1.837 0-3.32.668-4.62 1.948-1.298 1.299-1.948 2.857-1.948 4.656Zm23.228-7.587c2.078-2.078 4.582-3.136 7.513-3.136 2.616 0 4.898.817 6.846 2.505 1.911 1.688 3.136 3.803 3.562 6.345.149.63.241 1.243.241 1.873a7.3 7.3 0 0 1-.204 1.652h-16.66c.501 3.098 3.099 5.046 6.215 5.046 2.394 0 4.305-.854 5.752-2.579l3.988 1.058c-.816 1.688-2.152 3.005-3.988 3.988-1.837 1.02-3.748 1.522-5.752 1.522-3.005 0-5.51-1.058-7.55-3.136-2.078-2.078-3.099-4.62-3.099-7.55 0-2.932 1.058-5.51 3.136-7.588Zm1.299 5.788h12.281c-.278-1.373-.946-2.542-2.041-3.525-1.131-.946-2.467-1.41-4.063-1.41-1.595 0-2.931.464-4.063 1.41-1.131.983-1.836 2.152-2.114 3.525Zm18.199-8.571h5.009l5.288 7.94 5.25-7.94h5.009l-6.772 10.37 6.772 10.371h-5.009l-5.25-7.94-5.288 7.94h-5.009l6.772-10.37-6.772-10.371ZM94.876 35.731c0-.76.26-1.41.798-1.929a2.635 2.635 0 0 1 1.91-.798c.557 0 1.058.167 1.503.464.446.315.78.742.965 1.243l-1.057.297c-.26-.594-.798-.965-1.429-.965-.464 0-.853.167-1.169.501a1.669 1.669 0 0 0-.482 1.188c0 .463.167.853.482 1.187.316.334.705.5 1.169.5a1.57 1.57 0 0 0 1.429-.945l1.057.278c-.204.5-.52.927-.965 1.224a2.546 2.546 0 0 1-1.502.483c-.761 0-1.392-.26-1.911-.798a2.618 2.618 0 0 1-.78-1.91l-.018-.02Zm5.77-.018c0-.742.259-1.392.797-1.91.539-.52 1.169-.799 1.911-.799s1.392.26 1.911.798c.52.538.779 1.169.779 1.911s-.259 1.391-.797 1.91c-.52.539-1.169.799-1.911.799s-1.392-.26-1.911-.798a2.633 2.633 0 0 1-.798-1.911h.019Zm1.558 1.187c.316.334.705.501 1.169.501.464 0 .835-.167 1.15-.5a1.67 1.67 0 0 0 .483-1.188c0-.464-.149-.853-.464-1.187-.316-.334-.705-.483-1.169-.483-.464 0-.853.167-1.169.483a1.67 1.67 0 0 0-.482 1.187c0 .464.167.853.482 1.187Zm5.825-3.803v.668c.371-.5.872-.76 1.466-.76.686 0 1.317.352 1.651 1.001a2.108 2.108 0 0 1 1.781-1.002c.538 0 1.002.186 1.392.576.389.389.593.909.593 1.558v3.228h-1.15v-2.95c0-.853-.39-1.354-1.057-1.354-.761 0-1.188.556-1.225 1.336v2.986h-1.15v-2.95c0-.853-.39-1.354-1.058-1.354-.816 0-1.243.65-1.243 1.485v2.82h-1.15v-5.27h1.15v-.018Zm7.867 0h1.15v.705c.408-.52.983-.78 1.688-.78a2.5 2.5 0 0 1 1.855.799c.501.538.761 1.168.761 1.91s-.26 1.392-.761 1.911a2.51 2.51 0 0 1-1.855.798c-.724 0-1.28-.26-1.688-.798v2.802h-1.15v-7.347Zm1.057 2.634c0 .464.167.854.501 1.188.334.334.723.5 1.169.5.445 0 .853-.166 1.187-.5a1.67 1.67 0 0 0 .482-1.188 1.64 1.64 0 0 0-.482-1.187c-.315-.334-.724-.482-1.187-.482-.464 0-.854.167-1.169.5-.315.335-.501.724-.501 1.188v-.019Zm5.213-2.634h1.151v2.913c0 .427.129.76.371 1.002.241.24.538.37.909.37.408 0 .76-.148 1.02-.463.26-.297.39-.668.39-1.132V33.08h1.15v5.268h-1.15v-.705c-.409.52-.947.78-1.633.78a2.192 2.192 0 0 1-1.54-.594c-.445-.39-.649-.89-.649-1.54V33.06l-.019.037Zm5.863.983v-1.002h1.002v-1.261l1.131-.334v1.595h1.614v1.002h-1.614v2.56c0 .334.093.52.297.612.204.093.353.112.501.112.241 0 .52-.056.872-.167v1.094a3.953 3.953 0 0 1-.983.149c-.39 0-.779-.111-1.188-.353-.408-.222-.612-.723-.612-1.465v-2.579h-1.002l-.018.037Zm5.102-.278a2.632 2.632 0 0 1 1.91-.798c.668 0 1.243.204 1.744.631.483.427.798.965.909 1.614.037.167.056.316.056.482 0 .13-.019.279-.056.409h-4.23c.13.779.78 1.28 1.577 1.28.613 0 1.095-.223 1.466-.65l1.02.26c-.204.427-.538.76-1.02 1.02-.464.26-.946.39-1.466.39-.76 0-1.391-.26-1.91-.798a2.617 2.617 0 0 1-.78-1.91c0-.743.26-1.41.798-1.93h-.018Zm.315 1.466h3.117a1.575 1.575 0 0 0-.52-.89c-.297-.242-.631-.353-1.039-.353-.408 0-.742.111-1.039.352a1.508 1.508 0 0 0-.538.89h.019Z" fill="#fff"></path></svg>
+  <div class="chip" title="Policy server on the FPGA"><span class="dot" id="d-srv"></span><span class="k">FPGA</span><span class="v" id="v-srv">—</span></div>
+  <div class="chip"><span class="dot" id="d-run"></span><span class="k">Robot</span><span class="v" id="v-run">—</span></div>
+</header>
+
+<main>
+  <div class="cam stale" id="cam-top">
+    <img id="img-top" alt="">
+    <div class="veil"><div><span class="spin"></span><span class="vt">Starting camera…</span></div></div>
+    <div class="tag">Top</div>
+    <div class="rec" id="rec-top"><span class="dot"></span><span>IDLE</span></div>
+  </div>
+  <div class="cam stale" id="cam-wrist">
+    <img id="img-wrist" alt="">
+    <div class="veil"><div><span class="spin"></span><span class="vt">Starting camera…</span></div></div>
+    <div class="tag">Wrist</div>
+    <div class="rec" id="rec-wrist"><span class="dot"></span><span>IDLE</span></div>
+  </div>
+</main>
+
+<div class="dock">
+  <button class="btn go" id="b-start" title="Reset pose, then hand control to the policy (S)">
+    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l13-7.5z"/></svg>Start <kbd>S</kbd></button>
+  <button class="btn stop" id="b-stop" title="Stop the rollout (Space)">
+    <svg viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>Stop <kbd>␣</kbd></button>
+  <button class="btn" id="b-reset" title="Move the arm to the start pose (R)">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v4h4"/></svg>Reset pose <kbd>R</kbd></button>
+  <span class="timer" id="timer">00:00</span>
+  <div class="sep"></div>
+  <label class="blend" title="Smoothing: how much each new plan counts when it is blended into the current one (BLEND_W). Lower = smoother, slower to react. Applies on the next Start.">
+    <span>Blend</span><input type="range" id="blend" min="0.05" max="0.4" step="0.005"><b id="blend-v">—</b></label>
+  <div class="sep"></div>
+  <select id="model" title="Model on the FPGA (restarts the server)"></select>
+  <button class="btn" id="b-restart" title="Restart the policy server">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M20 12a8 8 0 1 1-2.4-5.7M20 4v4h-4"/></svg></button>
+  <div class="sep"></div>
+  <button class="btn" id="b-log" title="Logs (L)">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M5 7h14M5 12h14M5 17h9"/></svg></button>
+</div>
+
+<div class="drawer" id="drawer"><div class="hd"><span>Logs</span><span id="logmeta"></span></div><pre id="log"></pre></div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let st = null, logT = 0, toastT;
+
+function toast(msg) { const t = $("toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("show"), 3500); }
+async function post(url, body) {
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+  const j = await r.json().catch(() => ({})); if (!j.ok && j.error) toast(j.error);
+}
+function fmt(s) { s = Math.max(0, Math.floor(s)); return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0"); }
+function dot(el, cls, live) { el.className = "dot " + (cls || "") + (live ? " live" : ""); }
+
+// Cameras: pull the latest JPEG over and over (2.5 s timeout). 204 = no fresh frame right now (e.g. while
+// the cameras pass from this UI to the rollout): keep the last image, dimmed, with a label saying why.
+const lastFrame = { top: 0, wrist: 0 };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function pull(cam) {
+  const img = $("img-" + cam); let url = null, after = 0;
+  for (;;) {      // long poll: the server answers the moment a newer frame exists
+    try {
+      const ctrl = new AbortController(), to = setTimeout(() => ctrl.abort(), 3000);
+      const r = await fetch(`/cam/${cam}.jpg?after=${after}&t=${Date.now()}`, { signal: ctrl.signal, cache: "no-store" }); clearTimeout(to);
+      if (r.status === 200) {
+        const ft = r.headers.get("X-Frame-T");
+        if (ft) after = ft; else await sleep(50);      // older server without long poll: pace ourselves
+        const u = URL.createObjectURL(await r.blob());
+        await new Promise(ok => { img.onload = img.onerror = ok; img.src = u; });
+        if (url) URL.revokeObjectURL(url); url = u; lastFrame[cam] = Date.now();
+      } else await sleep(100);
+    } catch (e) { await sleep(300); }
+  }
+}
+function veilText(r, c) {
+  if (["starting", "resetting"].includes(r.state) && c.owner !== "preview") return "Handing the cameras to the policy…";
+  if (r.state === "idle" && c.owner === "none") return "Opening the cameras…";
+  if (r.state === "stopping" || c.owner === "none") return "Switching cameras…";
+  if (!st) return "Connecting…";
+  return "Waiting for the camera…";
+}
+
+function render() {
+  const s = st.server, r = st.run, c = st.cams, now = st.now;
+  // policy server
+  const sl = { stopped: "Stopped", launching: "Launching", board: "Loading FPGA", warming: "Warming up", ready: "Ready", error: "Error", stopping: "Stopping" }[s.state] || s.state;
+  $("v-srv").textContent = `${sl} · ${st.model}`;
+  dot($("d-srv"), s.state === "ready" ? "g" : s.state === "error" ? "rd" : s.state === "stopped" ? "" : "a", s.state !== "ready" && s.state !== "stopped" && s.state !== "error");
+  $("v-srv").parentElement.title = (s.msg || "") + (s.ms ? ` · ${s.ms}` : "");
+  // robot
+  const rl = { idle: "Idle", starting: "Starting", resetting: "Resetting pose", running: "Policy running", stopping: "Stopping" }[r.state] || r.state;
+  $("v-run").textContent = rl + (r.stalls ? ` · ${r.stalls} stall${r.stalls > 1 ? "s" : ""}` : "") + (r.msg && r.state === "idle" ? ` · ${r.msg}` : "");
+  dot($("d-run"), r.state === "running" ? "g" : r.state === "idle" ? "" : "a", r.state === "running");
+  $("timer").textContent = r.state === "idle" ? "00:00" : fmt(now - r.since);
+  const running = ["running", "resetting", "starting"].includes(r.state);
+  ["top", "wrist"].forEach(k => {
+    $("cam-" + k).classList.toggle("running", r.state === "running");
+    const stale = Date.now() - lastFrame[k] > 1500, card = $("cam-" + k);
+    card.classList.toggle("stale", stale); card.querySelector(".vt").textContent = veilText(r, c);
+    const tag = $("rec-" + k);
+    tag.lastElementChild.textContent = r.state === "running" ? "POLICY" : r.state === "idle" ? "IDLE" : rl.toUpperCase();
+    dot(tag.firstElementChild, r.state === "running" ? "g" : r.state === "idle" ? "" : "a", r.state === "running");
+  });
+  // buttons
+  $("b-start").disabled = !(s.state === "ready" && r.state === "idle");
+  $("b-stop").disabled = r.state === "idle";
+  $("b-reset").disabled = r.state !== "idle";
+  $("b-restart").disabled = r.state !== "idle";
+  const bl = $("blend"), bv = $("blend-v");
+  if (st.blend != null && document.activeElement !== bl && !bl.dataset.pending) { bl.value = st.blend; bv.textContent = (+st.blend).toFixed(3); }
+  bl.disabled = r.state !== "idle";
+  const sel = $("model"); if (sel.options.length !== st.models.length) sel.innerHTML = st.models.map(m => `<option>${m}</option>`).join("");
+  if (document.activeElement !== sel) sel.value = st.model; sel.disabled = r.state !== "idle";
+}
+
+function addLog(lines) {
+  if (!lines.length) return; const pre = $("log"), stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
+  for (const [t, src, text] of lines) {
+    const d = new Date(t * 1000), line = document.createElement("div");
+    line.innerHTML = `<span style="color:#5a6070">${d.toTimeString().slice(0, 8)}</span> <span class="${src}">${src.padEnd(7)}</span> `;
+    line.appendChild(document.createTextNode(text)); pre.appendChild(line);
+  }
+  while (pre.childNodes.length > 600) pre.removeChild(pre.firstChild);
+  logT = lines[lines.length - 1][0]; $("logmeta").textContent = `${pre.childNodes.length} lines`;
+  if (stick) pre.scrollTop = pre.scrollHeight;
+}
+
+async function poll() {
+  try { const j = await (await fetch(`/state?log=${logT}`)).json(); st = j; render(); addLog(j.log); }
+  catch (e) { $("v-srv").textContent = "UI offline"; dot($("d-srv"), "rd"); }
+  setTimeout(poll, 500);
+}
+
+$("b-start").onclick = () => post("/api/start");
+$("b-stop").onclick = () => post("/api/stop");
+$("b-reset").onclick = () => post("/api/reset");
+$("b-restart").onclick = () => post("/api/server/restart");
+$("model").onchange = e => post("/api/model", { model: e.target.value });
+$("blend").oninput = e => { $("blend-v").textContent = (+e.target.value).toFixed(3); };
+$("blend").onchange = async e => { e.target.dataset.pending = 1; await post("/api/blend", { value: +e.target.value }); delete e.target.dataset.pending; e.target.blur(); };
+$("b-log").onclick = () => $("drawer").classList.toggle("open");
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "SELECT" || e.repeat) return;
+  if (e.code === "Space") { e.preventDefault(); post("/api/stop"); }
+  else if (e.key === "s" && !$("b-start").disabled) post("/api/start");
+  else if (e.key === "r" && !$("b-reset").disabled) post("/api/reset");
+  else if (e.key === "l") $("drawer").classList.toggle("open");
+});
+pull("top"); pull("wrist"); poll();
+</script>
+</body>
+</html>

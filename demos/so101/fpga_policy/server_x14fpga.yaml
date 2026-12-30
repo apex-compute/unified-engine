@@ -1,0 +1,41 @@
+# x14_lid SmolVLA served from the FPGA on this Pi. Start with ~/so101/serve_fpga.sh; client: ./rollout.sh local
+deployment: x14_lid
+model:
+  repo_or_path: /home/apex/so101/fpga_policy/ckpt
+  revision: null
+  device: cpu
+execution:
+  supported_modes: [chunk]
+  action_fps: 20.0
+  action_deadline_s: 5.0
+  idle_timeout_s: 10.0
+  warmup_calls: 2
+language:
+  enabled: false
+zenoh:
+  mode: peer
+  listen_endpoints: [tcp/0.0.0.0:7447]
+semantics: so101_lid_v1
+robot_type: so101_follower
+features:
+  - name: observation.state
+    shape: [6]
+    dtype: float32
+    names: [shoulder_pan.pos, shoulder_lift.pos, elbow_flex.pos, wrist_flex.pos, wrist_roll.pos, gripper.pos]
+    semantics: so101_lid_v1
+  - name: observation.images.top
+    shape: [480, 640, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: rgb-top-v1
+  - name: observation.images.wrist
+    shape: [480, 640, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: rgb-wrist-v1
+action_feature:
+  name: action
+  shape: [6]
+  dtype: float32
+  names: [shoulder_pan.pos, shoulder_lift.pos, elbow_flex.pos, wrist_flex.pos, wrist_roll.pos, gripper.pos]
+  semantics: so101_lid_v1
