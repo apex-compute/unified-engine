@@ -56,6 +56,9 @@ def load_weights(onnx_path):
     the temporal position table unnamed; they are named here from the graph around them.
     Linear weights are returned as [out, in].
     """
+    if str(onnx_path).endswith(".pt"):             # cache written by --save-weights (no onnx needed)
+        cached = torch.load(onnx_path, map_location="cpu")
+        return cached["W"], cached["eps"]
     import onnx
     from onnx import numpy_helper
 
@@ -339,7 +342,15 @@ if __name__ == "__main__":
     ap.add_argument("--steps", type=int, default=12)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--tol", type=float, default=2e-2)
+    ap.add_argument("--save-weights", metavar="PT",
+                    help="write the named weights to a .pt file; pass that file as --onnx / onnx_path "
+                         "where the onnx package is not installed (the AlpaSim driver environment)")
     args = ap.parse_args()
+    if args.save_weights:
+        W, eps = load_weights(args.onnx)
+        torch.save({"W": W, "eps": eps}, args.save_weights)
+        print(f"wrote {args.save_weights}: {len(W)} tensors")
+        raise SystemExit(0)
     if not args.check:
-        ap.error("nothing to do: pass --check")
+        ap.error("nothing to do: pass --check or --save-weights")
     raise SystemExit(0 if check(args) else 1)
